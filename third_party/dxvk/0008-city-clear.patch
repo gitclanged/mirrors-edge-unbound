@@ -1,0 +1,149 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Mon, 28 Dec 2026 08:16:39 -0700
+Subject: [PATCH 1/2] [d3d9] City pass: Clear no longer waits for a join that
+ is under way
+
+The result of a cancelled join is thrown away by the thread itself. Only the end of the device still waits.
+
+---
+ src/d3d9/d3d9_city.cpp | 24 +++++++++++-------------
+ 1 file changed, 11 insertions(+), 13 deletions(-)
+
+diff --git a/src/d3d9/d3d9_city.cpp b/src/d3d9/d3d9_city.cpp
+index 7eb3f22..4981b42 100644
+--- a/src/d3d9/d3d9_city.cpp
++++ b/src/d3d9/d3d9_city.cpp
+@@ -1270,8 +1270,9 @@ namespace dxvk {
+       if (m_stop)
+         return;
+ 
+-      auto job = std::move(m_job);
+-      m_job = nullptr;
++      // Keep an identity under the mutex. Clear may cancel this job and
++      // start the next one while we still own the previous parts.
++      auto job = m_job;
+       lock.unlock();
+ 
+       double start = cityNow();
+@@ -1279,7 +1280,14 @@ namespace dxvk {
+       job->ms = float(cityNow() - start);
+ 
+       lock.lock();
+-      m_done = std::move(job);
++      if (m_job == job) {
++        m_job = nullptr;
++        m_done = std::move(job);
++      } else {
++        lock.unlock();
++        job.reset();
++        lock.lock();
++      }
+     }
+   }
+ 
+@@ -1613,16 +1621,6 @@ namespace dxvk {
+       m_busy = false;
+     }
+ 
+-    if (m_thread.joinable()) {
+-      { std::lock_guard guard(m_mutex);
+-        m_stop = true;
+-        m_cond.notify_all();
+-      }
+-      m_thread.join();
+-      m_stop = false;
+-      m_done = nullptr;
+-    }
+-
+     m_state = nullptr;
+     m_pass = nullptr;
+     m_parts.clear();
+-- 
+2.54.0.windows.1
+
+
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Date: Mon, 28 Dec 2026 09:48:21 -0700
+Subject: [PATCH 2/2] [d3d9] City pass: a join without memory no longer leaves
+ the pass busy
+
+The thread that joins the trees ended quietly when it found no memory, and no
+city came again before the next Clear. It hands back an empty result now and
+goes on. A city with nothing but empty boxes gives no top instead of a root
+that leads back to itself.
+
+---
+ src/d3d9/d3d9_city.cpp | 29 +++++++++++++++++++++--------
+ 1 file changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/src/d3d9/d3d9_city.cpp b/src/d3d9/d3d9_city.cpp
+index 4981b42..ddf6527 100644
+--- a/src/d3d9/d3d9_city.cpp
++++ b/src/d3d9/d3d9_city.cpp
+@@ -1204,7 +1204,7 @@ namespace dxvk {
+       m_joinMs = job->ms;
+       m_cuts = job->cuts;
+ 
+-      if (job->parts.empty() || job->nodes.size() > TopNodes) {
++      if (job->nodes.empty() || job->nodes.size() > TopNodes) {
+         m_state = nullptr;
+       } else {
+         upload(m_pools[UbCityNodes].buffer, 0u, job->nodes.data(), job->nodes.size() * sizeof(UbCityNode));
+@@ -1276,7 +1276,20 @@ namespace dxvk {
+       lock.unlock();
+ 
+       double start = cityNow();
+-      join(*job);
++
++      // Without memory there is no top, and the city is not drawn until its
++      // parts change again. The thread and the next job go on.
++      try {
++        join(*job);
++      } catch (const std::exception& e) {
++        job->nodes.clear();
++
++        // The line asks for memory as well
++        try {
++          Logger::err(str::format("D3D9City: No top over ", job->parts.size(), " parts: ", e.what()));
++        } catch (const std::exception&) { }
++      }
++
+       job->ms = float(cityNow() - start);
+ 
+       lock.lock();
+@@ -1377,6 +1390,10 @@ namespace dxvk {
+     std::vector<Work> work;
+     job.cuts = uint32_t(cuts.size());
+ 
++    // Nothing but empty boxes, or no part at all
++    if (cuts.empty())
++      return;
++
+     // first two boxes a node: sisters side by side, count 0: inner node, otherwise a cut
+     struct Pair {
+       float lo[3]; uint32_t left;
+@@ -1386,9 +1403,7 @@ namespace dxvk {
+     std::vector<Pair> pairs;
+     pairs.reserve(2u * cuts.size() + 2u);
+     pairs.resize(1u);
+-
+-    if (!cuts.empty())
+-      work.push_back({ 0u, 0u, uint32_t(cuts.size()) });
++    work.push_back({ 0u, 0u, uint32_t(cuts.size()) });
+ 
+     while (!work.empty()) {
+       Work w = work.back();
+@@ -1489,9 +1504,7 @@ namespace dxvk {
+     std::vector<Wide> todo;
+     job.nodes.reserve(cuts.size() / 2u + 1u);
+     job.nodes.resize(1u);
+-
+-    if (!cuts.empty())
+-      todo.push_back({ 0u, 0u });
++    todo.push_back({ 0u, 0u });
+ 
+     while (!todo.empty()) {
+       Wide w = todo.back();
+-- 
+2.54.0.windows.1
+

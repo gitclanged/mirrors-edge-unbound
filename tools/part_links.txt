@@ -1,0 +1,122 @@
+# kind  from  to  decorated COFF name  # reason. One permission per directed part pair and exact symbol.
+link Glass Core ??0ModuleReg@ub@@QAE@PAUModule@1@@Z # one registration list
+link Glass Core ?CfgBool@ub@@YA_NPBD0_N@Z # core settings with environment overrides
+link Glass Core ?CfgFloat@ub@@YAMPBD0M@Z # core settings with environment overrides
+link Glass Core ?CfgInt@ub@@YAHPBD0H@Z # core settings with environment overrides
+link Glass Core ?FindObject@ub@@YAPAXPBD0@Z # engine object lookup
+link Glass Core ?HookFn@ub@@YA_NIPAXPAPAXPBDI2@Z # checked detour and stock-mode tracking
+link Glass Core ?IsA@ub@@YA_NPBX0@Z # engine type check
+link Glass Core ?Log@ub@@YAXPBDZZ # central log and output queue
+link Glass Core ?Now@ub@@YANXZ # common monotonic clock
+link Glass Core ?ObjectPath@ub@@YAXPBXPADI@Z # engine diagnostics
+link Glass Core ?Offer@ub@@YA_NPBDPAX@Z # advertise an optional service during Early
+link Glass Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
+link Glass Core ?RegisterMenuSetting@ub@@YA_NPBD0P6AX0@Z@Z # live setting in central menu
+link Glass Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
+link Graphics Core ??0ModuleReg@ub@@QAE@PAUModule@1@@Z # one registration list
+link Graphics Core ?CfgBool@ub@@YA_NPBD0_N@Z # core settings with environment overrides
+link Graphics Core ?CfgFloat@ub@@YAMPBD0M@Z # core settings with environment overrides
+link Graphics Core ?CfgInt@ub@@YAHPBD0H@Z # core settings with environment overrides
+link Graphics Core ?CfgStr@ub@@YAXPBD00PADI@Z # core settings and preset upgrade view
+link Graphics Core ?ReadSetting@ub@@YA_NPBD00PADI_N@Z # persisted city choice without preview overrides
+link Graphics Core ?FieldOffset@ub@@YAHPAXPBD@Z # engine reflection
+link Graphics Core ?FindObject@ub@@YAPAXPBD0@Z # engine object lookup
+link Graphics Core ?HookFn@ub@@YA_NIPAXPAPAXPBDI2@Z # checked detour and stock-mode tracking
+link Graphics Core ?HookScript@ub@@YA_NPBDP6AXAAUScriptCall@1@@Z@Z # central script dispatch
+link Graphics Core ?HookSlot@ub@@YA_NIIIPAXPAPAXPBD@Z # checked vtable slot
+link Graphics Core ?IsA@ub@@YA_NPBX0@Z # engine type check
+link Graphics Core ?Log@ub@@YAXPBDZZ # central log and output queue
+link Graphics Core ?Now@ub@@YANXZ # common monotonic clock
+link Graphics Core ?ObjectPath@ub@@YAXPBXPADI@Z # engine diagnostics
+link Graphics Core ?PatchBytes@ub@@YA_NIPBX0IPBD@Z # checked bytes and stock-mode tracking
+link Graphics Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
+link Graphics Core ?RegisterMenuSetting@ub@@YA_NPBD0P6AX0@Z@Z # live setting in central menu
+link Graphics Core ?Self@ub@@YAPAUHINSTANCE__@@XZ # proxy handle for companion files
+link Graphics Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
+link Graphics Core ?original@ScriptCall@ub@@QAEXXZ # central script dispatch
+link Graphics Harness ?Record@character@ub@@YAXPAUIDirect3DDevice9@@ABUSection@12@ABUDraw@12@PBUShader@12@3PBD4W4Surface@12@@Z # harness character capture
+link Graphics Harness ?Recording@character@ub@@YA_NXZ # harness character capture gate
+link Harness Core ??0ModuleReg@ub@@QAE@PAUModule@1@@Z # one registration list
+link Harness Core ?CfgBool@ub@@YA_NPBD0_N@Z # core settings with environment overrides
+link Harness Core ?CfgFloat@ub@@YAMPBD0M@Z # core settings with environment overrides
+link Harness Core ?CfgInt@ub@@YAHPBD0H@Z # core settings with environment overrides
+link Harness Core ?CfgStr@ub@@YAXPBD00PADI@Z # core settings and preset upgrade view
+link Harness Core ?EachObject@ub@@YAXP6AXPAX0@Z0@Z # engine object enumeration
+link Harness Core ?FieldOffset@ub@@YAHPAXPBD@Z # engine reflection
+link Harness Core ?Find@steps@ub@@YAPAUModule@2@PBD@Z # lookup installed modules for stock mode or tests
+link Harness Core ?FindObject@ub@@YAPAXPBD0@Z # engine object lookup
+link Harness Core ?HookFn@ub@@YA_NIPAXPAPAXPBDI2@Z # checked detour and stock-mode tracking
+link Harness Core ?HookImport@ub@@YA_NPBD0PAXPAPAXPAUHINSTANCE__@@@Z # shared import helper
+link Harness Core ?HookSlot@ub@@YA_NIIIPAXPAPAXPBD@Z # checked vtable slot
+link Harness Core ?Install@viewport@ub@@YA_NP6IHPAX00HUFName@12@HMH@ZP6IH000H1MMH@Z@Z # one pair of checked viewport detours
+link Harness Core ?IsA@ub@@YA_NPBX0@Z # engine type check
+link Harness Core ?Log@ub@@YAXPBDZZ # central log and output queue
+link Harness Core ?Now@ub@@YANXZ # common monotonic clock
+link Harness Core ?ObjectPath@ub@@YAXPBXPADI@Z # engine diagnostics
+link Harness Core ?PatchBytes@ub@@YA_NIPBX0IPBD@Z # checked bytes and stock-mode tracking
+link Harness Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
+link Harness Core ?TourPreview@ub@@YA_NPBD0@Z # menu preview in scripted tours
+link Harness Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
+link Harness Graphics ?FindTexture@character@ub@@YAPBUTexture@12@PAX@Z # harness texture metadata
+link Harness Graphics ?Read@States@character@ub@@QAE_NPAUIDirect3DDevice9@@@Z # harness draw state capture
+link Harness Graphics ?ShadowTune@ub@@YA_NPBDM@Z # harness shadow command
+link Harness Graphics ?TextureDestroyed@character@ub@@YAXPAX@Z # harness cube metadata lifetime
+link Interface Core ??0ModuleReg@ub@@QAE@PAUModule@1@@Z # one registration list
+link Interface Core ?CfgBool@ub@@YA_NPBD0_N@Z # core settings with environment overrides
+link Interface Core ?CfgStr@ub@@YAXPBD00PADI@Z # core settings and preset upgrade view
+link Interface Core ?FieldOffset@ub@@YAHPAXPBD@Z # engine reflection
+link Interface Core ?Find@steps@ub@@YAPAUModule@2@PBD@Z # require successful XInput startup before installing prompts
+link Interface Core ?FindObject@ub@@YAPAXPBD0@Z # engine object lookup
+link Interface Core ?HookFn@ub@@YA_NIPAXPAPAXPBDI2@Z # checked detour and stock-mode tracking
+link Interface Core ?HookImport@ub@@YA_NPBD0PAXPAPAXPAUHINSTANCE__@@@Z # shared import helper
+link Interface Core ?HookScript@ub@@YA_NPBDP6AXAAUScriptCall@1@@Z@Z # central script dispatch
+link Interface Core ?HookSlot@ub@@YA_NIIIPAXPAPAXPBD@Z # checked vtable slot
+link Interface Core ?Install@viewport@ub@@YA_NP6IHPAX00HUFName@12@HMH@ZP6IH000H1MMH@Z@Z # one pair of checked viewport detours
+link Interface Core ?Log@ub@@YAXPBDZZ # central log and output queue
+link Interface Core ?Now@ub@@YANXZ # common monotonic clock
+link Interface Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
+link Interface Core ?RegisterMenuSetting@ub@@YA_NPBD0P6AX0@Z@Z # live setting in central menu
+link Interface Core ?Want@ub@@YAPAXPBD@Z # resolve an optional service after all Early calls
+link Interface Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
+link Interface Core ?original@ScriptCall@ub@@QAEXXZ # central script dispatch
+link Rate Core ??0ModuleReg@ub@@QAE@PAUModule@1@@Z # one registration list
+link Rate Core ?BeforeInput@ub@@YAXXZ # Anti-Lag at the input boundary
+link Rate Core ?CfgBool@ub@@YA_NPBD0_N@Z # core settings with environment overrides
+link Rate Core ?CfgFloat@ub@@YAMPBD0M@Z # core settings with environment overrides
+link Rate Core ?CfgInt@ub@@YAHPBD0H@Z # core settings with environment overrides
+link Rate Core ?DecayPerStockTick@ub@@YANNN@Z # stock tick conversion
+link Rate Core ?FieldOffset@ub@@YAHPAXPBD@Z # engine reflection
+link Rate Core ?Find@steps@ub@@YAPAUModule@2@PBD@Z # lookup installed modules for stock mode or tests
+link Rate Core ?FindObject@ub@@YAPAXPBD0@Z # engine object lookup
+link Rate Core ?HookFn@ub@@YA_NIPAXPAPAXPBDI2@Z # checked detour and stock-mode tracking
+link Rate Core ?HookScript@ub@@YA_NPBDP6AXAAUScriptCall@1@@Z@Z # central script dispatch
+link Rate Core ?HookSlot@ub@@YA_NIIIPAXPAPAXPBD@Z # checked vtable slot
+link Rate Core ?IsA@ub@@YA_NPBX0@Z # engine type check
+link Rate Core ?Log@ub@@YAXPBDZZ # central log and output queue
+link Rate Core ?Now@ub@@YANXZ # common monotonic clock
+link Rate Core ?OriginalMouseSmoothing@ub@@YA_NXZ # fixed-step mouse policy
+link Rate Core ?PatchBytes@ub@@YA_NIPBX0IPBD@Z # checked bytes and stock-mode tracking
+link Rate Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
+link Rate Core ?PreviewTurn@ub@@YAXMMNAAH0@Z # fixed-step mouse carry
+link Rate Core ?Same@ub@@YA_NIPBXIPBD@Z # preflight every effects safety hook
+link Rate Core ?RegisterMenuSetting@ub@@YA_NPBD0P6AX0@Z@Z # live setting in central menu
+link Rate Core ?Stock@steps@ub@@YA_N_N@Z # switch tracked hooks
+link Rate Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
+link Rate Core ?original@ScriptCall@ub@@QAEXXZ # central script dispatch
+link Rate Harness ?Component@step_trace@@YAXPAXABUMatrix@engine62@@0PBU23@H@Z # harness pose trace
+link Rate Harness ?Picture@step_trace@@YAXMMHM_NABUView@engine62@@HHPAX2N@Z # harness picture trace
+link Speed Core ??0ModuleReg@ub@@QAE@PAUModule@1@@Z # one registration list
+link Speed Core ?CfgBool@ub@@YA_NPBD0_N@Z # core settings with environment overrides
+link Speed Core ?CfgFloat@ub@@YAMPBD0M@Z # core settings with environment overrides
+link Speed Core ?CfgInt@ub@@YAHPBD0H@Z # core settings with environment overrides
+link Speed Core ?EachObject@ub@@YAXP6AXPAX0@Z0@Z # engine object enumeration
+link Speed Core ?FindObject@ub@@YAPAXPBD0@Z # engine object lookup
+link Speed Core ?HookFn@ub@@YA_NIPAXPAPAXPBDI2@Z # checked detour and stock-mode tracking
+link Speed Core ?HookImport@ub@@YA_NPBD0PAXPAPAXPAUHINSTANCE__@@@Z # shared import helper
+link Speed Core ?HookSlot@ub@@YA_NIIIPAXPAPAXPBD@Z # checked vtable slot
+link Speed Core ?IsA@ub@@YA_NPBX0@Z # engine type check
+link Speed Core ?Log@ub@@YAXPBDZZ # central log and output queue
+link Speed Core ?Now@ub@@YANXZ # common monotonic clock
+link Speed Core ?PatchBytes@ub@@YA_NIPBX0IPBD@Z # checked bytes and stock-mode tracking
+link Speed Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
+link Speed Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core

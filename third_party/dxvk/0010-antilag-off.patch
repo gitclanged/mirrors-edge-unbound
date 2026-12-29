@@ -1,0 +1,160 @@
+diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
+index a0fb59e..dd9c122 100644
+--- a/src/d3d9/d3d9.def
++++ b/src/d3d9/d3d9.def
+@@ -31,6 +31,7 @@ EXPORTS
+ 
+   DxvkAntiLagInput
+   DxvkAntiLagStatus
++  DxvkAntiLagDisable
+   DxvkPaceTimes
+   DxvkOutputSetConfig
+   DxvkOutputGetStatus
+diff --git a/src/d3d9/d3d9.sym b/src/d3d9/d3d9.sym
+index b4d3d3e..35d20cd 100644
+--- a/src/d3d9/d3d9.sym
++++ b/src/d3d9/d3d9.sym
+@@ -22,6 +22,7 @@
+     Direct3DCreate9On12Ex;
+     DxvkAntiLagInput;
+     DxvkAntiLagStatus;
++    DxvkAntiLagDisable;
+     DxvkPaceTimes;
+     DxvkOutputSetConfig;
+     DxvkOutputGetStatus;
+diff --git a/src/d3d9/d3d9_main.cpp b/src/d3d9/d3d9_main.cpp
+index fcce056..f8c1774 100644
+--- a/src/d3d9/d3d9_main.cpp
++++ b/src/d3d9/d3d9_main.cpp
+@@ -36,6 +36,10 @@ extern "C" {
+       antiLag->input();
+   }
+ 
++  DLLEXPORT void __stdcall DxvkAntiLagDisable(void) {
++    dxvk::D3D9SwapChainEx::DisableAntiLag();
++  }
++
+   DLLEXPORT int __stdcall DxvkAntiLagStatus(void) {
+     auto antiLag = dxvk::D3D9SwapChainEx::GetAntiLag();
+     return antiLag ? antiLag->status() : 0;
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index 63fcdec..ba6379c 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -1225,6 +1225,15 @@ namespace dxvk {
+   }
+ 
+ 
++  // This is a settings change, not an input sample. A try-lock here
++  // could leave a live swapchain with a permanent latency override.
++  void D3D9SwapChainEx::DisableAntiLag() {
++    std::lock_guard lock(s_antiLagMutex);
++    for (auto* lag : s_antiLagDevices)
++      lag->disable();
++  }
++
++
+   void D3D9SwapChainEx::ResetAntiLag() {
+     if (m_antiLag)
+       m_antiLag->reset();
+diff --git a/src/d3d9/d3d9_swapchain.h b/src/d3d9/d3d9_swapchain.h
+index bdc586d..a80f01e 100644
+--- a/src/d3d9/d3d9_swapchain.h
++++ b/src/d3d9/d3d9_swapchain.h
+@@ -140,6 +140,7 @@ namespace dxvk {
+     void ResetAntiLag();
+ 
+     static Rc<DxvkAntiLag> GetAntiLag();
++    static void DisableAntiLag();
+ 
+     static void SetOutputConfig(
+             float               paperWhiteNits,
+diff --git a/src/dxvk/dxvk_antilag.cpp b/src/dxvk/dxvk_antilag.cpp
+index 0448688..968263a 100644
+--- a/src/dxvk/dxvk_antilag.cpp
++++ b/src/dxvk/dxvk_antilag.cpp
+@@ -24,13 +24,15 @@ namespace dxvk {
+     if (m_mode == Tristate::False)
+       return;
+ 
+-    if (!enabled())
+-      m_enabled = true;
+-
+     // Only a successful acquire can free the input slot. This bounds
+     // outstanding work even if a loading screen stops presenting entirely.
+     std::unique_lock lock(m_mutex, std::try_to_lock);
+-    if (!lock || m_input || !m_window || m_lastPresent == high_resolution_clock::time_point())
++    if (!lock)
++      return;
++    if (!enabled())
++      m_enabled = true;
++
++    if (m_input || !m_window || m_lastPresent == high_resolution_clock::time_point())
+       return;
+ 
+     if (high_resolution_clock::now() - m_lastPresent >= std::chrono::seconds(1)
+@@ -80,8 +82,23 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkAntiLag::disable() {
++    std::lock_guard lock(m_mutex);
++    m_discarded = m_frameId;
++    m_input = m_delayed = 0u;
++    m_inputThread = 0u;
++    m_lastActive = { };
++    if (m_enabled.exchange(false)) {
++      VkAntiLagDataAMD data = { VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD };
++      data.mode = VK_ANTI_LAG_MODE_OFF_AMD;
++      m_vkd->vkAntiLagUpdateAMD(m_vkd->device(), &data);
++    }
++  }
++
++
+   void DxvkAntiLag::present(uint64_t frameId) {
+-    update(VK_ANTI_LAG_STAGE_PRESENT_AMD, frameId);
++    if (frameId > m_discarded.load())
++      update(VK_ANTI_LAG_STAGE_PRESENT_AMD, frameId);
+   }
+ 
+ 
+@@ -92,7 +109,7 @@ namespace dxvk {
+ 
+     m_lastPresent = result == VK_SUCCESS
+       ? high_resolution_clock::now() : high_resolution_clock::time_point();
+-    if (frameId && result == VK_SUCCESS)
++    if (frameId > m_discarded.load() && result == VK_SUCCESS)
+       m_lastActive = m_lastPresent;
+   }
+ 
+@@ -102,6 +119,8 @@ namespace dxvk {
+     if (presenter && presenter != m_presenter)
+       return;
+ 
++    m_discarded = m_frameId;
++    m_lastActive = { };
+     m_presenter = nullptr;
+     m_window = nullptr;
+     m_input = 0;
+diff --git a/src/dxvk/dxvk_antilag.h b/src/dxvk/dxvk_antilag.h
+index 96de3f2..9fbc6f7 100644
+--- a/src/dxvk/dxvk_antilag.h
++++ b/src/dxvk/dxvk_antilag.h
+@@ -20,6 +20,7 @@ namespace dxvk {
+ 
+     int status();
+     void input();
++    void disable();
+     bool hasInput();
+ 
+     uint64_t beginFrame(const Presenter* presenter, HWND window);
+@@ -34,6 +35,9 @@ namespace dxvk {
+     uint32_t          m_maxFps;
+     std::atomic<bool> m_enabled;
+ 
++    // Queued presents carry their frame ID by value. A new input must not
++    // make markers from a previous activation valid again.
++    std::atomic<uint64_t> m_discarded = { 0u };
+     std::atomic<uint64_t> m_completedInput = { 0u };
+ 
+     dxvk::mutex      m_mutex;

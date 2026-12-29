@@ -1,0 +1,238 @@
+From 797706d1146aa99a78b7d9817f5cd63a6b68312f Mon Sep 17 00:00:00 2001
+Date: Sat, 26 Dec 2026 18:16:22 -0700
+Subject: [PATCH] Queries are reset in blocks, a finished frame is reported
+ before cleaning up
+
+---
+ src/dxvk/dxvk_gpu_query.cpp | 67 ++++++++++++++++++++++++++++++-------
+ src/dxvk/dxvk_gpu_query.h   | 28 +++++++++++++++-
+ src/dxvk/dxvk_queue.cpp     | 20 +++++++++++
+ 3 files changed, 101 insertions(+), 14 deletions(-)
+
+diff --git a/src/dxvk/dxvk_gpu_query.cpp b/src/dxvk/dxvk_gpu_query.cpp
+index cac562c..116a47a 100644
+--- a/src/dxvk/dxvk_gpu_query.cpp
++++ b/src/dxvk/dxvk_gpu_query.cpp
+@@ -1,3 +1,4 @@
++#include <algorithm>
+ #include <utility>
+ 
+ #include "dxvk_cmdlist.h"
+@@ -188,6 +189,7 @@ namespace dxvk {
+     for (auto& p : m_pools) {
+       vk->vkDestroyQueryPool(vk->device(), p.pool, nullptr);
+       delete[] p.queries;
++      delete[] p.blocks;
+     }
+   }
+ 
+@@ -195,8 +197,30 @@ namespace dxvk {
+   Rc<DxvkGpuQuery> DxvkGpuQueryAllocator::allocQuery() {
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+ 
+-    if (!m_free)
+-      createQueryPool();
++    if (!m_free) {
++      if (!m_blockHead)
++        createQueryPool();
++
++      // Take the block that has been waiting the longest. All of its
++      // queries have been returned, so the GPU is done with them.
++      DxvkGpuQueryBlock* block = m_blockHead;
++
++      if (!block)
++        return nullptr;
++
++      if (!(m_blockHead = std::exchange(block->next, nullptr)))
++        m_blockTail = nullptr;
++
++      auto vk = m_device->vkd();
++      vk->vkResetQueryPool(vk->device(), block->pool, block->first, block->count);
++
++      block->returned = 0u;
++
++      for (uint32_t i = 0; i < block->count; i++)
++        block->queries[i].m_next = i + 1u < block->count ? &block->queries[i + 1u] : nullptr;
++
++      m_free = block->queries;
++    }
+ 
+     return std::exchange(m_free, m_free->m_next);
+   }
+@@ -204,7 +228,19 @@ namespace dxvk {
+ 
+   void DxvkGpuQueryAllocator::freeQuery(DxvkGpuQuery* query) {
+     std::lock_guard<dxvk::mutex> lock(m_mutex);
+-    query->m_next = std::exchange(m_free, query);
++
++    if (++query->m_block->returned == query->m_block->count)
++      addBlock(query->m_block);
++  }
++
++
++  void DxvkGpuQueryAllocator::addBlock(DxvkGpuQueryBlock* block) {
++    if (m_blockTail)
++      m_blockTail->next = block;
++    else
++      m_blockHead = block;
++
++    m_blockTail = block;
+   }
+ 
+ 
+@@ -241,17 +277,26 @@ namespace dxvk {
+     pool.pool = queryPool;
+     pool.queries = new DxvkGpuQuery [m_queryPoolSize];
+ 
++    constexpr uint32_t BlockSize = 256u;
++    uint32_t blockCount = (m_queryPoolSize + BlockSize - 1u) / BlockSize;
++    pool.blocks = new DxvkGpuQueryBlock [blockCount];
++
++    for (uint32_t i = 0; i < blockCount; i++) {
++      auto& block = pool.blocks[i];
++      block.pool = queryPool;
++      block.first = i * BlockSize;
++      block.count = std::min(BlockSize, m_queryPoolSize - block.first);
++      block.queries = &pool.queries[block.first];
++      addBlock(&block);
++    }
++
+     for (uint32_t i = 0; i < m_queryPoolSize; i++) {
+       auto& query = pool.queries[i];
+       query.m_allocator = this;
+       query.m_pool = queryPool;
+       query.m_index = i;
+-
+-      if (i + 1u < m_queryPoolSize)
+-        query.m_next = &pool.queries[i + 1u];
++      query.m_block = &pool.blocks[i / BlockSize];
+     }
+-
+-    m_free = &pool.queries[0u];
+   }
+ 
+ 
+@@ -346,8 +391,6 @@ namespace dxvk {
+ 
+     std::pair<VkQueryPool, uint32_t> handle = q->getQuery();
+ 
+-    cmd->resetQuery(handle.first, handle.second);
+-
+     cmd->cmdWriteTimestamp(DxvkCmdBuffer::ExecBuffer,
+       VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+       handle.first, handle.second);
+@@ -417,9 +460,7 @@ namespace dxvk {
+         q->addGpuQuery(array.gpuQuery);
+       }
+ 
+-      // Actually reset and begin the query
+-      cmd->resetQuery(handle.first, handle.second);
+-
++      // Begin the query, the allocator has already reset it
+       if (type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT)
+         cmd->cmdBeginQueryIndexed(handle.first, handle.second, flags, index);
+       else
+diff --git a/src/dxvk/dxvk_gpu_query.h b/src/dxvk/dxvk_gpu_query.h
+index f763a9c..cfc3830 100644
+--- a/src/dxvk/dxvk_gpu_query.h
++++ b/src/dxvk/dxvk_gpu_query.h
+@@ -97,6 +97,24 @@ namespace dxvk {
+   };
+ 
+ 
++  class DxvkGpuQuery;
++
++  /**
++   * \brief Block of queries that are reset together
++   *
++   * Resetting queries one by one costs a round trip to the
++   * kernel each time on some drivers.
++   */
++  struct DxvkGpuQueryBlock {
++    VkQueryPool         pool      = VK_NULL_HANDLE;
++    DxvkGpuQuery*       queries   = nullptr;
++    uint32_t            first     = 0u;
++    uint32_t            count     = 0u;
++    uint32_t            returned  = 0u;
++    DxvkGpuQueryBlock*  next      = nullptr;
++  };
++
++
+   /**
+    * \brief Query handle
+    * 
+@@ -137,6 +155,7 @@ namespace dxvk {
+ 
+     DxvkGpuQueryAllocator*  m_allocator = nullptr;
+     DxvkGpuQuery*           m_next      = nullptr;
++    DxvkGpuQueryBlock*      m_block     = nullptr;
+ 
+     VkQueryPool             m_pool      = VK_NULL_HANDLE;
+     uint32_t                m_index     = 0u;
+@@ -288,6 +307,7 @@ namespace dxvk {
+      * 
+      * If possible, this returns a free query from an existing
+      * query pool. Otherwise, a new query pool will be created.
++     * The query is already reset.
+      * \returns Query handle
+      */
+     Rc<DxvkGpuQuery> allocQuery();
+@@ -307,6 +327,7 @@ namespace dxvk {
+     struct Pool {
+       VkQueryPool   pool    = VK_NULL_HANDLE;
+       DxvkGpuQuery* queries = nullptr;
++      DxvkGpuQueryBlock* blocks = nullptr;
+     };
+ 
+     DxvkDevice*       m_device        = nullptr;
+@@ -316,7 +337,12 @@ namespace dxvk {
+     dxvk::mutex       m_mutex;
+     std::list<Pool>   m_pools;
+ 
+-    DxvkGpuQuery*     m_free = nullptr;
++    DxvkGpuQuery*       m_free = nullptr;
++
++    DxvkGpuQueryBlock*  m_blockHead = nullptr;
++    DxvkGpuQueryBlock*  m_blockTail = nullptr;
++
++    void addBlock(DxvkGpuQueryBlock* block);
+ 
+     void createQueryPool();
+ 
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index dbbdbec..4d06a0e 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -273,9 +273,29 @@ namespace dxvk {
+ 
+       lock.lock();
+       m_finishQueue.pop();
++
++      // If the frame ends here, say so before cleaning up below. The
++      // application may be waiting for it in order to limit latency.
++      // The entry stays in the queue until that is done, since the
++      // queue being empty means that the presenter is not in use.
++      DxvkPresentInfo present = { };
++
++      if (entry.submit.cmdList != nullptr && !m_finishQueue.empty())
++        present = std::move(m_finishQueue.front().present);
++
+       m_finishCond.notify_all();
+       lock.unlock();
+ 
++      if (present.presenter != nullptr) {
++        present.presenter->signalFrame(present.frameId);
++        present.presenter = nullptr;
++
++        lock.lock();
++        m_finishQueue.pop();
++        m_finishCond.notify_all();
++        lock.unlock();
++      }
++
+       // Free the command list and associated objects now
+       if (entry.submit.cmdList != nullptr) {
+         entry.submit.cmdList->reset();
+-- 
+2.54.0.windows.1
+

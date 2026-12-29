@@ -1,0 +1,17 @@
+name: Idea
+description: Suggest an improvement for players or modders
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What would you like to do?
+      description: Tell us where the current behaviour gets in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: How would your change work?
+      description: Give an example and explain how someone could test it.
+    validations:
+      required: true

@@ -1,0 +1,722 @@
+From 4e009c3501de9a37d531c15696a2f4d8c6932302 Mon Sep 17 00:00:00 2001
+Date: Sat, 26 Dec 2026 07:07:40 -0700
+Subject: [PATCH] D3D9: Extended sRGB HDR output decode, output-depth
+ triangular dithering, and swapchain status
+
+---
+ src/d3d9/d3d9.def                         |   2 +
+ src/d3d9/d3d9.sym                         |   2 +
+ src/d3d9/d3d9_main.cpp                    |   8 ++
+ src/d3d9/d3d9_monitor.cpp                 |   1 +
+ src/d3d9/d3d9_swapchain.cpp               | 117 ++++++++++++++++++++++
+ src/d3d9/d3d9_swapchain.h                 |   8 ++
+ src/dxvk/dxvk_presenter.cpp               |  17 ++++
+ src/dxvk/dxvk_presenter.h                 |  18 ++++
+ src/dxvk/dxvk_swapchain_blitter.cpp       |  72 ++++++++++++-
+ src/dxvk/dxvk_swapchain_blitter.h         |  29 +++++-
+ src/dxvk/shaders/dxvk_color_space.glsl    |  18 ++++
+ src/dxvk/shaders/dxvk_present_common.glsl |  59 ++++++++---
+ 12 files changed, 334 insertions(+), 17 deletions(-)
+
+diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
+index 6407ec8..d3c0684 100644
+--- a/src/d3d9/d3d9.def
++++ b/src/d3d9/d3d9.def
+@@ -31,3 +31,5 @@ EXPORTS
+ 
+   DxvkAntiLagInput
+   DxvkAntiLagStatus
++  DxvkOutputSetConfig
++  DxvkOutputGetStatus
+diff --git a/src/d3d9/d3d9.sym b/src/d3d9/d3d9.sym
+index 8e4e701..4179292 100644
+--- a/src/d3d9/d3d9.sym
++++ b/src/d3d9/d3d9.sym
+@@ -22,6 +22,8 @@
+     Direct3DCreate9On12Ex;
+     DxvkAntiLagInput;
+     DxvkAntiLagStatus;
++    DxvkOutputSetConfig;
++    DxvkOutputGetStatus;
+ 
+   local:
+     *;
+diff --git a/src/d3d9/d3d9_main.cpp b/src/d3d9/d3d9_main.cpp
+index 5f3cd33..b941cfb 100644
+--- a/src/d3d9/d3d9_main.cpp
++++ b/src/d3d9/d3d9_main.cpp
+@@ -39,6 +39,14 @@ extern "C" {
+     return antiLag ? antiLag->status() : 0;
+   }
+ 
++  DLLEXPORT void __stdcall DxvkOutputSetConfig(float paperWhiteNits, int encodeMode, float ditherStrength) {
++    dxvk::D3D9SwapChainEx::SetOutputConfig(paperWhiteNits, encodeMode, ditherStrength);
++  }
++
++  DLLEXPORT int __stdcall DxvkOutputGetStatus(void) {
++    return dxvk::D3D9SwapChainEx::GetOutputStatus();
++  }
++
+   DLLEXPORT IDirect3D9* __stdcall Direct3DCreate9(UINT nSDKVersion) {
+     IDirect3D9Ex* pDirect3D = nullptr;
+     dxvk::CreateD3D9(false, &pDirect3D, nullptr, 0);
+diff --git a/src/d3d9/d3d9_monitor.cpp b/src/d3d9/d3d9_monitor.cpp
+index 877a607..ec2dcf7 100644
+--- a/src/d3d9/d3d9_monitor.cpp
++++ b/src/d3d9/d3d9_monitor.cpp
+@@ -9,6 +9,7 @@ namespace dxvk {
+     case D3D9Format::A8R8G8B8:
+     case D3D9Format::X8R8G8B8: // This is still 32 bit even though the alpha is unspecified.
+     case D3D9Format::A2R10G10B10:
++    case D3D9Format::A16B16G16R16F:
+       return 32;
+ 
+     case D3D9Format::A1R5G5B5:
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index b403e5b..de50db3 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -11,6 +11,12 @@ namespace dxvk {
+   static dxvk::mutex s_antiLagMutex;
+   static std::vector<DxvkAntiLag*> s_antiLagDevices;
+ 
++  static dxvk::mutex s_outputMutex;
++  static std::vector<D3D9SwapChainEx*> s_outputSwapchains;
++  static float s_outputPaperWhiteNits = 200.0f;
++  static int32_t s_outputEncodeMode = 0;
++  static float s_outputDitherStrength = 0.0f;
++
+   static uint16_t MapGammaControlPoint(float x) {
+     if (x < 0.0f) x = 0.0f;
+     if (x > 1.0f) x = 1.0f;
+@@ -27,6 +33,7 @@ namespace dxvk {
+     , m_device           (pDevice->GetDXVKDevice())
+     , m_frameLatencyCap  (pDevice->GetOptions()->maxFrameLatency)
+     , m_adapter          (pAdapter)
++    , m_implicit         (implicit)
+     , m_swapchainExt     (this) {
+     this->NormalizePresentParameters(pPresentParams);
+     m_presentParams = *pPresentParams;
+@@ -56,6 +63,13 @@ namespace dxvk {
+       std::lock_guard lock(s_antiLagMutex);
+       s_antiLagDevices.push_back(m_antiLag.ptr());
+     }
++
++    if (m_implicit) {
++      std::lock_guard lock(s_outputMutex);
++      if (m_blitter)
++        m_blitter->setOutputConfig(s_outputPaperWhiteNits, s_outputEncodeMode, s_outputDitherStrength);
++      s_outputSwapchains.push_back(this);
++    }
+   }
+ 
+ 
+@@ -65,6 +79,13 @@ namespace dxvk {
+     if (this_thread::isInModuleDetachment())
+       return;
+ 
++    if (m_implicit) {
++      std::lock_guard lock(s_outputMutex);
++      auto it = std::find(s_outputSwapchains.begin(), s_outputSwapchains.end(), this);
++      if (it != s_outputSwapchains.end())
++        s_outputSwapchains.erase(it);
++    }
++
+     if (m_antiLag) {
+       std::lock_guard lock(s_antiLagMutex);
+       s_antiLagDevices.erase(std::find(s_antiLagDevices.begin(), s_antiLagDevices.end(), m_antiLag.ptr()));
+@@ -1188,6 +1209,102 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9SwapChainEx::SetOutputConfig(
++          float               paperWhiteNits,
++          int32_t             encodeMode,
++          float               ditherStrength) {
++    std::lock_guard lock(s_outputMutex);
++    s_outputPaperWhiteNits = paperWhiteNits;
++    s_outputEncodeMode     = encodeMode;
++    s_outputDitherStrength = ditherStrength;
++
++    for (D3D9SwapChainEx* sc : s_outputSwapchains) {
++      if (sc->m_blitter)
++        sc->m_blitter->setOutputConfig(paperWhiteNits, encodeMode, ditherStrength);
++    }
++  }
++
++
++  int32_t D3D9SwapChainEx::GetOutputStatus() {
++    std::lock_guard lock(s_outputMutex);
++    if (s_outputSwapchains.empty())
++      return 0;
++
++    D3D9SwapChainEx* sc = s_outputSwapchains.back();
++    if (!sc->m_wctx || !sc->m_wctx->presenter)
++      return 0;
++
++    PresenterOutputInfo info = sc->m_wctx->presenter->getOutputInfo();
++    int32_t bits = 0;
++    bool isFloat = false;
++    switch (info.surfaceFormat.format) {
++      case VK_FORMAT_B8G8R8A8_UNORM:
++      case VK_FORMAT_B8G8R8A8_SRGB:
++      case VK_FORMAT_R8G8B8A8_UNORM:
++      case VK_FORMAT_R8G8B8A8_SRGB:
++      case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
++      case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
++        bits = 8;
++        break;
++      case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
++      case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++        bits = 10;
++        break;
++      case VK_FORMAT_R16G16B16A16_UNORM:
++        bits = 16;
++        break;
++      case VK_FORMAT_R16G16B16A16_SFLOAT:
++        bits = 16;
++        isFloat = true;
++        break;
++      case VK_FORMAT_R5G6B5_UNORM_PACK16:
++      case VK_FORMAT_B5G6R5_UNORM_PACK16:
++      case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
++      case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
++      case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
++      case VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR:
++        bits = 5;
++        break;
++      default:
++        break;
++    }
++
++    int32_t cs = 0;
++    if (info.surfaceFormat.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
++      cs = 1;
++    else if (info.surfaceFormat.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
++      cs = 2;
++    else if (info.surfaceFormat.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT)
++      cs = 3;
++
++    int32_t pm = 0;
++    if (info.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR)
++      pm = 1;
++    else if (info.presentMode == VK_PRESENT_MODE_MAILBOX_KHR)
++      pm = 2;
++    else if (info.presentMode == VK_PRESENT_MODE_FIFO_KHR)
++      pm = 3;
++    else if (info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR)
++      pm = 4;
++
++    int32_t imgs = int32_t(std::min(info.imageCount, 15u));
++    int32_t status = (bits & 0x7F)
++                   | (isFloat ? 0x80 : 0)
++                   | ((cs & 0xF) << 8)
++                   | ((pm & 0xF) << 12)
++                   | ((imgs & 0xF) << 16)
++                   | (info.fullscreenMode == VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT ? (1 << 20) : 0);
++
++    if (sc->m_blitter) {
++      if (sc->m_blitter->getEncodeMode() == 1)
++        status |= (1 << 21);
++      if (sc->m_blitter->getDitherStrength() > 0.0f)
++        status |= (1 << 22);
++    }
++    return status;
++  }
++
++
+   uint32_t D3D9SwapChainEx::GetActualFrameLatency() {
+     if (m_antiLag && m_antiLag->enabled())
+       return 1u;
+diff --git a/src/d3d9/d3d9_swapchain.h b/src/d3d9/d3d9_swapchain.h
+index ae43421..bdc586d 100644
+--- a/src/d3d9/d3d9_swapchain.h
++++ b/src/d3d9/d3d9_swapchain.h
+@@ -141,6 +141,13 @@ namespace dxvk {
+ 
+     static Rc<DxvkAntiLag> GetAntiLag();
+ 
++    static void SetOutputConfig(
++            float               paperWhiteNits,
++            int32_t             encodeMode,
++            float               ditherStrength);
++
++    static int32_t GetOutputStatus();
++
+     void DestroyBackBuffers();
+ 
+     bool UpdateWindowCtx();
+@@ -189,6 +196,7 @@ namespace dxvk {
+     bool                      m_displayRefreshRateDirty = true;
+ 
+     bool                      m_warnedAboutGDIFallback = false;
++    bool                      m_implicit = false;
+ 
+     VkColorSpaceKHR           m_colorspace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+ 
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+index 9d43a27..7eb46d4 100644
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -639,6 +639,17 @@ namespace dxvk {
+   }
+ 
+ 
++  PresenterOutputInfo Presenter::getOutputInfo() {
++    std::lock_guard lock(m_surfaceMutex);
++    PresenterOutputInfo info;
++    info.surfaceFormat  = m_actualFormat;
++    info.presentMode    = m_presentMode;
++    info.fullscreenMode = m_fullscreenMode;
++    info.imageCount     = m_actualImageCount;
++    return info;
++  }
++
++
+   VkResult Presenter::recreateSwapChain() {
+     VkResult vr;
+ 
+@@ -932,12 +943,16 @@ namespace dxvk {
+       Logger::err(str::format("Presenter: Failed to create Vulkan swapchain: ", status));
+       return status;
+     }
++
++    m_actualFormat = surfaceFormat;
+     
+     // Import actual swap chain images
+     std::vector<VkImage> images;
+ 
+     if ((status = getSwapImages(images)))
+       return status;
++
++    m_actualImageCount = uint32_t(images.size());
+     
+     for (uint32_t i = 0; i < images.size(); i++) {
+       std::string debugName = str::format("Vulkan swap image ", i);
+@@ -2059,6 +2074,8 @@ namespace dxvk {
+     m_dynamicModes.clear();
+ 
+     m_swapchain = VK_NULL_HANDLE;
++    m_actualFormat = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
++    m_actualImageCount = 0u;
+     m_acquireStatus = VK_NOT_READY;
+ 
+     m_presentPending = false;
+diff --git a/src/dxvk/dxvk_presenter.h b/src/dxvk/dxvk_presenter.h
+index 23fa201..b585433 100644
+--- a/src/dxvk/dxvk_presenter.h
++++ b/src/dxvk/dxvk_presenter.h
+@@ -148,6 +148,16 @@ namespace dxvk {
+     uint64_t sleepCount = 0u;
+   };
+ 
++  /**
++   * \brief Active Vulkan swapchain output properties
++   */
++  struct PresenterOutputInfo {
++    VkSurfaceFormatKHR       surfaceFormat = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
++    VkPresentModeKHR         presentMode = VK_PRESENT_MODE_FIFO_KHR;
++    VkFullScreenExclusiveEXT fullscreenMode = VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
++    uint32_t                 imageCount = 0u;
++  };
++
+   /**
+    * \brief Vulkan presenter
+    * 
+@@ -351,6 +361,12 @@ namespace dxvk {
+      */
+     PresenterLatencyInfo queryLatencyStats();
+ 
++    /**
++     * \brief Queries active Vulkan swapchain output properties
++     * \returns Actual surface format, color space, present mode, image count and FSE mode
++     */
++    PresenterOutputInfo getOutputInfo();
++
+   private:
+ 
+     Rc<DxvkDevice>              m_device;
+@@ -391,6 +407,8 @@ namespace dxvk {
+     bool                        m_hasIncrementalPresent = false;
+ 
+     VkPresentModeKHR            m_presentMode = VK_PRESENT_MODE_FIFO_KHR;
++    VkSurfaceFormatKHR          m_actualFormat = { VK_FORMAT_UNDEFINED, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR };
++    uint32_t                    m_actualImageCount = 0u;
+ 
+     uint32_t                    m_imageIndex = 0;
+     uint32_t                    m_frameIndex = 0;
+diff --git a/src/dxvk/dxvk_swapchain_blitter.cpp b/src/dxvk/dxvk_swapchain_blitter.cpp
+index 9de9003..d8a640a 100644
+--- a/src/dxvk/dxvk_swapchain_blitter.cpp
++++ b/src/dxvk/dxvk_swapchain_blitter.cpp
+@@ -238,6 +238,64 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkSwapchainBlitter::setOutputConfig(
++          float               paperWhiteNits,
++          int32_t             encodeMode,
++          float               ditherStrength) {
++    std::unique_lock lock(m_mutex);
++    m_paperWhiteNits = paperWhiteNits > 0.0f ? paperWhiteNits : 200.0f;
++    m_encodeMode = encodeMode;
++    m_ditherStrength = ditherStrength > 0.0f ? ditherStrength : 0.0f;
++  }
++
++
++  int32_t DxvkSwapchainBlitter::getEncodeMode() {
++    std::unique_lock lock(m_mutex);
++    return m_encodeMode;
++  }
++
++
++  float DxvkSwapchainBlitter::getDitherStrength() {
++    std::unique_lock lock(m_mutex);
++    return m_ditherStrength;
++  }
++
++
++  static float computeDitherScale(VkFormat format, float strength) {
++    if (strength <= 0.0f)
++      return 0.0f;
++
++    switch (format) {
++      case VK_FORMAT_B8G8R8A8_UNORM:
++      case VK_FORMAT_B8G8R8A8_SRGB:
++      case VK_FORMAT_R8G8B8A8_UNORM:
++      case VK_FORMAT_R8G8B8A8_SRGB:
++      case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
++      case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
++        return strength / 255.0f;
++
++      case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
++      case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
++        return strength / 1023.0f;
++
++      case VK_FORMAT_R16G16B16A16_UNORM:
++        return strength / 65535.0f;
++
++      case VK_FORMAT_R5G6B5_UNORM_PACK16:
++      case VK_FORMAT_B5G6R5_UNORM_PACK16:
++      case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
++      case VK_FORMAT_B5G5R5A1_UNORM_PACK16:
++      case VK_FORMAT_R5G5B5A1_UNORM_PACK16:
++      case VK_FORMAT_A1B5G5R5_UNORM_PACK16_KHR:
++        return strength / 31.0f;
++
++      default:
++        // Floating-point swapchains (e.g. R16G16B16A16_SFLOAT scRGB) do not quantize to UNORM.
++        return 0.0f;
++    }
++  }
++
++
+   void DxvkSwapchainBlitter::performDraw(
+     const Rc<DxvkCommandList>&ctx,
+     const Rc<DxvkImageView>&  dstView,
+@@ -286,6 +344,9 @@ namespace dxvk {
+ 
+     ctx->cmdSetScissor(1, &scissor);
+ 
++    bool dstIsHdr = dstColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT
++                 || dstColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
++
+     DxvkSwapchainPipelineKey key;
+     key.srcSpace = srcColorSpace;
+     key.srcSamples = srcView->image()->info().sampleCount;
+@@ -296,6 +357,7 @@ namespace dxvk {
+     key.needsBlit = dstRect.extent != srcRect.extent;
+     key.compositeHud = composite && m_hudSrv;
+     key.compositeCursor = composite && m_cursorView;
++    key.srcExtSrgb = (m_encodeMode == 1 && dstIsHdr) ? VK_TRUE : VK_FALSE;
+ 
+     VkPipeline pipeline = getBlitPipeline(key);
+ 
+@@ -341,6 +403,8 @@ namespace dxvk {
+     args.cursorExtent = m_cursorRect.extent;
+     args.samplerGamma = m_samplerGamma->getDescriptor().samplerIndex;
+     args.samplerCursor = cursorSampler;
++    args.paperWhiteScale = m_paperWhiteNits / 80.0f;
++    args.ditherScale = computeDitherScale(dstView->info().format, m_ditherStrength);
+ 
+     ctx->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer,
+       VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+@@ -714,7 +778,7 @@ namespace dxvk {
+     const DxvkSwapchainPipelineKey&   key) {
+     auto vk = m_device->vkd();
+ 
+-    static const std::array<VkSpecializationMapEntry, 8> specMap = {{
++    static const std::array<VkSpecializationMapEntry, 9> specMap = {{
+       { 0, offsetof(SpecConstants, sampleCount),    sizeof(VkSampleCountFlagBits) },
+       { 1, offsetof(SpecConstants, gammaBound),     sizeof(VkBool32) },
+       { 2, offsetof(SpecConstants, srcSpace),       sizeof(VkColorSpaceKHR) },
+@@ -723,22 +787,24 @@ namespace dxvk {
+       { 5, offsetof(SpecConstants, dstIsSrgb),      sizeof(VkBool32) },
+       { 6, offsetof(SpecConstants, compositeHud),   sizeof(VkBool32) },
+       { 7, offsetof(SpecConstants, compositeCursor),sizeof(VkBool32) },
++      { 8, offsetof(SpecConstants, srcExtSrgb),     sizeof(VkBool32) },
+     }};
+ 
+     SpecConstants specConstants = { };
+     specConstants.sampleCount = key.srcSamples;
+-    specConstants.gammaBound = key.needsGamma && key.srcSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
++    specConstants.gammaBound = key.needsGamma && !key.srcExtSrgb && key.srcSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+     specConstants.srcSpace = key.srcSpace;
+     specConstants.srcIsSrgb = key.srcIsSrgb;
+     specConstants.dstSpace = key.dstSpace;
+     specConstants.dstIsSrgb = lookupFormatInfo(key.dstFormat)->flags.test(DxvkFormatFlag::ColorSpaceSrgb);
+     specConstants.compositeCursor = key.compositeCursor;
+     specConstants.compositeHud = key.compositeHud;
++    specConstants.srcExtSrgb = key.srcExtSrgb;
+ 
+     // Avoid redundant color space conversions if color spaces
+     // and images properties match and we don't do a resolve
+     if (key.srcSpace == key.dstSpace && key.srcSamples == VK_SAMPLE_COUNT_1_BIT
+-     && !key.compositeCursor && !key.compositeHud) {
++     && !key.compositeCursor && !key.compositeHud && !key.srcExtSrgb) {
+       specConstants.srcSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+       specConstants.dstSpace = VK_COLOR_SPACE_PASS_THROUGH_EXT;
+     }
+diff --git a/src/dxvk/dxvk_swapchain_blitter.h b/src/dxvk/dxvk_swapchain_blitter.h
+index 555930f..aa6916c 100644
+--- a/src/dxvk/dxvk_swapchain_blitter.h
++++ b/src/dxvk/dxvk_swapchain_blitter.h
+@@ -49,6 +49,8 @@ namespace dxvk {
+     VkBool32 compositeHud = VK_FALSE;
+     /// Bit indicating whether the software cursor needs to be composited
+     VkBool32 compositeCursor = VK_FALSE;
++    /// Bit indicating whether the source image is Extended sRGB to decode to scRGB
++    VkBool32 srcExtSrgb = VK_FALSE;
+ 
+     size_t hash() const {
+       DxvkHashState hash;
+@@ -61,6 +63,7 @@ namespace dxvk {
+       hash.add(uint32_t(needsGamma));
+       hash.add(uint32_t(compositeHud));
+       hash.add(uint32_t(compositeCursor));
++      hash.add(uint32_t(srcExtSrgb));
+       return hash;
+     }
+ 
+@@ -73,7 +76,8 @@ namespace dxvk {
+           && needsBlit == other.needsBlit
+           && needsGamma == other.needsGamma
+           && compositeHud == other.compositeHud
+-          && compositeCursor == other.compositeCursor;
++          && compositeCursor == other.compositeCursor
++          && srcExtSrgb == other.srcExtSrgb;
+     }
+   };
+ 
+@@ -175,6 +179,22 @@ namespace dxvk {
+     void setCursorPos(
+             VkRect2D            rect);
+ 
++    /**
++     * \brief Configures Extended sRGB HDR decode and final-pass dithering
++     *
++     * \param [in] paperWhiteNits Paper white luminance in nits (used when encodeMode == 1)
++     * \param [in] encodeMode 0 = standard DXVK path, 1 = decode Extended sRGB to scRGB
++     * \param [in] ditherStrength Triangular IGN dither amplitude in output LSB steps (0 = off)
++     */
++    void setOutputConfig(
++            float               paperWhiteNits,
++            int32_t             encodeMode,
++            float               ditherStrength);
++
++    int32_t getEncodeMode();
++
++    float getDitherStrength();
++
+   private:
+ 
+     struct SpecConstants {
+@@ -186,6 +206,7 @@ namespace dxvk {
+       VkBool32 dstIsSrgb;
+       VkBool32 compositeHud;
+       VkBool32 compositeCursor;
++      VkBool32 srcExtSrgb;
+     };
+ 
+     struct PushConstants {
+@@ -196,6 +217,8 @@ namespace dxvk {
+       VkExtent2D cursorExtent;
+       uint32_t   samplerGamma;
+       uint32_t   samplerCursor;
++      float      paperWhiteScale;
++      float      ditherScale;
+     };
+ 
+     struct CursorSpecConstants {
+@@ -231,6 +254,10 @@ namespace dxvk {
+     Rc<DxvkImageView>   m_hudRtv;
+     Rc<DxvkImageView>   m_hudSrv;
+ 
++    float               m_paperWhiteNits = 200.0f;
++    int32_t             m_encodeMode = 0;
++    float               m_ditherStrength = 0.0f;
++
+     const DxvkPipelineLayout* m_blitLayout = nullptr;
+     const DxvkPipelineLayout* m_cursorLayout = nullptr;
+ 
+diff --git a/src/dxvk/shaders/dxvk_color_space.glsl b/src/dxvk/shaders/dxvk_color_space.glsl
+index bc40cdc..49ebfd5 100644
+--- a/src/dxvk/shaders/dxvk_color_space.glsl
++++ b/src/dxvk/shaders/dxvk_color_space.glsl
+@@ -36,6 +36,24 @@ vec3 srgb_to_linear(vec3 srgb) {
+   return mix(hiPart, loPart, isLo);
+ }
+ 
++// Extended sRGB (IEC 61966-2-1 analytic extension for values > 1.0, NaN-safe for < 0.0)
++vec3 srgb_to_linear_ext(vec3 srgb) {
++  vec3 a = max(srgb, vec3(0.0f));
++  bvec3 isLo = lessThanEqual(a, vec3(0.04045f));
++
++  vec3 loPart = a / 12.92f;
++  vec3 hiPart = pow((a + 0.055f) / 1.055f, vec3(12.0f / 5.0f));
++  return mix(hiPart, loPart, isLo);
++}
++
++// Spatial triangular Interleaved Gradient Noise in [-1, +1] (frame-rate independent)
++float triangular_dither(vec2 pos) {
++  float u = fract(52.9829189f * fract(dot(pos, vec2(0.06711056f, 0.00583715f))));
++  float orig = u * 2.0f - 1.0f;
++  float sgn = orig >= 0.0f ? 1.0f : -1.0f;
++  return sgn * (1.0f - sqrt(max(1.0f - abs(orig), 0.0f)));
++}
++
+ 
+ // Perceptual quantizer conversion
+ vec3 nits_to_pq(vec3 nits) {
+diff --git a/src/dxvk/shaders/dxvk_present_common.glsl b/src/dxvk/shaders/dxvk_present_common.glsl
+index 5836e44..99cd04b 100644
+--- a/src/dxvk/shaders/dxvk_present_common.glsl
++++ b/src/dxvk/shaders/dxvk_present_common.glsl
+@@ -12,6 +12,7 @@ layout(constant_id = 4) const uint c_dst_color_space = VK_COLOR_SPACE_SRGB_NONLI
+ layout(constant_id = 5) const bool c_dst_is_srgb = true;
+ layout(constant_id = 6) const bool c_composite_hud = false;
+ layout(constant_id = 7) const bool c_composite_cursor = false;
++layout(constant_id = 8) const bool c_src_ext_srgb = false;
+ 
+ layout(set = 0, binding = 0) uniform sampler s_samplers[];
+ 
+@@ -30,6 +31,8 @@ uniform present_info_t {
+   ivec2 cursor_extent;
+   uint sampler_gamma;
+   uint sampler_cursor;
++  float paper_white_scale;
++  float dither_scale;
+ };
+ 
+ 
+@@ -64,7 +67,22 @@ vec4 composite_image(vec4 color) {
+ }
+ 
+ 
++vec3 apply_dither_unorm(vec3 c) {
++  if (dither_scale > 0.0f) {
++    float tri = triangular_dither(gl_FragCoord.xy);
++    vec3 mask = step(vec3(1e-6f), c) * step(c, vec3(1.0f - 1e-6f));
++    c = clamp(c + tri * dither_scale * mask, vec3(0.0f), vec3(1.0f));
++  }
++  return c;
++}
++
++
+ vec4 input_to_sc_rgb(vec4 color) {
++  if (c_src_ext_srgb) {
++    color.rgb = srgb_to_linear_ext(color.rgb) * paper_white_scale;
++    return color;
++  }
++
+   switch (c_src_color_space) {
+     default:
+     case VK_COLOR_SPACE_PASS_THROUGH_EXT:
+@@ -72,7 +90,7 @@ vec4 input_to_sc_rgb(vec4 color) {
+ 
+     case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: {
+       if (!c_src_is_srgb)
+-        color.rgb = srgb_to_linear(color.rgb);
++        color.rgb = srgb_to_linear(clamp(color.rgb, vec3(0.0f), vec3(1.0f)));
+ 
+       color.rgb = nits_to_sc_rgb(color.rgb * SDR_NITS);
+       return color;
+@@ -95,9 +113,9 @@ vec4 sc_rgb_to_output(vec4 color) {
+     // the lookup, and then convert back to scRGB as necessary
+     if (c_src_color_space != VK_COLOR_SPACE_PASS_THROUGH_EXT) {
+       color.rgb = sc_rgb_to_nits(color.rgb) / SDR_NITS;
+-      color.rgb = linear_to_srgb(color.rgb);
++      color.rgb = linear_to_srgb(clamp(color.rgb, vec3(0.0f), vec3(1.0f)));
+     } else if (c_src_is_srgb) {
+-      color.rgb = linear_to_srgb(color.rgb);
++      color.rgb = linear_to_srgb(clamp(color.rgb, vec3(0.0f), vec3(1.0f)));
+     }
+ 
+     color.rgb = vec3(
+@@ -106,30 +124,44 @@ vec4 sc_rgb_to_output(vec4 color) {
+       texture(sampler1D(s_gamma, s_samplers[sampler_gamma]), color.b).b);
+ 
+     if (c_dst_color_space != VK_COLOR_SPACE_PASS_THROUGH_EXT) {
+-      color.rgb = srgb_to_linear(color.rgb);
++      color.rgb = srgb_to_linear(clamp(color.rgb, vec3(0.0f), vec3(1.0f)));
+       color.rgb = nits_to_sc_rgb(color.rgb * SDR_NITS);
+-    } else if (c_dst_is_srgb) {
+-      color.rgb = srgb_to_linear(color.rgb);
+     }
+   }
+ 
+   switch (c_dst_color_space) {
+     default:
+-    case VK_COLOR_SPACE_PASS_THROUGH_EXT:
+-      // If we applied a gamma curve, the output is already correct
+-      if (!c_gamma && c_src_is_srgb != c_dst_is_srgb) {
+-        color.rgb = c_src_is_srgb
++    case VK_COLOR_SPACE_PASS_THROUGH_EXT: {
++      bool inLinear = !c_gamma && c_src_is_srgb;
++
++      if (dither_scale > 0.0f) {
++        color.rgb = clamp(color.rgb, vec3(0.0f), vec3(1.0f));
++        if (inLinear)
++          color.rgb = linear_to_srgb(color.rgb);
++        color.rgb = apply_dither_unorm(color.rgb);
++        if (c_dst_is_srgb)
++          color.rgb = srgb_to_linear(color.rgb);
++      } else if (inLinear != c_dst_is_srgb) {
++        color.rgb = clamp(color.rgb, vec3(0.0f), vec3(1.0f));
++        color.rgb = inLinear
+           ? linear_to_srgb(color.rgb)
+           : srgb_to_linear(color.rgb);
+       }
+ 
+       return color;
++    }
+ 
+     case VK_COLOR_SPACE_SRGB_NONLINEAR_KHR: {
+-      color.rgb = sc_rgb_to_nits(color.rgb) / SDR_NITS;
++      color.rgb = clamp(sc_rgb_to_nits(color.rgb) / SDR_NITS, vec3(0.0f), vec3(1.0f));
+ 
+-      if (!c_dst_is_srgb)
++      if (dither_scale > 0.0f) {
+         color.rgb = linear_to_srgb(color.rgb);
++        color.rgb = apply_dither_unorm(color.rgb);
++        if (c_dst_is_srgb)
++          color.rgb = srgb_to_linear(color.rgb);
++      } else if (!c_dst_is_srgb) {
++        color.rgb = linear_to_srgb(color.rgb);
++      }
+ 
+       return color;
+     }
+@@ -139,7 +171,8 @@ vec4 sc_rgb_to_output(vec4 color) {
+ 
+     case VK_COLOR_SPACE_HDR10_ST2084_EXT:
+       color.rgb = rec709_to_rec2020 * color.rgb;
+-      color.rgb = nits_to_pq(sc_rgb_to_nits(color.rgb));
++      color.rgb = nits_to_pq(sc_rgb_to_nits(max(color.rgb, vec3(0.0f))));
++      color.rgb = apply_dither_unorm(color.rgb);
+       return color;
+   }
+ }
+-- 
+2.54.0.windows.1
+

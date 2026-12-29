@@ -1,0 +1,4844 @@
+Subject: [PATCH] The render thread no longer waits for textures, shaders, pipelines and memory
+
+Managed textures are copied to the card ahead of their first draw, cached shaders are read in one go, known pipelines are built before
+they are needed, fresh memory is not cleared twice, old views are unmapped and new memory is mapped on another thread. Commits:
+- Catch late managed texture copies and stale pixels on first use
+- Prioritize newly streamed textures without extending their lifetime
+- Move first-use copies into spare time at frame boundaries
+- Measure how many first-use copies remain during draws
+- Isolate first-draw timings and exercise concurrent texture release
+- Keep cold staging allocation and partial dirty regions out of Present
+- Building a pipeline part no longer holds up threads that look for a shader
+- [dxvk] Avoid per-field file reads on shader cache hits
+- [d3d9] Avoid faulting zero-filled texture pages before first use
+- [d3d9] Retire texture views off the render thread within the mapping budget
+- [dxvk] Keep shader registration independent of pipeline and layout construction
+- [dxvk] Keep cache writes and first-use work out of shared hot paths
+- [dxvk] Separate CS, submission and GPU stalls in opt-in traces
+- [d3d9] Prepare known pipelines before games register shaders at draw time
+- [dxvk] Preserve short batches of shaders across abrupt game exits
+- [dxvk] Avoid futile residency moves for imported swapchain images
+- [dxvk] Avoid recompiling worker-built shader libraries at first use
+- [tests] Check that damaged or stale replay records fall back to real draws
+- [dxvk] Shorten 32-bit memory stalls and map spare BAR space off-thread
+- [dxvk] Keep mid-size streamed textures within 8 MiB growth steps on x86
+- [dxvk] Keep timestamp resets valid on transfer-only queues
+- Background work that fails no longer stops the game or leaves a pipeline unfinished
+---
+diff --git a/dxvk.conf b/dxvk.conf
+index 2fadda1..7411116 100644
+--- a/dxvk.conf
++++ b/dxvk.conf
+@@ -837,6 +837,13 @@
+ # d3d9.textureMemory = 100
+ 
+ 
++# Percentage of the frame time spent uploading managed textures at Present.
++# Set to 0 to defer uploads until first use. DXVK_UPLOAD_AHEAD overrides
++# this value. DXVK_UPLOAD_AHEAD_LOG=1 logs upload statistics once a second.
++
++# d3d9.uploadAhead = 10
++
++
+ # Hide integrated graphics from applications
+ #
+ # Only has an effect when dedicated GPUs are present on the system. It is
+diff --git a/src/d3d9/d3d9_common_texture.cpp b/src/d3d9/d3d9_common_texture.cpp
+index bfaaa22..025756e 100644
+--- a/src/d3d9/d3d9_common_texture.cpp
++++ b/src/d3d9/d3d9_common_texture.cpp
+@@ -33,10 +33,6 @@ namespace dxvk {
+       AddDirtyBox(nullptr, i);
+     }
+ 
+-    if (IsPoolManaged(m_desc.Pool)) {
+-      SetAllNeedUpload();
+-    }
+-
+     m_mapping = pDevice->LookupFormat(m_desc.Format);
+ 
+     m_mapMode        = DetermineMapMode();
+@@ -101,6 +97,9 @@ namespace dxvk {
+       m_data = MemoryFileRegion(*m_device->GetAllocator(), GetTotalSize());
+     else if (m_mapMode != D3D9_COMMON_TEXTURE_MAP_MODE_NONE && m_desc.Pool != D3DPOOL_DEFAULT)
+       EnsureBufferExists(false); // No need to initialize here, D3D9Initializer takes care of that.
++
++    if (IsManaged())
++      SetAllNeedUpload();
+   }
+ 
+ 
+@@ -378,7 +377,7 @@ namespace dxvk {
+ 
+         if (m_totalSize > unpaddedSize)
+           std::memset(m_buffer->mapPtr(unpaddedSize), 0u, m_totalSize - unpaddedSize);
+-      } else if (m_data)
++      } else if (m_data && !m_data.isFresh())
+         std::memcpy(m_buffer->mapPtr(0), m_data.map(), m_totalSize);
+       else
+         std::memset(m_buffer->mapPtr(0), 0, m_totalSize);
+@@ -795,13 +794,30 @@ namespace dxvk {
+   }
+ 
+ 
++  void D3D9CommonTexture::SetAllNeedUpload(UINT Layer) {
++    // The fixed-size bitset also covers non-existent mips. Those bits
++    // would keep NeedsAnyUpload true after the last real mip is done.
++    if (!m_device->GetOptions()->uploadAhead && Layer == AllLayers && !IsAutomaticMip()) {
++      m_needsUpload.setAll();
++      return;
++    }
++
++    UINT first = Layer == AllLayers ? 0 : Layer;
++    UINT end = Layer == AllLayers ? m_desc.ArraySize : Layer + 1;
++    for (UINT a = first; a < end; a++) {
++      for (UINT m = 0; m < ExposedMipLevels(); m++)
++        SetNeedsUpload(CalcSubresource(a, m), true);
++    }
++  }
++
++
+   void D3D9CommonTexture::PreLoadAll() {
+     if (!IsManaged())
+       return;
+ 
+     auto lock = m_device->LockDevice();
+-    m_device->UploadManagedTexture(this);
+-    m_device->MarkTextureUploaded(this);
++    if (m_device->UploadManagedTexture(this))
++      m_device->MarkTextureUploaded(this);
+   }
+ 
+ 
+@@ -809,13 +825,8 @@ namespace dxvk {
+     if (IsManaged()) {
+       auto lock = m_device->LockDevice();
+ 
+-      if (NeedsUpload(Subresource)) {
++      if (NeedsUpload(Subresource))
+         m_device->FlushImage(this, Subresource);
+-        SetNeedsUpload(Subresource, false);
+-
+-        if (!NeedsAnyUpload())
+-          m_device->MarkTextureUploaded(this);
+-      }
+     }
+   }
+ 
+diff --git a/src/d3d9/d3d9_common_texture.h b/src/d3d9/d3d9_common_texture.h
+index 6f6b592..06ed0ad 100644
+--- a/src/d3d9/d3d9_common_texture.h
++++ b/src/d3d9/d3d9_common_texture.h
+@@ -72,6 +72,7 @@ namespace dxvk {
+   using D3D9SubresourceBitset = bit::bitset<caps::MaxSubresources>;
+ 
+   class D3D9CommonTexture {
++    friend class D3D9DeviceEx;
+ 
+   public:
+ 
+@@ -162,6 +163,10 @@ namespace dxvk {
+      */
+     void* GetData(UINT Subresource);
+ 
++    bool HasFreshBacking() const {
++      return !m_importedPointer && !m_buffer && m_data.isFresh();
++    }
++
+     const Rc<DxvkBuffer>& GetBuffer() const {
+       return m_buffer;
+     }
+@@ -278,8 +283,8 @@ namespace dxvk {
+       return Face * m_desc.MipLevels + MipLevel;
+     }
+ 
+-    void UnmapData() {
+-      m_data.unmap();
++    void UnmapData(bool Defer = false) {
++      m_data.unmap(Defer);
+     }
+ 
+     /**
+@@ -403,17 +408,7 @@ namespace dxvk {
+             bool                   Srgb);
+     D3D9SubresourceBitset& GetUploadBitmask() { return m_needsUpload; }
+ 
+-    void SetAllNeedUpload() {
+-      if (likely(!IsAutomaticMip())) {
+-        m_needsUpload.setAll();
+-      } else {
+-        for (uint32_t a = 0; a < m_desc.ArraySize; a++) {
+-          for (uint32_t m = 0; m < ExposedMipLevels(); m++) {
+-            SetNeedsUpload(CalcSubresource(a, m), true);
+-          }
+-        }
+-      }
+-    }
++    void SetAllNeedUpload(UINT Layer = AllLayers);
+     void SetNeedsUpload(UINT Subresource, bool upload) { m_needsUpload.set(Subresource, upload); }
+     bool NeedsUpload(UINT Subresource) const { return m_needsUpload.get(Subresource); }
+     bool NeedsAnyUpload() { return m_needsUpload.any(); }
+@@ -563,6 +558,12 @@ namespace dxvk {
+ 
+     D3D9SubresourceBitset         m_needsUpload = { };
+ 
++    // Intrusive list of unlocked textures. The device owns the head only.
++    D3D9CommonTexture**           m_uploadPrev = nullptr;
++    D3D9CommonTexture*            m_uploadNext = nullptr;
++    UINT                          m_uploadSubresource = 0;
++    UINT                          m_uploadRows = 0;
++
+     DWORD                         m_exposedMipLevels = 0;
+ 
+     bool                          m_needsMipGen = false;
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 0e84a5f..66c3197 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -46,7 +46,7 @@ namespace dxvk {
+     , m_behaviorFlags      ( BehaviorFlags )
+     , m_adapter            ( pAdapter )
+     , m_dxvkDevice         ( dxvkDevice )
+-    , m_memoryAllocator    ( )
++    , m_memoryAllocator    ( m_d3d9Options.textureMemory )
+     , m_shaderAllocator    ( )
+     , m_ffModules          ( this )
+     , m_shaderModules      ( new D3D9ShaderModuleSet )
+@@ -68,6 +68,8 @@ namespace dxvk {
+       m_dxvkDevice->setSubmissionTimeout(-1ull);
+ 
+     InitShaderOptions();
++    m_dxvkDevice->enablePipelineReplay(m_ffModules.GetShader<D3D9ShaderType::VertexShader>(),
++      m_ffModules.GetShader<D3D9ShaderType::PixelShader>());
+ 
+     // If we can SWVP, then we use an extended constant set
+     // as SWVP has many more slots available than HWVP.
+@@ -1138,7 +1140,9 @@ namespace dxvk {
+         VkOffset3D offset = util::computeMipLevelOffset(mip0Offset, srcMip);
+ 
+         // The source surface must be in D3DPOOL_SYSTEMMEM so we just treat it as just another texture upload except with a different source.
+-        UpdateTextureFromBuffer(dstTexInfo, srcTexInfo, dstSubresource, srcSubresource, offset, extent, offset);
++        // Keep the dirty boxes if the source cannot be mapped, so that the next call copies it.
++        if (unlikely(!UpdateTextureFromBuffer(dstTexInfo, srcTexInfo, dstSubresource, srcSubresource, offset, extent, offset)))
++          return D3DERR_OUTOFVIDEOMEMORY;
+ 
+         // The contents of the mapping no longer match the image.
+         dstTexInfo->SetNeedsReadback(dstSubresource, true);
+@@ -4882,15 +4886,6 @@ namespace dxvk {
+ 
+ 
+   void D3D9DeviceEx::ThrottleAllocation() {
+-    // Threshold at which to submit eagerly. This is useful to ensure
+-    // that staging buffer memory gets recycled relatively soon.
+-    constexpr VkDeviceSize MaxMemoryPerSubmission = (env::is32BitHostPlatform() ? 10u : 30u) << 20u;
+-
+-    // Treshold for staging memory in flight. Since the staging buffer granularity
+-    // is somewhat coars, it is possible for one additional allocation to be in use,
+-    // but otherwise this is a hard upper bound.
+-    constexpr VkDeviceSize MaxMemoryInFlight = MaxMemoryPerSubmission * 3u;
+-
+     DxvkStagingBufferStats stats = GetStagingMemoryStatistics();
+ 
+     VkDeviceSize stagingBufferAllocated = stats.allocatedTotal;
+@@ -5101,6 +5096,11 @@ namespace dxvk {
+     // Don't use MapTexture here to keep the mapped list small while the resource is still locked.
+     void* mapPtr = pResource->GetData(Subresource);
+ 
++    // A fresh section can reach its first mapping here. If Windows
++    // cannot fit it, buffer migration cannot read its contents either.
++    if (unlikely(!mapPtr && pResource->m_data))
++      return D3DERR_OUTOFVIDEOMEMORY;
++
+     bool needsBuffer = mapPtr == nullptr;
+     needsBuffer |= pResource->GetBuffer() == nullptr && (pResource->NeedsAnyReadback() || renderable);
+     if (unlikely(needsBuffer)) {
+@@ -5174,6 +5174,11 @@ namespace dxvk {
+ 
+     pResource->SetLocked(Subresource, true);
+ 
++    // The caller may keep the pointer across Presents, even on a
++    // multithreaded device. Do not read from it until the last unlock.
++    if (m_d3d9Options.uploadAhead && pResource->IsManaged())
++      RemoveTextureUpload(pResource);
++
+     // Make sure the amount of mapped texture memory stays below the threshold.
+     UnmapTextures();
+ 
+@@ -5195,17 +5200,8 @@ namespace dxvk {
+     }
+ 
+     if (IsPoolManaged(desc.Pool) && !readOnly) {
+-      // Managed textures are uploaded at draw time.
+       pResource->SetNeedsUpload(Subresource, true);
+-
+-      for (uint32_t i : bit::BitMask(m_textureSlotTracking.bound)) {
+-        // Guaranteed to not be nullptr...
+-        auto texInfo = GetCommonTexture(m_state.textures[i]);
+-
+-        if (texInfo == pResource) {
+-          m_textureSlotTracking.needsUpload |= 1 << i;
+-        }
+-      }
++      MarkTextureForUpload(pResource);
+     }
+ 
+     const uint32_t offset = CalcImageLockOffset(
+@@ -5240,6 +5236,9 @@ namespace dxvk {
+     MapTexture(pResource, Subresource); // Add it to the list of mapped resources
+     pResource->SetLocked(Subresource, false);
+ 
++    if (m_d3d9Options.uploadAhead && pResource->IsManaged())
++      QueueTextureUpload(pResource);
++
+     // Flush image contents from staging if we aren't read only
+     // and we aren't deferring for managed.
+     const D3DBOX& box = pResource->GetDirtyBox(Face);
+@@ -5273,7 +5272,8 @@ namespace dxvk {
+ 
+   HRESULT D3D9DeviceEx::FlushImage(
+         D3D9CommonTexture*      pResource,
+-        UINT                    Subresource) {
++        UINT                    Subresource,
++        bool                    AtDraw) {
+ 
+     const Rc<DxvkImage> image = pResource->GetImage();
+     auto formatInfo  = lookupFormatInfo(image->info().format);
+@@ -5288,29 +5288,48 @@ namespace dxvk {
+     VkOffset3D mip0Offset = { int32_t(box.Left), int32_t(box.Top), int32_t(box.Front) };
+     VkOffset3D offset = util::computeMipLevelOffset(mip0Offset, subresource.mipLevel);
+ 
+-    UpdateTextureFromBuffer(pResource, pResource, Subresource, Subresource, offset, extent, offset);
++    auto bytes = UpdateTextureFromBuffer(pResource, pResource, Subresource, Subresource, offset, extent, offset);
++    if (!bytes)
++      return D3DERR_OUTOFVIDEOMEMORY;
++
++    if (unlikely(AtDraw && m_d3d9Options.uploadAheadLog))
++      m_uploadStats.drawBytes += bytes;
+ 
+     if (pResource->IsAutomaticMip())
+       MarkTextureMipsDirty(pResource);
+ 
++    FinishTextureUpload(pResource, Subresource);
++    return D3D_OK;
++  }
++
++
++  void D3D9DeviceEx::FinishTextureUpload(D3D9CommonTexture* pResource, UINT Subresource) {
++    if (unlikely(m_d3d9Options.uploadAheadLog && pResource->m_uploadPrev))
++      m_uploadStats.waitingBytes -= PendingUploadBytes(pResource, Subresource);
++
+     pResource->SetNeedsUpload(Subresource, false);
+-    if (!pResource->NeedsAnyUpload())
+-      MarkTextureUploaded(pResource);
++    if (pResource->m_uploadSubresource == Subresource)
++      pResource->m_uploadRows = 0;
+ 
+-    return D3D_OK;
++    if (!pResource->NeedsAnyUpload()) {
++      RemoveTextureUpload(pResource);
++      MarkTextureUploaded(pResource);
++    }
+   }
+ 
+-  void D3D9DeviceEx::UpdateTextureFromBuffer(
++
++  VkDeviceSize D3D9DeviceEx::UpdateTextureFromBuffer(
+     D3D9CommonTexture* pDestTexture,
+     D3D9CommonTexture* pSrcTexture,
+     UINT DestSubresource,
+     UINT SrcSubresource,
+     VkOffset3D SrcOffset,
+     VkExtent3D SrcExtent,
+-    VkOffset3D DestOffset) {
+-    // Wait until the amount of used staging memory is under a certain threshold to avoid using
+-    // too much memory and even more so to avoid using too much address space.
+-    ThrottleAllocation();
++    VkOffset3D DestOffset,
++    bool Ahead) {
++    // Present already checked the staging fence without waiting.
++    if (!Ahead)
++      ThrottleAllocation();
+ 
+     const Rc<DxvkImage> image = pDestTexture->GetImage();
+ 
+@@ -5344,6 +5363,7 @@ namespace dxvk {
+     }
+     pSrcTexture->SetNeedsReadback(SrcSubresource, false);
+ 
++    VkDeviceSize bytes;
+     if (likely(convertFormat.FormatType == D3D9ConversionFormat_None)) {
+       // The texture does not use a format that needs to be converted in a compute shader.
+       // So we just need to make sure the passed size and offset are not out of range and properly aligned,
+@@ -5374,16 +5394,26 @@ namespace dxvk {
+           + srcOffsetBlockCount.y * pitch
+           + srcOffsetBlockCount.x * formatInfo->elementSize;
+ 
+-      // Get the mapping pointer from MapTexture to map the texture and keep track of that
+-      // in case it is unmappable.
+-      const void* mapPtr = MapTexture(pSrcTexture, SrcSubresource);
+-      VkDeviceSize dirtySize = extentBlockCount.width * extentBlockCount.height * extentBlockCount.depth * formatInfo->elementSize;
+-      D3D9BufferSlice slice = AllocStagingBuffer(dirtySize);
++      // An upload at Present may borrow an existing mapping. If we
++      // had to open one, close it again without evicting the game's
++      // recently unlocked textures or retaining pointers across frames.
++      const void* mapPtr = Ahead ? nullptr : MapTexture(pSrcTexture, SrcSubresource);
++      bytes = extentBlockCount.width * extentBlockCount.height * extentBlockCount.depth * formatInfo->elementSize;
++      D3D9BufferSlice slice = AllocStagingBuffer(bytes);
++      bool temporary = Ahead && !pSrcTexture->m_data.isMapped();
++      if (Ahead)
++        mapPtr = pSrcTexture->GetData(SrcSubresource);
++      if (unlikely(!mapPtr))
++        return 0;
++
+       const void* srcData = reinterpret_cast<const uint8_t*>(mapPtr) + copySrcOffset;
+       util::packImageData(
+         slice.mapPtr, srcData, extentBlockCount, formatInfo->elementSize,
+         pitch, pitch * srcTexLevelExtentBlockCount.height);
+ 
++      if (temporary)
++        pSrcTexture->UnmapData();
++
+       VkFormat packedDSFormat = GetPackedDepthStencilFormat(pDestTexture->Desc()->Format);
+ 
+       EmitCs([
+@@ -5406,6 +5436,8 @@ namespace dxvk {
+     else {
+       // The texture uses a format which gets converted by a compute shader.
+       const void* mapPtr = MapTexture(pSrcTexture, SrcSubresource);
++      if (unlikely(!mapPtr))
++        return 0;
+ 
+       // The compute shader does not support only converting a subrect of the texture
+       if (unlikely(SrcOffset.x != 0 || SrcOffset.y != 0 || SrcOffset.z != 0
+@@ -5416,7 +5448,7 @@ namespace dxvk {
+ 
+       if (unlikely(srcTexLevelExtent != dstTexLevelExtent)) {
+         Logger::err("Different extents are not supported with the texture converter.");
+-        return;
++        return 0;
+       }
+ 
+       uint32_t formatElementSize = formatInfo->elementSize;
+@@ -5429,7 +5461,8 @@ namespace dxvk {
+       srcBlockCount.height *= std::min(pSrcTexture->GetPlaneCount(), 2u);
+ 
+       // the converter can not handle the 4 aligned pitch so we always repack into a staging buffer
+-      D3D9BufferSlice slice = AllocStagingBuffer(pSrcTexture->GetSubresourceSize(SrcSubresource));
++      bytes = pSrcTexture->GetSubresourceSize(SrcSubresource);
++      D3D9BufferSlice slice = AllocStagingBuffer(bytes);
+       VkDeviceSize pitch = align(srcBlockCount.width * formatElementSize, 4);
+ 
+       const DxvkFormatInfo* convertedFormatInfo = lookupFormatInfo(convertFormat.Format);
+@@ -5451,8 +5484,13 @@ namespace dxvk {
+           cConvertFormat, cDstImage, cDstLayers, cSrcSlice);
+       });
+     }
+-    UnmapTextures();
+-    ConsiderFlush(GpuFlushType::ImplicitWeakHint);
++    // A temporary mapping is already closed. Don't walk the texture
++    // LRU or request a submission just for a strip at frame end.
++    if (!Ahead) {
++      UnmapTextures();
++      ConsiderFlush(GpuFlushType::ImplicitWeakHint);
++    }
++    return bytes;
+   }
+ 
+ 
+@@ -6479,24 +6517,283 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9DeviceEx::UploadManagedTexture(D3D9CommonTexture* pResource) {
++  void D3D9DeviceEx::DirtyTexture(D3D9CommonTexture* pTexture, UINT Layer, const D3DBOX* pBox) {
++    auto lock = LockDevice();
++    pTexture->AddDirtyBox(pBox, Layer);
++
++    // Some games keep writing through an old lock pointer. AddDirtyRect
++    // is the only notification, and can refer to any mip of this face.
++    if (pTexture->IsManaged()) {
++      RemoveTextureUpload(pTexture);
++      pTexture->SetAllNeedUpload(pTexture->IsCube() ? Layer : D3D9CommonTexture::AllLayers);
++      if (m_d3d9Options.uploadAhead) {
++        MarkTextureForUpload(pTexture);
++        QueueTextureUpload(pTexture);
++      }
++    }
++
++    TouchMappedTexture(pTexture);
++  }
++
++
++  void D3D9DeviceEx::MarkTextureForUpload(D3D9CommonTexture* pTexture) {
++    for (uint32_t i : bit::BitMask(m_textureSlotTracking.bound)) {
++      if (GetCommonTexture(m_state.textures[i]) == pTexture)
++        m_textureSlotTracking.needsUpload |= 1u << i;
++    }
++  }
++
++
++  void D3D9DeviceEx::QueueTextureUpload(D3D9CommonTexture* pTexture) {
++    RemoveTextureUpload(pTexture);
++
++    // Re-lock or AddDirtyRect during a strip sequence: leave the bit
++    // and the original dirty box intact for a full, ordered FlushImage.
++    if (pTexture->m_uploadRows)
++      return;
++
++    const auto& desc = *pTexture->Desc();
++    const auto& mapping = pTexture->GetFormatMapping();
++    if (!pTexture->NeedsAnyUpload() || pTexture->IsAnySubresourceLocked()
++     || (pTexture->GetType() != D3DRTYPE_TEXTURE && !pTexture->IsCube())
++     || !pTexture->GetImage() || pTexture->NeedsAnyReadback()
++     || pTexture->IsRenderTarget() || pTexture->IsDepthStencil()
++     || pTexture->IsAutomaticMip() || mapping.Aspect != VK_IMAGE_ASPECT_COLOR_BIT
++     || mapping.ConversionFormatInfo.FormatType != D3D9ConversionFormat_None
++     || desc.Format == D3D9Format::ATI1 || desc.Format == D3D9Format::ATI2
++     || GetPackedDepthStencilFormat(desc.Format) != VK_FORMAT_UNDEFINED
++     || lookupFormatInfo(mapping.Format)->flags.test(DxvkFormatFlag::MultiPlane))
++      return;
++
++    // Only split whole mips. Partial or missing dirty boxes need the
++    // original scaling and block alignment in FlushImage. A clean cube
++    // face need not have a dirty box at all.
++    for (UINT face = 0; face < desc.ArraySize; face++) {
++      const auto& box = pTexture->GetDirtyBox(face);
++      if (!box.Left && !box.Top && !box.Front && box.Right == desc.Width
++       && box.Bottom == desc.Height && box.Back == 1)
++        continue;
++
++      for (UINT mip = 0; mip < desc.MipLevels; mip++) {
++        if (pTexture->NeedsUpload(pTexture->CalcSubresource(face, mip)))
++          return;
++      }
++    }
++
++    // Creating the first staging buffer can take over a millisecond.
++    // Do this once at texture creation, outside the Present budget.
++    // A zero-length slice backs the normal allocator without consuming
++    // any of its space or advancing its fence counter.
++    if (unlikely(m_lastUploadPresent == high_resolution_clock::time_point())) {
++      try {
++        m_stagingBuffer.alloc(0u);
++      } catch (const DxvkError& e) {
++        Logger::warn(e.message());
++        return;
++      }
++    }
++
++    // A streamed replacement usually gets drawn before the backlog
++    // of textures created at level load. Put it at the front.
++    pTexture->m_uploadSubresource = 0;
++    pTexture->m_uploadPrev = &m_uploadHead;
++    pTexture->m_uploadNext = m_uploadHead;
++    if (m_uploadHead)
++      m_uploadHead->m_uploadPrev = &pTexture->m_uploadNext;
++    else
++      m_lastUploadPresent = high_resolution_clock::now();
++    m_uploadHead = pTexture;
++    m_uploadPending = true;
++
++    if (unlikely(m_d3d9Options.uploadAheadLog)) {
++      m_uploadStats.waiting++;
++      for (UINT sub = 0; sub < pTexture->CountSubresources(); sub++)
++        m_uploadStats.waitingBytes += PendingUploadBytes(pTexture, sub);
++    }
++  }
++
++
++  void D3D9DeviceEx::RemoveTextureUpload(D3D9CommonTexture* pTexture) {
++    if (!pTexture->m_uploadPrev)
++      return;
++
++    if (unlikely(m_d3d9Options.uploadAheadLog)) {
++      m_uploadStats.waiting--;
++      for (UINT sub = 0; sub < pTexture->CountSubresources(); sub++)
++        m_uploadStats.waitingBytes -= PendingUploadBytes(pTexture, sub);
++    }
++
++    *pTexture->m_uploadPrev = pTexture->m_uploadNext;
++    if (pTexture->m_uploadNext)
++      pTexture->m_uploadNext->m_uploadPrev = pTexture->m_uploadPrev;
++    pTexture->m_uploadPrev = nullptr;
++    pTexture->m_uploadNext = nullptr;
++    m_uploadPending = m_uploadHead || m_d3d9Options.uploadAheadLog;
++  }
++
++
++  void D3D9DeviceEx::UploadTexturesAhead(D3D9SwapChainEx* pSwapChain) {
++    using namespace std::chrono;
++
++    // PresentEx presents the other heads first and the pacing head last.
++    if (!m_groupHeads.empty() && pSwapChain != m_implicitSwapchain.ptr())
++      return;
++
++    // No timestamps on idle Presents. On a newly populated list use
++    // the time since enqueue as a lower bound on the frame duration.
++    auto start = high_resolution_clock::now();
++    if (!m_uploadHead) {
++      LogTextureUploads(start);
++      return;
++    }
++
++    auto elapsed = duration_cast<microseconds>(start - m_lastUploadPresent);
++    m_lastUploadPresent = start;
++    auto budget = std::clamp(elapsed * m_d3d9Options.uploadAhead / 100,
++      microseconds(60), microseconds(4000));
++
++    auto now = start;
++    while (m_uploadHead) {
++      // Leave room for a whole staging buffer to roll over. Never wait
++      // for the GPU or force a submission to make room for optional work.
++      VkDeviceSize allocated = GetStagingMemoryStatistics().allocatedTotal;
++      if (allocated + MaxUploadStripSize > m_stagingMemorySignaled + MaxMemoryPerSubmission
++       || allocated + StagingBufferSize > m_stagingBufferFence->value() + MaxMemoryInFlight)
++        break;
++
++      // Allow for cold pages near the deadline. Size for 1 KiB/us
++      // and leave a margin for the cost of mapping the next texture.
++      auto remaining = duration_cast<microseconds>(start + budget - now);
++      uint32_t bytes = std::min(MaxUploadStripSize, uint32_t(remaining.count()) * 1024u);
++      try {
++        UploadTextureStrip(m_uploadHead, bytes);
++      } catch (const DxvkError& e) {
++        // Optional work must not send an already presented frame down
++        // the swapchain's GDI fallback path on allocation failure.
++        Logger::warn(e.message());
++        RemoveTextureUpload(m_uploadHead);
++        break;
++      }
++
++      auto next = high_resolution_clock::now();
++      if (next + (next - now) + microseconds(15) >= start + budget)
++        break;
++      now = next;
++    }
++
++    if (unlikely(m_d3d9Options.uploadAheadLog)) {
++      auto end = high_resolution_clock::now();
++      int64_t us = duration_cast<microseconds>(end - start).count();
++      m_uploadStats.longestUs = std::max(m_uploadStats.longestUs, us);
++      m_uploadStats.overrunUs = std::max<int64_t>(m_uploadStats.overrunUs, us - budget.count());
++      LogTextureUploads(end);
++    }
++  }
++
++
++  void D3D9DeviceEx::UploadTextureStrip(D3D9CommonTexture* pTexture, uint32_t MaxBytes) {
++    // PreLoad on an individual surface can have cleared arbitrary bits.
++    UINT& sub = pTexture->m_uploadSubresource;
++    while (sub < pTexture->CountSubresources() && !pTexture->NeedsUpload(sub))
++      sub++;
++
++    if (sub == pTexture->CountSubresources() || pTexture->NeedsReadback(sub)) {
++      RemoveTextureUpload(pTexture);
++      return;
++    }
++
++    auto info = lookupFormatInfo(pTexture->GetFormatMapping().Format);
++    auto extent = pTexture->GetExtentMip(sub);
++    auto blocks = util::computeBlockCount(extent, info->blockSize);
++    uint32_t pitch = blocks.width * uint32_t(info->elementSize);
++    if (pitch > MaxUploadStripSize) {
++      RemoveTextureUpload(pTexture);
++      return;
++    }
++
++    uint32_t rows = std::min(blocks.height - pTexture->m_uploadRows, std::max(1u, MaxBytes / pitch));
++    uint32_t y = pTexture->m_uploadRows * info->blockSize.height;
++    VkOffset3D offset = { 0, int32_t(y), 0 };
++    extent.height = std::min(extent.height - y, rows * info->blockSize.height);
++    if (!UpdateTextureFromBuffer(pTexture, pTexture, sub, sub, offset, extent, offset, true)) {
++      RemoveTextureUpload(pTexture);
++      return;
++    }
++
++    pTexture->m_uploadRows += rows;
++    if (unlikely(m_d3d9Options.uploadAheadLog)) {
++      m_uploadStats.waitingBytes -= rows * pitch;
++      m_uploadStats.aheadBytes += rows * pitch;
++    }
++
++    if (pTexture->m_uploadRows == blocks.height) {
++      FinishTextureUpload(pTexture, sub);
++      if (!pTexture->NeedsAnyUpload())
++        pTexture->ClearDirtyBoxes();
++    }
++  }
++
++
++  VkDeviceSize D3D9DeviceEx::PendingUploadBytes(D3D9CommonTexture* pTexture, UINT Subresource) {
++    if (!pTexture->NeedsUpload(Subresource))
++      return 0;
++
++    auto info = lookupFormatInfo(pTexture->GetFormatMapping().Format);
++    auto blocks = util::computeBlockCount(pTexture->GetExtentMip(Subresource), info->blockSize);
++    if (Subresource == pTexture->m_uploadSubresource)
++      blocks.height -= pTexture->m_uploadRows;
++    return blocks.width * blocks.height * info->elementSize;
++  }
++
++
++  void D3D9DeviceEx::LogTextureUploads(high_resolution_clock::time_point Now) {
++    using namespace std::chrono;
++    auto& stats = m_uploadStats;
++    if (stats.lastLog == high_resolution_clock::time_point())
++      stats.lastLog = Now;
++    if (Now - stats.lastLog < seconds(1))
++      return;
++
++    if (stats.waiting || stats.aheadBytes || stats.drawBytes) {
++      constexpr double MiB = 1024.0 * 1024.0;
++      Logger::info(str::format("D3D9: Upload ahead: ", stats.waiting, " textures waiting, ",
++        double(stats.waitingBytes) / MiB, " MiB waiting, ",
++        double(stats.aheadBytes) / MiB, " MiB ahead, ",
++        double(stats.drawBytes) / MiB, " MiB in draws, ",
++        stats.longestUs, " us longest turn, ", stats.overrunUs, " us max over budget"));
++    }
++
++    stats.lastLog = Now;
++    stats.aheadBytes = 0;
++    stats.drawBytes = 0;
++    stats.longestUs = 0;
++    stats.overrunUs = 0;
++  }
++
++
++  bool D3D9DeviceEx::UploadManagedTexture(D3D9CommonTexture* pResource, bool AtDraw) {
+     for (uint32_t subresource = 0; subresource < pResource->CountSubresources(); subresource++) {
+       if (!pResource->NeedsUpload(subresource))
+         continue;
+ 
+-      this->FlushImage(pResource, subresource);
++      if (FAILED(FlushImage(pResource, subresource, AtDraw))) {
++        MarkTextureForUpload(pResource);
++        return false;
++      }
+     }
+ 
+     pResource->ClearDirtyBoxes();
++    return true;
+   }
+ 
+ 
+   void D3D9DeviceEx::UploadManagedTextures(uint32_t mask) {
++    // Leave the bit set for retry if mapping a texture fails.
++    m_textureSlotTracking.needsUpload &= ~mask;
++
+     // Guaranteed to not be nullptr...
+     for (uint32_t texIdx : bit::BitMask(mask))
+-      UploadManagedTexture(GetCommonTexture(m_state.textures[texIdx]));
+-
+-    m_textureSlotTracking.needsUpload &= ~mask;
++      UploadManagedTexture(GetCommonTexture(m_state.textures[texIdx]), true);
+   }
+ 
+ 
+@@ -7259,7 +7556,10 @@ namespace dxvk {
+       }
+ 
+       auto [stage, slot] = D3D9ShaderResourceMapping::getTextureSlotInfo(cSlot);
+-      ctx->bindResourceSampler(stage, slot, m_dxvkDevice->createSampler(key));
++      // Dirty D3D9 states can still select exactly the same Vulkan
++      // sampler. Check the live binding before locking the sampler pool.
++      if (!ctx->isResourceSamplerBound(slot, key))
++        ctx->bindResourceSampler(stage, slot, m_dxvkDevice->createSampler(key));
+ 
+       // Let the main thread know about current sampler stats
+       uint64_t liveCount = m_dxvkDevice->getSamplerStats().liveCount;
+@@ -9108,20 +9408,21 @@ namespace dxvk {
+     // Will only be called inside the device lock
+ 
+ #ifdef DXVK_USE_UNMAPPABLE_MEMORY
+-    uint32_t mappedMemory = m_memoryAllocator.getStats().memoryMapped;
+-
+-    if (likely(mappedMemory < uint32_t(m_d3d9Options.textureMemory)))
++    // Leave room for the next mapping while the worker retires old views.
++    // The pool also charges pending views against the hard budget.
++    uint32_t budget = uint32_t(m_d3d9Options.textureMemory);
++    if (likely(!budget || m_memoryAllocator.activeBytes() < budget - budget / 8))
+       return;
+ 
+-    uint32_t threshold = (m_d3d9Options.textureMemory / 4) * 3;
++    uint32_t threshold = (budget / 4) * 3;
+ 
+     auto iter = m_mappedTextures.leastRecentlyUsedIter();
+-    while (m_memoryAllocator.getStats().memoryMapped >= threshold && iter != m_mappedTextures.leastRecentlyUsedEndIter()) {
++    while (m_memoryAllocator.activeBytes() >= threshold && iter != m_mappedTextures.leastRecentlyUsedEndIter()) {
+       if (unlikely((*iter)->IsAnySubresourceLocked() != 0)) {
+         iter++;
+         continue;
+       }
+-      (*iter)->UnmapData();
++      (*iter)->UnmapData(true);
+ 
+       iter = m_mappedTextures.remove(iter);
+     }
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index ce62183..4d6dabf 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -33,6 +33,7 @@
+ 
+ #include "../util/util_flush.h"
+ #include "../util/util_lru.h"
++#include "../util/util_time.h"
+ #include "../util/util_unmap.h"
+ 
+ namespace dxvk {
+@@ -220,6 +221,9 @@ namespace dxvk {
+     constexpr static uint32_t NullStreamIdx = caps::MaxStreams;
+ 
+     constexpr static VkDeviceSize StagingBufferSize = 4ull << 20;
++    constexpr static VkDeviceSize MaxMemoryPerSubmission = (env::is32BitHostPlatform() ? 10u : 30u) << 20u;
++    constexpr static VkDeviceSize MaxMemoryInFlight = MaxMemoryPerSubmission * 3u;
++    constexpr static uint32_t MaxUploadStripSize = 256u << 10;
+ 
+     friend class D3D9SwapChainEx;
+     friend struct D3D9WindowContext;
+@@ -863,20 +867,23 @@ namespace dxvk {
+      */
+     HRESULT FlushImage(
+             D3D9CommonTexture*      pResource,
+-            UINT                    Subresource);
++            UINT                    Subresource,
++            bool                    AtDraw = false);
+ 
+     /**
+      * \brief Copies the given part of a texture from the local system memory copy of the source texture
+      * to the image of the destination texture.
++     * \returns Bytes staged, or zero on failure
+      */
+-    void UpdateTextureFromBuffer(
++    VkDeviceSize UpdateTextureFromBuffer(
+             D3D9CommonTexture*      pDestTexture,
+             D3D9CommonTexture*      pSrcTexture,
+             UINT                    DestSubresource,
+             UINT                    SrcSubresource,
+             VkOffset3D              SrcOffset,
+             VkExtent3D              SrcExtent,
+-            VkOffset3D              DestOffset);
++            VkOffset3D              DestOffset,
++            bool                    Ahead = false);
+ 
+     void EmitGenerateMips(
+             D3D9CommonTexture* pResource);
+@@ -939,10 +946,16 @@ namespace dxvk {
+ 
+     void UpdateActiveFetch4(uint32_t stateSampler);
+ 
+-    void UploadManagedTexture(D3D9CommonTexture* pResource);
++    bool UploadManagedTexture(D3D9CommonTexture* pResource, bool AtDraw = false);
+ 
+     void UploadManagedTextures(uint32_t mask);
+ 
++    void QueueTextureUpload(D3D9CommonTexture* pTexture);
++
++    void RemoveTextureUpload(D3D9CommonTexture* pTexture);
++
++    void DirtyTexture(D3D9CommonTexture* pTexture, UINT Layer, const D3DBOX* pBox);
++
+     void GenerateTextureMips(uint32_t mask);
+ 
+     void MarkTextureMipsDirty(D3D9CommonTexture* pResource);
+@@ -1463,6 +1476,18 @@ namespace dxvk {
+      */
+     void UnmapTextures();
+ 
++    void MarkTextureForUpload(D3D9CommonTexture* pTexture);
++
++    void FinishTextureUpload(D3D9CommonTexture* pTexture, UINT Subresource);
++
++    void UploadTexturesAhead(D3D9SwapChainEx* pSwapChain);
++
++    void UploadTextureStrip(D3D9CommonTexture* pTexture, uint32_t MaxBytes);
++
++    VkDeviceSize PendingUploadBytes(D3D9CommonTexture* pTexture, UINT Subresource);
++
++    void LogTextureUploads(high_resolution_clock::time_point Now);
++
+     /**
+      * \brief Get the swapchain that was used the most recently for presenting
+      * Has to be externally synchronized.
+@@ -1568,6 +1593,19 @@ namespace dxvk {
+     Rc<DxvkDevice>                  m_dxvkDevice;
+ 
+     MemoryFilePool                  m_memoryAllocator;
++    D3D9CommonTexture*              m_uploadHead = nullptr;
++    high_resolution_clock::time_point m_lastUploadPresent = { };
++    bool                            m_uploadPending = m_d3d9Options.uploadAheadLog;
++
++    struct {
++      high_resolution_clock::time_point lastLog = { };
++      uint32_t     waiting      = 0;
++      VkDeviceSize waitingBytes = 0;
++      VkDeviceSize aheadBytes   = 0;
++      VkDeviceSize drawBytes    = 0;
++      int64_t      longestUs    = 0;
++      int64_t      overrunUs    = 0;
++    } m_uploadStats;
+ 
+     // Second memory allocator used for D3D9 shader bytecode.
+     // Most games never access the stored bytecode, so putting that
+diff --git a/src/d3d9/d3d9_initializer.cpp b/src/d3d9/d3d9_initializer.cpp
+index a998035..9fc960d 100644
+--- a/src/d3d9/d3d9_initializer.cpp
++++ b/src/d3d9/d3d9_initializer.cpp
+@@ -48,7 +48,8 @@ namespace dxvk {
+ 
+     void* mapPtr = nullptr;
+ 
+-    if (pTexture->Desc()->Pool != D3DPOOL_DEFAULT) {
++    if (pTexture->Desc()->Pool != D3DPOOL_DEFAULT
++     && (pInitialData || !pTexture->HasFreshBacking())) {
+       mapPtr = pTexture->GetData(0);
+       if (mapPtr == nullptr)
+         throw DxvkError("D3D9: InitTexture: map failed");
+@@ -63,6 +64,13 @@ namespace dxvk {
+     }
+ 
+     SyncSharedTexture(pTexture);
++
++    // Creation can run concurrently with Present. Publish the texture
++    // only after both its system copy and its init command are ready.
++    if (pTexture->IsManaged() && m_parent->GetOptions()->uploadAhead) {
++      auto lock = m_parent->LockDevice();
++      m_parent->QueueTextureUpload(pTexture);
++    }
+   }
+ 
+ 
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index 8260f5b..ba5e03a 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "d3d9_caps.h"
+ 
++#include <charconv>
++
+ namespace dxvk {
+ 
+   static int32_t parsePciId(const std::string& str) {
+@@ -73,6 +75,7 @@ namespace dxvk {
+     this->ignoreDefaultBufferLockRange  = config.getOption<bool>        ("d3d9.ignoreDefaultBufferLockRange",  false);
+     this->seamlessCubes                 = config.getOption<bool>        ("d3d9.seamlessCubes",                 false);
+     this->textureMemory                 = config.getOption<int32_t>     ("d3d9.textureMemory",                 100) << 20;
++    this->uploadAhead                   = config.getOption<int32_t>     ("d3d9.uploadAhead",                   10);
+     this->deviceLossOnFocusLoss         = config.getOption<bool>        ("d3d9.deviceLossOnFocusLoss",         false);
+     this->samplerLodBias                = config.getOption<float>       ("d3d9.samplerLodBias",                0.0f);
+     this->clampNegativeLodBias          = config.getOption<bool>        ("d3d9.clampNegativeLodBias",          false);
+@@ -83,6 +86,14 @@ namespace dxvk {
+     // D3D8 options
+     this->drefScaling = config.getOption<int32_t>("d3d8.scaleDref", 0);
+ 
++    std::string percent = env::getEnvVar("DXVK_UPLOAD_AHEAD");
++    int32_t value;
++    auto result = std::from_chars(percent.data(), percent.data() + percent.size(), value);
++    if (result.ec == std::errc() && result.ptr == percent.data() + percent.size())
++      this->uploadAhead = value;
++    this->uploadAhead = dxvk::clamp(this->uploadAhead, 0, 100);
++    this->uploadAheadLog = env::getEnvVar("DXVK_UPLOAD_AHEAD_LOG") == "1";
++
+     // Clamp the shader model value between 0 and 3
+     this->shaderModel = dxvk::clamp(this->shaderModel, 0u, 3u);
+     // Clamp LOD bias so that people don't abuse this in unintended ways
+diff --git a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+index f381efe..520edf3 100644
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -159,6 +159,10 @@ namespace dxvk {
+     /// How much virtual memory will be used for textures (in MB).
+     int32_t textureMemory;
+ 
++    /// Percentage of frame time available for managed texture uploads at Present.
++    int32_t uploadAhead;
++    bool uploadAheadLog;
++
+     /// Shader dump path
+     std::string shaderDumpPath;
+ 
+diff --git a/src/d3d9/d3d9_shader.cpp b/src/d3d9/d3d9_shader.cpp
+index e0f77eb..3dfea44 100644
+--- a/src/d3d9/d3d9_shader.cpp
++++ b/src/d3d9/d3d9_shader.cpp
+@@ -1183,17 +1183,18 @@ namespace dxvk {
+       const void*                 pShaderBytecode)
+   : m_analysis(std::move(ShaderAnalysis)) {
+     const std::string name = ShaderKey.toString();
+-    Logger::debug(str::format("Compiling shader ", name));
++    if (Logger::logLevel() <= LogLevel::Debug)
++      Logger::debug(str::format("Compiling shader ", name));
+     
+     m_shader = pDevice->GetDXVKDevice()->createCachedShader(
+-      ShaderKey.toString(), ModuleInfo.irCreateInfo, nullptr);
++      name, ModuleInfo.irCreateInfo, nullptr);
+ 
+     if (!m_shader) {
+       Rc<D3D9ShaderConverter> converter = new D3D9ShaderConverter(ShaderKey,
+         ModuleInfo.shaderOptions, pShaderBytecode, m_analysis);
+ 
+       m_shader = pDevice->GetDXVKDevice()->createCachedShader(
+-        ShaderKey.toString(), ModuleInfo.irCreateInfo, std::move(converter));
++        name, ModuleInfo.irCreateInfo, std::move(converter));
+     }
+ 
+     pDevice->GetDXVKDevice()->registerShader(m_shader);
+@@ -1209,15 +1210,14 @@ namespace dxvk {
+           D3D9CommonShader*       pShader) {
+     std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+-    auto entry = m_modules.find(ShaderKey);
+-    if (entry != m_modules.end()) {
+-      *pShader = entry->second;
+-      return D3D_OK;
+-    }
+-
+-    *pShader = D3D9CommonShader(pDevice, ShaderKey, std::move(ShaderAnalysis), ModuleInfo, pShaderBytecode);
+-
+-    m_modules.insert({ ShaderKey, *pShader });
++    // Nodes are never erased. Only creators of the same shader need to
++    // wait for a cache read and pipeline library registration.
++    auto& module = m_modules.try_emplace(ShaderKey).first->second;
++    lock.unlock();
++    std::call_once(module.once, [&] {
++      module.shader = D3D9CommonShader(pDevice, ShaderKey, std::move(ShaderAnalysis), ModuleInfo, pShaderBytecode);
++    });
++    *pShader = module.shader;
+     return D3D_OK;
+   }
+ #
+diff --git a/src/d3d9/d3d9_shader.h b/src/d3d9/d3d9_shader.h
+index 8428df1..e9d63a9 100644
+--- a/src/d3d9/d3d9_shader.h
++++ b/src/d3d9/d3d9_shader.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <mutex>
+ #include <string>
+ 
+ #include <sm3/sm3_parser.h>
+@@ -255,11 +256,16 @@ namespace dxvk {
+     
+   private:
+     
++    struct Module {
++      std::once_flag once;
++      D3D9CommonShader shader;
++    };
++
+     dxvk::mutex m_mutex;
+     
+     std::unordered_map<
+       DxvkShaderHash,
+-      D3D9CommonShader,
++      Module,
+       DxvkHash, DxvkEq> m_modules;
+     
+   };
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index de50db3..2100b83 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -1,3 +1,4 @@
++#include "../util/util_frametimes.h"
+ #include "d3d9_swapchain.h"
+ #include "d3d9_surface.h"
+ #include "d3d9_monitor.h"
+@@ -285,6 +286,9 @@ namespace dxvk {
+       return D3DERR_DEVICEREMOVED;
+     }
+ 
++    if (unlikely(m_parent->m_uploadPending))
++      m_parent->UploadTexturesAhead(this);
++
+     return S_OK;
+   }
+ #endif
+@@ -915,6 +919,7 @@ namespace dxvk {
+ 
+ 
+   void D3D9SwapChainEx::PresentImage(UINT SyncInterval) {
++    const double enter = frametimes::now();
+     m_parent->Flush();
+ 
+     // Retrieve the image and image view to present
+@@ -927,7 +932,9 @@ namespace dxvk {
+     PresenterSync sync = { };
+     Rc<DxvkImage> backBuffer;
+ 
++    double flushed = frametimes::now();
+     status = m_wctx->presenter->acquireNextImage(sync, backBuffer);
++    double acquired = frametimes::now();
+ 
+     if (status >= 0 && status != VK_NOT_READY) {
+       VkRect2D srcRect = {
+@@ -967,6 +974,7 @@ namespace dxvk {
+         cFrameId        = m_wctx->frameId,
+         cLatencyFrameId = m_antiLag ? m_antiLag->beginFrame(m_wctx->presenter.ptr(), m_window) : 0u
+       ] (DxvkContext* ctx) {
++        double csStart = frametimes::now();
+         if (cHud)
+           cHud->update(*cPresenter);
+ 
+@@ -990,6 +998,7 @@ namespace dxvk {
+         ctx->flushCommandList(nullptr, 0u);
+ 
+         cDevice->presentImage(cPresenter, cFrameId, cLatencyFrameId, 0, nullptr);
++        frametimes::event("cs", cFrameId, csStart);
+       });
+ 
+       m_parent->FlushCsChunk();
+@@ -997,7 +1006,14 @@ namespace dxvk {
+       ResetAntiLag();
+     }
+ 
++    // The frame is already submitted. Copies precede the next draws
++    // and can overlap the latency wait without delaying this present.
++    if (unlikely(m_parent->m_uploadPending))
++      m_parent->UploadTexturesAhead(this);
++
++    double queued = frametimes::now();
+     SyncFrameLatency();
++    frametimes::event("frame", m_wctx->frameId, enter, flushed, acquired, queued);
+ 
+     // Rotate swap chain buffers so that the back
+     // buffer at index 0 becomes the front buffer.
+diff --git a/src/d3d9/d3d9_texture.cpp b/src/d3d9/d3d9_texture.cpp
+index df56a6f..06995d3 100644
+--- a/src/d3d9/d3d9_texture.cpp
++++ b/src/d3d9/d3d9_texture.cpp
+@@ -92,20 +92,10 @@ namespace dxvk {
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D9Texture2D::AddDirtyRect(CONST RECT* pDirtyRect) {
+-    if (pDirtyRect) {
+-      D3DBOX box = { UINT(pDirtyRect->left), UINT(pDirtyRect->top), UINT(pDirtyRect->right), UINT(pDirtyRect->bottom), 0, 1 };
+-      m_texture.AddDirtyBox(&box, 0);
+-    } else {
+-      m_texture.AddDirtyBox(nullptr, 0);
+-    }
+-
+-    // Some games keep using the pointer returned in LockRect() after calling Unlock()
+-    // and purely rely on AddDirtyRect to notify D3D9 that contents have changed.
+-    // We have no way of knowing which mip levels were actually changed.
+-    if (m_texture.IsManaged())
+-      m_texture.SetAllNeedUpload();
+-
+-    m_parent->TouchMappedTexture(&m_texture);
++    D3DBOX box;
++    if (pDirtyRect)
++      box = { UINT(pDirtyRect->left), UINT(pDirtyRect->top), UINT(pDirtyRect->right), UINT(pDirtyRect->bottom), 0, 1 };
++    m_parent->DirtyTexture(&m_texture, 0, pDirtyRect ? &box : nullptr);
+     return D3D_OK;
+   }
+ 
+@@ -191,15 +181,7 @@ namespace dxvk {
+   }
+ 
+   HRESULT STDMETHODCALLTYPE D3D9Texture3D::AddDirtyBox(CONST D3DBOX* pDirtyBox) {
+-    m_texture.AddDirtyBox(pDirtyBox, 0);
+-
+-    // Some games keep using the pointer returned in LockBox() after calling Unlock()
+-    // and purely rely on AddDirtyBox to notify D3D9 that contents have changed.
+-    // We have no way of knowing which mip levels were actually changed.
+-    if (m_texture.IsManaged())
+-      m_texture.SetAllNeedUpload();
+-
+-    m_parent->TouchMappedTexture(&m_texture);
++    m_parent->DirtyTexture(&m_texture, 0, pDirtyBox);
+     return D3D_OK;
+   }
+ 
+@@ -286,23 +268,10 @@ namespace dxvk {
+ 
+ 
+   HRESULT STDMETHODCALLTYPE D3D9TextureCube::AddDirtyRect(D3DCUBEMAP_FACES Face, CONST RECT* pDirtyRect) {
+-    if (pDirtyRect) {
+-      D3DBOX box = { UINT(pDirtyRect->left), UINT(pDirtyRect->top), UINT(pDirtyRect->right), UINT(pDirtyRect->bottom), 0, 1 };
+-      m_texture.AddDirtyBox(&box, Face);
+-    } else {
+-      m_texture.AddDirtyBox(nullptr, Face);
+-    }
+-
+-    // Some games keep using the pointer returned in LockRect() after calling Unlock()
+-    // and purely rely on AddDirtyRect to notify D3D9 that contents have changed.
+-    // We have no way of knowing which mip levels were actually changed.
+-    if (m_texture.IsManaged()) {
+-      for (uint32_t m = 0; m < m_texture.ExposedMipLevels(); m++) {
+-        m_texture.SetNeedsUpload(m_texture.CalcSubresource(Face, m), true);
+-      }
+-    }
+-
+-    m_parent->TouchMappedTexture(&m_texture);
++    D3DBOX box;
++    if (pDirtyRect)
++      box = { UINT(pDirtyRect->left), UINT(pDirtyRect->top), UINT(pDirtyRect->right), UINT(pDirtyRect->bottom), 0, 1 };
++    m_parent->DirtyTexture(&m_texture, Face, pDirtyRect ? &box : nullptr);
+     return D3D_OK;
+   }
+ 
+diff --git a/src/d3d9/d3d9_texture.h b/src/d3d9/d3d9_texture.h
+index 8131040..89cad2a 100644
+--- a/src/d3d9/d3d9_texture.h
++++ b/src/d3d9/d3d9_texture.h
+@@ -52,6 +52,13 @@ namespace dxvk {
+     }
+ 
+     ~D3D9BaseTexture() {
++      // Release can come from another thread. Unlink while all members
++      // of the texture are still alive, before destroying any surfaces.
++      if (m_texture.IsManaged() && this->m_parent->GetOptions()->uploadAhead) {
++        auto lock = this->m_parent->LockDevice();
++        this->m_parent->RemoveTextureUpload(&m_texture);
++      }
++
+       for (uint32_t i = 0; i < m_subresources.size(); i++) {
+         SubresourceType* subObj = this->GetSubresource(i);
+         subObj->~SubresourceType();
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 1a5b3ad..6818643 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -1,3 +1,4 @@
++#include "../util/util_frametimes.h"
+ #include <algorithm>
+ 
+ #include "dxvk_cmdlist.h"
+@@ -229,6 +230,15 @@ namespace dxvk {
+     const auto& graphicsQueue = m_device->queues().graphics;
+     const auto& transferQueue = m_device->queues().transfer;
+ 
++    if (!frametimes::path.empty()) {
++      m_timing = std::make_unique<Timing>();
++      VkQueryPoolCreateInfo info = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
++      info.queryType = VK_QUERY_TYPE_TIMESTAMP;
++      info.queryCount = 2 * uint32_t(DxvkCmdBuffer::Count);
++      if (m_vkd->vkCreateQueryPool(m_vkd->device(), &info, nullptr, &m_timing->pool))
++        m_timing.reset();
++    }
++
+     m_graphicsPool = new DxvkCommandPool(device, graphicsQueue.queueFamily);
+ 
+     if (transferQueue.queueFamily != graphicsQueue.queueFamily)
+@@ -242,12 +252,17 @@ namespace dxvk {
+   
+   DxvkCommandList::~DxvkCommandList() {
+     this->reset();
++    if (m_timing)
++      m_vkd->vkDestroyQueryPool(m_vkd->device(), m_timing->pool, nullptr);
+   }
+   
+   
+   VkResult DxvkCommandList::submit(
+     const DxvkTimelineSemaphores&       semaphores,
+           DxvkTimelineSemaphoreValues&  timelines) {
++    if (m_timing)
++      m_timing->start = frametimes::now();
++
+     // Wait for pending descriptor copies to finish
+     m_descriptorSync.synchronize();
+ 
+@@ -376,10 +391,13 @@ namespace dxvk {
+       }
+     }
+ 
++    if (m_timing)
++      m_timing->submitted = frametimes::now();
++
+     return VK_SUCCESS;
+   }
+-  
+-  
++
++
+   void DxvkCommandList::init() {
+     // Make sure the main command buffer is initialized since we can
+     // reasonably expect that to always get used. Saves some checks
+@@ -422,6 +440,9 @@ namespace dxvk {
+     // Reset all command buffer handles
+     m_cmd = DxvkCommandSubmissionInfo();
+ 
++    if (m_timing)
++      m_timing->queued = frametimes::now();
++
+     // Increment queue submission count
+     uint64_t submissionCount = m_cmdSubmissions.size();
+     m_statCounters.addCtr(DxvkStatCounter::QueueSubmitCount, submissionCount);
+@@ -453,6 +474,9 @@ namespace dxvk {
+ 
+   
+   void DxvkCommandList::reset() {
++    if (m_timing)
++      reportTiming();
++
+     resetCheckpoints();
+ 
+     // We will re-apply heap bindings first thing in a
+@@ -1019,6 +1043,14 @@ namespace dxvk {
+     if (m_device->debugFlags().test(DxvkDebugFlag::Capture))
+       m_vki->vkCmdEndDebugUtilsLabelEXT(cmdBuffer);
+ 
++    if (m_timing && m_cmdSubmissions.size() == 1) {
++      auto& first = m_cmdSubmissions.front();
++      for (uint32_t i = 0; i < first.cmdBuffers.size(); i++) {
++        if (cmdBuffer == first.cmdBuffers[i] && getQueueForCommandBuffer(m_device, DxvkCmdBuffer(i)).properties.core.queueFamilyProperties.timestampValidBits)
++          vk->vkCmdWriteTimestamp(cmdBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_timing->pool, 2*i+1);
++      }
++    }
++
+     if (vk->vkEndCommandBuffer(cmdBuffer))
+       throw DxvkError("DxvkCommandList: Failed to end command buffer");
+   }
+@@ -1029,6 +1061,13 @@ namespace dxvk {
+       ? m_transferPool->getCommandBuffer(type)
+       : m_graphicsPool->getCommandBuffer(type);
+ 
++    if (m_timing && m_cmdSubmissions.empty() && getQueueForCommandBuffer(m_device, type).properties.core.queueFamilyProperties.timestampValidBits) {
++      // The command list is idle at reuse. Reset on the host since
++      // transfer-only command pools cannot record vkCmdResetQueryPool.
++      m_vkd->vkResetQueryPool(m_vkd->device(), m_timing->pool, 2 * uint32_t(type), 2);
++      m_vkd->vkCmdWriteTimestamp(cmdBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_timing->pool, 2 * uint32_t(type));
++    }
++
+     if (type <= DxvkCmdBuffer::InitBarriers && m_device->canUseDescriptorHeap()) {
+       bindSamplerHeap(cmdBuffer);
+       bindResourceHeap(cmdBuffer);
+@@ -1041,6 +1080,34 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkCommandList::reportTiming() {
++    auto& t = *m_timing;
++    if (t.submitted) {
++      auto duration = [&] (DxvkCmdBuffer type) -> double {
++        if (m_cmdSubmissions.size() != 1)
++          return -1.0;
++        const auto& cmd = m_cmdSubmissions.front();
++        if (!cmd.cmdBuffers[uint32_t(type)] || (type == DxvkCmdBuffer::ExecBuffer && !cmd.execCommands))
++          return 0.0;
++        auto bits = getQueueForCommandBuffer(m_device, type).properties.core.queueFamilyProperties.timestampValidBits;
++        uint64_t stamps[2];
++        if (!bits || m_vkd->vkGetQueryPoolResults(m_vkd->device(), t.pool, 2 * uint32_t(type),
++              2, sizeof(stamps), stamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT))
++          return -1.0;
++        auto ticks = (stamps[1] - stamps[0]) & (~uint64_t(0) >> (64 - bits));
++        return double(ticks) * m_device->properties().core.properties.limits.timestampPeriod / 1000.0;
++      };
++
++      frametimes::event("submit", m_wsiSemaphores.present ? 1 : 0, t.queued, t.start, t.submitted,
++        duration(DxvkCmdBuffer::ExecBuffer), duration(DxvkCmdBuffer::InitBuffer),
++        duration(DxvkCmdBuffer::SdmaBuffer), double(m_statCounters.getCtr(DxvkStatCounter::CmdDrawCalls)));
++      if (t.copied || t.uploaded || t.clears)
++        frametimes::event("copies", t.clears, t.queued, double(t.copied), double(t.uploaded));
++    }
++    t = Timing { t.pool };
++  }
++
++
+   void DxvkCommandList::countDescriptorStats(
+     const Rc<DxvkResourceDescriptorRange>& range,
+           VkDeviceSize                  baseOffset) {
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 585d1c1..de3f0e6 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -712,6 +712,8 @@ namespace dxvk {
+       const VkImageSubresourceRange* pRanges) {
+       if (unlikely(m_checkpoints))
+         debugMarker(cmdBuffer, "ClearColorImage");
++      if (unlikely(m_timing))
++        m_timing->clears++;
+ 
+       m_cmd.execCommands |= cmdBuffer == DxvkCmdBuffer::ExecBuffer;
+ 
+@@ -758,6 +760,12 @@ namespace dxvk {
+ 
+       m_cmd.execCommands |= cmdBuffer == DxvkCmdBuffer::ExecBuffer;
+       m_vkd->vkCmdCopyBufferToImage2(getCmdBuffer(cmdBuffer), copyInfo);
++      if (unlikely(m_timing)) {
++        for (uint32_t i = 0; i < copyInfo->regionCount; i++) {
++          auto extent = copyInfo->pRegions[i].imageExtent;
++          m_timing->uploaded += uint64_t(extent.width) * extent.height * extent.depth;
++        }
++      }
+     }
+     
+     
+@@ -769,6 +777,12 @@ namespace dxvk {
+ 
+       m_cmd.execCommands |= cmdBuffer == DxvkCmdBuffer::ExecBuffer;
+       m_vkd->vkCmdCopyImage2(getCmdBuffer(cmdBuffer), copyInfo);
++      if (unlikely(m_timing)) {
++        for (uint32_t i = 0; i < copyInfo->regionCount; i++) {
++          auto extent = copyInfo->pRegions[i].extent;
++          m_timing->copied += uint64_t(extent.width) * extent.height * extent.depth;
++        }
++      }
+     }
+     
+     
+@@ -1367,6 +1381,16 @@ namespace dxvk {
+ 
+     DxvkObjectTracker         m_objectTracker;
+     DxvkSignalTracker         m_signalTracker;
++    struct Timing {
++      VkQueryPool pool = VK_NULL_HANDLE;
++      double queued = 0.0, start = 0.0, submitted = 0.0;
++      uint64_t copied = 0, uploaded = 0;
++      uint32_t clears = 0;
++    };
++
++    std::unique_ptr<Timing> m_timing;
++    void reportTiming();
++
+     DxvkStatCounters          m_statCounters;
+ 
+     DxvkCommandSubmission     m_commandSubmission;
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 28741ea..e7224e4 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -1,3 +1,4 @@
++#include "../util/util_frametimes.h"
+ #include <algorithm>
+ #include <cmath>
+ #include <cstring>
+@@ -6812,7 +6813,10 @@ namespace dxvk {
+                 DxvkContextFlag::GpIndependentSets);
+ 
+     // Retrieve and bind actual Vulkan pipeline handle
++    double linkStart = frametimes::now();
+     auto pipelineInfo = m_state.gp.pipeline->getPipelineHandle(m_state.gp.state);
++    if (linkStart && frametimes::now() - linkStart > 40.0)
++      frametimes::event("link", 0, linkStart);
+ 
+     if (unlikely(!pipelineInfo.handle))
+       return false;
+@@ -9075,6 +9079,8 @@ namespace dxvk {
+     if (resourceList.empty())
+       return;
+ 
++    double relocateStart = frametimes::now();
++
+     std::vector<DxvkRelocateBufferInfo> bufferInfos;
+     std::vector<DxvkRelocateImageInfo> imageInfos;
+ 
+@@ -9103,6 +9109,12 @@ namespace dxvk {
+       }
+     }
+ 
++    if (relocateStart) {
++      frametimes::event("relocate", resourceList.size(), relocateStart, double(bufferInfos.size()),
++        double(imageInfos.size()), double(resourceList.front().resource->cookie()),
++        double(resourceList.front().changesResidency));
++    }
++
+     if (bufferInfos.empty() && imageInfos.empty())
+       return;
+ 
+diff --git a/src/dxvk/dxvk_context.h b/src/dxvk/dxvk_context.h
+index df247b9..ae5d148 100644
+--- a/src/dxvk/dxvk_context.h
++++ b/src/dxvk/dxvk_context.h
+@@ -259,6 +259,10 @@ namespace dxvk {
+       }
+     }
+ 
++    bool isResourceSamplerBound(uint32_t slot, const DxvkSamplerKey& key) const {
++      return m_samplers[slot] && m_samplers[slot]->key().eq(key);
++    }
++
+     /**
+      * \brief Binds image sampler
+      * 
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 0ac710c..df5316b 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -527,8 +527,11 @@ namespace dxvk {
+     const Rc<DxvkIrShaderConverter>&      converter) {
+     Rc<DxvkIrShader> shader = nullptr;
+ 
+-    if (m_shaderCache && !converter)
++    if (m_shaderCache && !converter) {
++      if (auto ready = m_objects.pipelineManager().lookupReplayShader(name, createInfo))
++        return ready;
+       shader = m_shaderCache->lookupShader(name, createInfo);
++    }
+ 
+     if (!shader && converter) {
+       shader = new DxvkIrShader(createInfo, converter);
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index 1a3d88b..90891f6 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -624,6 +624,13 @@ namespace dxvk {
+       m_adapter->notifyMemoryStats(heap, allocated, used);
+     }
+ 
++    void enablePipelineReplay(const Rc<DxvkShader>& vs, const Rc<DxvkShader>& fs) {
++      if (env::is32BitHostPlatform())
++        m_objects.memoryManager().enableMappedReserve(m_objects.pipelineManager().backgroundWorkers());
++      if (m_shaderCache)
++        m_objects.pipelineManager().enableReplay(m_shaderCache.ptr(), vs, fs);
++    }
++
+     /**
+      * \brief Registers a shader
+      * \param [in] shader Newly compiled shader
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index e3f110d..86ea94d 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -5,6 +5,7 @@
+ #include "dxvk_device.h"
+ #include "dxvk_graphics.h"
+ #include "dxvk_pipemanager.h"
++#include "dxvk_pipeline_replay.h"
+ 
+ namespace dxvk {
+ 
+@@ -1129,6 +1130,9 @@ namespace dxvk {
+         // which will then acquire it to increment the use counter.
+         lock.unlock();
+ 
++        if (m_manager->m_replay)
++          m_manager->m_replay->record(m_shaders, state);
++
+         // If necessary, compile an optimized pipeline variant
+         if (!instance->fastHandle.load())
+           m_workers->compileGraphicsPipeline(this, state, DxvkPipelinePriority::Low);
+@@ -1139,6 +1143,27 @@ namespace dxvk {
+   }
+ 
+ 
++  bool DxvkGraphicsPipeline::precompile(const DxvkGraphicsPipelineStateInfo& state) {
++    if (!validatePipelineState(state, false) || findInstance(state))
++      return false;
++
++    // Only publish a complete, optimized pipeline. In particular, never
++    // hold the instance lock over a driver call or add a null placeholder
++    // that would make the CS thread wait for a background task.
++    VkPipeline pipeline = getOptimizedPipeline(state);
++    if (!pipeline)
++      return false;
++
++    std::lock_guard lock(m_mutex);
++    if (findInstance(state))
++      return false;
++
++    m_stats->numGraphicsPipelines += 1;
++    m_pipelines.add(state, VK_NULL_HANDLE, pipeline, computeAttachmentMask(state));
++    return true;
++  }
++
++
+   void DxvkGraphicsPipeline::compilePipeline(
+     const DxvkGraphicsPipelineStateInfo& state) {
+     if (m_device->config().enableGraphicsPipelineLibrary == Tristate::True)
+@@ -1451,28 +1476,36 @@ namespace dxvk {
+       std::tuple(key),
+       std::tuple(VK_NOT_READY, VK_NULL_HANDLE));
+ 
++    // Other workers may rehash the map. References survive rehash, iterators do not.
++    auto& object = entry.first->second;
+     lock.unlock();
+ 
+     if (entry.second) {
+       // Pipeline doesn't exist yet. Compile it and write the status back last
+       // so that other threads can safely read the pipeline handle.
+-      auto [status, handle] = createOptimizedPipeline(key);
++      // A failure has to be written back too, or they would wait forever.
++      try {
++        auto [status, handle] = createOptimizedPipeline(key);
+ 
+-      entry.first->second.pipeline = handle;
+-      entry.first->second.status.store(status);
++        object.pipeline = handle;
++        object.status.store(status);
+ 
+-      return handle;
++        return handle;
++      } catch (...) {
++        object.status.store(VK_ERROR_UNKNOWN);
++        throw;
++      }
+     } else {
+       // Pipeline already exists. Busy-wait until status becomes something
+       // other than VK_NOT_READY in order to avoid compiling the same pipeline
+       // on multiple threads in parallel, which is problematic on some drivers.
+       // This should be quite rare anyway.
+-      sync::spin(1000u, [&entry] {
+-        auto status = entry.first->second.status.load();
++      sync::spin(1000u, [&object] {
++        auto status = object.status.load();
+         return status != VK_NOT_READY;
+       });
+ 
+-      return entry.first->second.pipeline;
++      return object.pipeline;
+     }
+   }
+ 
+diff --git a/src/dxvk/dxvk_graphics.h b/src/dxvk/dxvk_graphics.h
+index 5deb78f..7fd9679 100644
+--- a/src/dxvk/dxvk_graphics.h
++++ b/src/dxvk/dxvk_graphics.h
+@@ -601,6 +601,8 @@ namespace dxvk {
+     void compilePipeline(
+       const DxvkGraphicsPipelineStateInfo&    state);
+ 
++    bool precompile(const DxvkGraphicsPipelineStateInfo& state);
++
+     /**
+      * \brief Acquires the pipeline
+      *
+diff --git a/src/dxvk/dxvk_image.cpp b/src/dxvk/dxvk_image.cpp
+index b3d9254..bc18550 100644
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -187,6 +187,11 @@ namespace dxvk {
+ 
+     VkImageCreateInfo imageInfo = getImageCreateInfo(DxvkImageUsageInfo());
+     assignStorage(m_allocator->importImageResource(imageInfo, allocationInfo, imageHandle));
++
++    // Imported handles (including swapchain images) have no allocator
++    // memory properties. Their placement is external and cannot be
++    // changed, so do not enqueue a failed move on every present.
++    updateResidencyStatus(DxvkResourceResidency::Resident);
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index cb619ee..b8620bd 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -1,3 +1,4 @@
++#include "../util/util_frametimes.h"
+ #include <algorithm>
+ #include <iomanip>
+ #include <optional>
+@@ -939,6 +940,12 @@ namespace dxvk {
+         }
+       }
+ 
++      // Medium-sized textures otherwise force 16 MiB synchronous
++      // allocations despite the smaller 32-bit growth limit.
++      if (env::is32BitHostPlatform() && &selectedPool == &type.devicePool
++       && size <= DxvkMemoryPool::MaxChunkSizeForSmallResources / 2)
++        minResourcesPerChunk = 2u;
++
+       if (size * minResourcesPerChunk > maxChunkSize) {
+         DxvkDeviceMemory memory = allocateDeviceMemory(type, requirements.size, nullptr);
+ 
+@@ -961,7 +968,23 @@ namespace dxvk {
+       while (desiredSize < size * minResourcesPerChunk)
+         desiredSize *= 2u;
+ 
++      // Split growth of the 32-bit mapped video memory pool. Pay for
++      // only one 4 MiB mapping now and let a worker supply the next
++      // 4 MiB out of the original 8-16 MiB request. Larger resources
++      // still get their usual contiguous allocation.
++      constexpr auto bar = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++      bool split = m_reserveWorkers && (allocationInfo.properties & bar) == bar
++        && desiredSize >= 2 * DxvkMemoryPool::MinChunkSize
++        && size * minResourcesPerChunk <= DxvkMemoryPool::MinChunkSize;
++      if (split)
++        desiredSize = DxvkMemoryPool::MinChunkSize;
++
+       if (allocateChunkInPool(type, selectedPool, allocationInfo.properties, size, desiredSize)) {
++        if (split) {
++          m_reserveWorkers->enqueueBackground([this, &type, flags = allocationInfo.properties] {
++            reserveMappedChunk(type, flags);
++          });
++        }
+         address = selectedPool.alloc(size, requirements.alignment);
+         return createAllocation(type, selectedPool, address, size, allocationInfo);
+       }
+@@ -1455,6 +1478,7 @@ namespace dxvk {
+     DxvkDeviceMemory result = { };
+     result.size = size;
+ 
++    double allocStart = frametimes::now();
+     if (vk->vkAllocateMemory(vk->device(), &memoryInfo, nullptr, &result.memory)) {
+       freeEmptyChunksInHeap(*type.heap, VkDeviceSize(-1), high_resolution_clock::time_point());
+ 
+@@ -1462,6 +1486,8 @@ namespace dxvk {
+         return DxvkDeviceMemory();
+     }
+ 
++    frametimes::event("alloc", type.properties.propertyFlags, allocStart, double(size));
++
+     // Technically redundant if EXT_memory_priority is also supported, but this shouldn't hurt
+     if (m_device->features().extPageableDeviceLocalMemory.pageableDeviceLocalMemory)
+       vk->vkSetDeviceMemoryPriorityEXT(vk->device(), result.memory, priorityInfo.priority);
+@@ -1584,14 +1610,52 @@ namespace dxvk {
+      && pool.nextChunkSize <= type.stats.memoryAllocated / 2u)
+       pool.nextChunkSize *= 2u;
+ 
+-    // Add the newly created chunk to the pool
++    addChunkToPool(pool, chunk);
++    return true;
++  }
++
++
++  void DxvkMemoryAllocator::reserveMappedChunk(
++          DxvkMemoryType& type, VkMemoryPropertyFlags properties) {
++    constexpr auto size = DxvkMemoryPool::MinChunkSize;
++    std::unique_lock lock(m_mutex);
++    auto& pool = type.mappedPool;
++    auto spare = [&] { return findEmptyChunkInPool(pool, size, VK_WHOLE_SIZE) >= 0; };
++    if (spare() || getMemoryStats(type.heap->index).memoryAllocated + size > type.heap->memoryBudget)
++      return;
++
++    auto start = frametimes::now();
++    auto chunk = allocateDeviceMemory(type, size, nullptr);
++    if (!chunk.memory)
++      return;
++
++    // This memory is private until publication. Mapping a BAR region
++    // should not block unrelated suballocations or the submission thread.
++    lock.unlock();
++    try {
++      mapDeviceMemory(chunk, properties);
++    } catch (const DxvkError&) {
++      lock.lock();
++      freeDeviceMemory(type, chunk);
++      return;
++    }
++
++    lock.lock();
++    if (spare())
++      freeDeviceMemory(type, chunk);
++    else
++      addChunkToPool(pool, chunk);
++    frametimes::event("reserve", type.index, start, double(size));
++  }
++
++
++  void DxvkMemoryAllocator::addChunkToPool(DxvkMemoryPool& pool, DxvkDeviceMemory chunk) {
+     uint32_t chunkIndex = pool.pageAllocator.addChunk(chunk.size);
+ 
+     pool.chunks.resize(std::max<size_t>(pool.chunks.size(), chunkIndex + 1u));
+     pool.chunks[chunkIndex].memory = chunk;
+     pool.chunks[chunkIndex].unusedTime = high_resolution_clock::time_point();
+     pool.chunks[chunkIndex].canMove = true;
+-    return true;
+   }
+ 
+ 
+@@ -1875,6 +1939,10 @@ namespace dxvk {
+         ? std::min(pool.nextChunkSize, DxvkMemoryPool::MaxChunkSizeForSmallResources)
+         : pool.nextChunkSize;
+ 
++      if (m_reserveWorkers && &pool == &type.mappedPool
++       && (type.properties.propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++        usefulSize = DxvkMemoryPool::MinChunkSize;
++
+       bool shouldFree = (chunk.memory.size < usefulSize && allocationSize)
+         || allocationSize + heapAllocated > heapBudget
+         || allocationSize > heapBudget;
+@@ -1936,9 +2004,11 @@ namespace dxvk {
+ 
+       auto vk = m_device->vkd();
+ 
++      double mapStart = frametimes::now();
+       VkResult vr = vk->vkMapMemory(vk->device(),
+         memory.memory, 0, memory.size, 0, &memory.mapPtr);
+ 
++      frametimes::event("map", properties, mapStart, double(memory.size));
+       if (vr != VK_SUCCESS) {
+         throw DxvkError(str::format("Failed to map Vulkan memory: ", vr,
+           "\n  size: ", memory.size, " bytes"));
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index 6c8659b..aafba26 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -14,6 +14,7 @@
+ namespace dxvk {
+   
+   class DxvkMemoryAllocator;
++  class DxvkPipelineWorkers;
+   class DxvkSparsePageTable;
+   class DxvkSharedAllocationCache;
+   class DxvkResourceAllocation;
+@@ -156,7 +157,8 @@ namespace dxvk {
+   struct DxvkMemoryPool {
+     constexpr static VkDeviceSize MaxChunkSize = DxvkPageAllocator::MaxChunkSize;
+     constexpr static VkDeviceSize MinChunkSize = MaxChunkSize / 64u;
+-    constexpr static VkDeviceSize MaxChunkSizeForSmallResources = 32ull << 20;
++    constexpr static VkDeviceSize MaxChunkSizeForSmallResources =
++      (sizeof(void*) == 4 ? 8ull : 32ull) << 20;
+ 
+     /// Backing storage for allocated memory chunks
+     std::vector<DxvkMemoryChunk> chunks;
+@@ -1263,6 +1265,11 @@ namespace dxvk {
+   public:
+     
+     DxvkMemoryAllocator(DxvkDevice* device);
++
++    void enableMappedReserve(DxvkPipelineWorkers* workers) {
++      std::lock_guard lock(m_mutex);
++      m_reserveWorkers = workers;
++    }
+     ~DxvkMemoryAllocator();
+     
+     DxvkDevice* device() const {
+@@ -1480,6 +1487,7 @@ namespace dxvk {
+     DxvkDevice* m_device;
+ 
+     DxvkSharingModeInfo       m_sharingModeInfo;
++    DxvkPipelineWorkers*      m_reserveWorkers = nullptr;
+ 
+     dxvk::mutex               m_mutex;
+ 
+@@ -1520,6 +1528,10 @@ namespace dxvk {
+       const DxvkDeviceMemory&     memory,
+       const DxvkMemoryType&       type);
+ 
++    void reserveMappedChunk(DxvkMemoryType& type, VkMemoryPropertyFlags properties);
++
++    void addChunkToPool(DxvkMemoryPool& pool, DxvkDeviceMemory chunk);
++
+     bool allocateChunkInPool(
+             DxvkMemoryType&       type,
+             DxvkMemoryPool&       pool,
+diff --git a/src/dxvk/dxvk_pipeline_replay.cpp b/src/dxvk/dxvk_pipeline_replay.cpp
+new file mode 100644
+index 0000000..7d42ddf
+--- /dev/null
++++ b/src/dxvk/dxvk_pipeline_replay.cpp
+@@ -0,0 +1,200 @@
++#include <version.h>
++
++#include "dxvk_device.h"
++#include "dxvk_pipeline_replay.h"
++#include "dxvk_shader_cache.h"
++#include "../util/util_frametimes.h"
++
++namespace dxvk {
++
++  DxvkPipelineReplay::DxvkPipelineReplay(DxvkDevice* device, DxvkPipelineManager* manager,
++          DxvkPipelineWorkers* workers)
++  : m_manager(manager), m_workers(workers) {
++    auto files = DxvkShaderCache::getDefaultFilePaths();
++    if (files.directory.empty() || files.binFile.empty())
++      return;
++
++    std::string path = files.directory + env::PlatformDirSlash + files.binFile + ".pipelines";
++    const auto& info = device->properties().core.properties;
++
++    // Bump the ABI revision for changes to packed fields, even when
++    // sizeof(state) and the upstream DXVK version remain unchanged.
++    auto version = bit::fnv1a_hash(DXVK_VERSION, sizeof(DXVK_VERSION));
++    version = bit::fnv1a_iter(version, sizeof(void*));
++    version = bit::fnv1a_iter(version, sizeof(Record));
++    version = bit::fnv1a_iter(version, info.vendorID);
++    version = bit::fnv1a_iter(version, info.deviceID);
++    version = bit::fnv1a_iter(version, info.driverVersion);
++    version = bit::fnv1a_iter(version, bit::fnv1a_hash(info.pipelineCacheUUID, VK_UUID_SIZE));
++    auto options = device->getShaderCompileOptions();
++    version = bit::fnv1a_iter(version, bit::fnv1a_hash(reinterpret_cast<const uint8_t*>(&options), sizeof(options)));
++
++    const std::array<uint64_t, 2> header = { 0x4458564b50530001ull, version };
++    auto flags = util::FileFlags(util::FileFlag::AllowRead,
++      util::FileFlag::AllowWrite, util::FileFlag::Exclusive);
++
++    std::array<uint64_t, 2> disk = { };
++    if (m_file.open(path, flags) && m_file.read(0, sizeof(disk), disk.data())
++     && disk == header && m_file.size() >= sizeof(header)
++     && m_file.size() <= sizeof(header) + MaxRecords * sizeof(Record)) {
++      // Ignore an incomplete tail left by termination. The next record
++      // overwrites it. Each complete record is checked independently.
++      m_count = (m_file.size() - sizeof(header)) / sizeof(Record);
++      m_loaded.resize(m_count);
++      if (m_count && !m_file.read(sizeof(header), m_count * sizeof(Record), m_loaded.data())) {
++        m_file = util::File();
++        return;
++      }
++      for (const auto& entry : m_loaded) {
++        if (entry.hash() != entry.checksum || !entry.vs || !entry.fs || !m_seen.insert(entry.checksum).second)
++          continue;
++        m_pending.emplace(entry.vs, &entry);
++        m_pending.emplace(entry.fs, &entry);
++      }
++    } else {
++      flags.set(util::FileFlag::Truncate);
++      env::createDirectory(files.directory);
++      if (!m_file.open(path, flags) || !m_file.write(0, sizeof(header), header.data())) {
++        m_file = util::File();
++        return;
++      }
++    }
++
++    Logger::info(str::format("D3D9 pipeline cache: ", m_seen.size(), " combinations, ",
++      sizeof(Record), " bytes each, ", path));
++  }
++
++
++  static uint64_t shaderKey(const std::string& name, const DxvkIrShaderCreateInfo& info) {
++    return bit::fnv1a_iter(bit::fnv1a_hash(name.data(), name.size()), info.hash());
++  }
++
++
++  void DxvkPipelineReplay::prefetch(DxvkShaderCache* cache) {
++    if (m_loaded.empty())
++      return;
++
++    // Games can register a shader immediately before its first draw.
++    // Reuse only records that also exist in the validated IR cache.
++    m_workers->enqueueBackground([this, cache] {
++      cache->visitKeys([this, cache] (const auto& name, const auto& info) {
++        auto key = shaderKey(name, info);
++        { std::lock_guard lock(m_mutex);
++          if (!m_pending.count(key))
++            return;
++        }
++
++        if (auto shader = cache->lookupShader(name, info))
++          registerShader(shader);
++      });
++    });
++  }
++
++
++  Rc<DxvkShader> DxvkPipelineReplay::lookup(
++          const std::string& name, const DxvkIrShaderCreateInfo& info) {
++    auto key = shaderKey(name, info);
++    std::lock_guard lock(m_mutex);
++    auto i = m_shaders.find(key);
++    if (i != m_shaders.end()) {
++      auto ir = dynamic_cast<DxvkIrShader*>(i->second.ptr());
++      if (ir && ir->debugName() == name && ir->getShaderCreateInfo().eq(info))
++        return i->second;
++    }
++    return nullptr;
++  }
++
++
++  void DxvkPipelineReplay::registerShader(const Rc<DxvkShader>& shader) {
++    auto name = shader->debugName();
++    if (name != "FF VS" && name != "FF FS" && name.compare(0, 3, "vs.") && name.compare(0, 3, "fs."))
++      return;
++
++    uint64_t key = bit::fnv1a_hash(name.data(), name.size());
++    if (auto ir = dynamic_cast<DxvkIrShader*>(shader.ptr()))
++      key = shaderKey(name, ir->getShaderCreateInfo());
++
++    std::lock_guard lock(m_mutex);
++    if (!m_shaders.try_emplace(key, shader).second)
++      return;
++    m_keys.emplace(shader.ptr(), key);
++
++    auto range = m_pending.equal_range(key);
++    for (auto it = range.first; it != range.second; ++it) {
++      auto entry = it->second;
++      auto vs = m_shaders.find(entry->vs);
++      auto fs = m_shaders.find(entry->fs);
++      if (vs != m_shaders.end() && fs != m_shaders.end()) {
++        m_workers->enqueueBackground([this, entry, v = vs->second, f = fs->second] {
++          warm(*entry, v, f);
++        });
++      }
++    }
++    m_pending.erase(range.first, range.second);
++  }
++
++
++  void DxvkPipelineReplay::warm(const Record& entry, const Rc<DxvkShader>& vs, const Rc<DxvkShader>& fs) {
++    DxvkGraphicsPipelineShaders shaders = { };
++    shaders.vs = vs;
++    shaders.fs = fs;
++    if (!shaders.validate())
++      return;
++
++    DxvkGraphicsPipelineStateInfo state;
++    std::memcpy(static_cast<void*>(&state), entry.state.data(), sizeof(state));
++
++    auto start = frametimes::now();
++    auto pipeline = m_manager->createGraphicsPipeline(shaders);
++    bool ready = pipeline->precompile(state);
++    frametimes::event("warm", entry.checksum, start, ready);
++  }
++
++
++  void DxvkPipelineReplay::record(const DxvkGraphicsPipelineShaders& shaders,
++          const DxvkGraphicsPipelineStateInfo& state) {
++    if (shaders.gs || shaders.tcs || shaders.tes || !shaders.fs)
++      return;
++
++    Record entry;
++    { std::lock_guard lock(m_mutex);
++      auto vs = m_keys.find(shaders.vs.ptr());
++      auto fs = m_keys.find(shaders.fs.ptr());
++      if (vs == m_keys.end() || fs == m_keys.end())
++        return;
++      entry.vs = vs->second;
++      entry.fs = fs->second;
++    }
++    std::memcpy(entry.state.data(), &state, sizeof(state));
++    entry.checksum = entry.hash();
++    frametimes::event("miss", entry.checksum, frametimes::now());
++    bool dispatch;
++    { std::lock_guard lock(m_mutex);
++      if (m_seen.size() >= MaxRecords || !m_seen.insert(entry.checksum).second)
++        return;
++
++      dispatch = m_writes.empty();
++      m_writes.push_back(entry);
++    }
++
++    if (dispatch)
++      m_workers->enqueueBackground([this] { flush(); });
++  }
++
++
++  void DxvkPipelineReplay::flush() {
++    // The cache writer can outlive the last draw. Drain it once more
++    // after joining workers, since unstarted jobs are discarded on exit.
++    std::lock_guard fileLock(m_writeMutex);
++    std::vector<Record> batch;
++    { std::lock_guard lock(m_mutex);
++      batch.swap(m_writes);
++    }
++
++    auto count = std::min(batch.size(), MaxRecords - m_count);
++    if (count && m_file.write(2 * sizeof(uint64_t) + m_count * sizeof(Record),
++        count * sizeof(Record), batch.data()))
++      m_count += count;
++  }
++
++}
+diff --git a/src/dxvk/dxvk_pipeline_replay.h b/src/dxvk/dxvk_pipeline_replay.h
+new file mode 100644
+index 0000000..a109182
+--- /dev/null
++++ b/src/dxvk/dxvk_pipeline_replay.h
+@@ -0,0 +1,69 @@
++#pragma once
++
++#include <unordered_map>
++#include <unordered_set>
++
++#include "dxvk_graphics.h"
++#include "../util/util_file.h"
++
++namespace dxvk {
++
++  class DxvkPipelineWorkers;
++  class DxvkShaderCache;
++  struct DxvkIrShaderCreateInfo;
++
++  // D3D9 has just a vertex and a fragment shader. The state vector is
++  // DXVK's packed, pointer-free key. Never persist driver objects.
++  class DxvkPipelineReplay {
++    static constexpr uint32_t MaxRecords = 2048;
++
++    struct Record {
++      uint64_t vs, fs;
++      std::array<uint8_t, sizeof(DxvkGraphicsPipelineStateInfo)> state;
++      uint64_t checksum;
++
++      uint64_t hash() const {
++        return bit::fnv1a_hash(reinterpret_cast<const uint8_t*>(this), offsetof(Record, checksum));
++      }
++    };
++
++  public:
++
++    DxvkPipelineReplay(DxvkDevice* device, DxvkPipelineManager* manager,
++      DxvkPipelineWorkers* workers);
++
++    void prefetch(DxvkShaderCache* cache);
++    Rc<DxvkShader> lookup(const std::string& name, const DxvkIrShaderCreateInfo& info);
++
++    void registerShader(const Rc<DxvkShader>& shader);
++
++    void record(const DxvkGraphicsPipelineShaders& shaders,
++      const DxvkGraphicsPipelineStateInfo& state);
++
++    void flush();
++
++    bool enabled() const { return bool(m_file); }
++
++  private:
++
++    DxvkPipelineManager* m_manager;
++    DxvkPipelineWorkers* m_workers;
++
++    // The loaded entries never move. Each shader wakes only its own
++    // combinations and the second registration schedules the build.
++    dxvk::mutex m_mutex;
++    std::vector<Record> m_loaded;
++    std::unordered_multimap<uint64_t, const Record*> m_pending;
++    std::unordered_map<uint64_t, Rc<DxvkShader>> m_shaders;
++    std::unordered_map<const DxvkShader*, uint64_t> m_keys;
++
++    std::vector<Record> m_writes;
++    dxvk::mutex m_writeMutex;
++    util::File m_file;
++    size_t m_count = 0;
++    std::unordered_set<uint64_t> m_seen;
++
++    void warm(const Record& record, const Rc<DxvkShader>& vs, const Rc<DxvkShader>& fs);
++  };
++
++}
+diff --git a/src/dxvk/dxvk_pipemanager.cpp b/src/dxvk/dxvk_pipemanager.cpp
+index 39e3cf0..d09b9ca 100644
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -1,6 +1,7 @@
+ #include <optional>
+ 
+ #include "dxvk_device.h"
++#include "dxvk_pipeline_replay.h"
+ #include "dxvk_pipemanager.h"
+ 
+ namespace dxvk {
+@@ -34,10 +35,12 @@ namespace dxvk {
+           DxvkGraphicsPipeline*           pipeline,
+     const DxvkGraphicsPipelineStateInfo&  state,
+           DxvkPipelinePriority            priority) {
++    // Waiting on this pipeline's lifetime lock must not block other
++    // threads from submitting or picking up unrelated shader jobs.
++    pipeline->acquirePipeline();
+     std::unique_lock lock(m_lock);
+     this->startWorkers();
+ 
+-    pipeline->acquirePipeline();
+     m_tasksTotal += 1;
+ 
+     m_buckets[uint32_t(priority)].queue.emplace(pipeline, state);
+@@ -45,6 +48,19 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkPipelineWorkers::enqueueBackground(std::function<void()> task) {
++    std::lock_guard lock(m_lock);
++    // A running prefetch can enqueue children during shutdown. Never
++    // restart the pool while stopWorkers is joining it.
++    if (!m_workersRunning)
++      return;
++    auto priority = DxvkPipelinePriority::Low;
++    m_buckets[uint32_t(priority)].queue.emplace().background = std::move(task);
++    m_tasksTotal += 1;
++    notifyWorkers(priority);
++  }
++
++
+   void DxvkPipelineWorkers::stopWorkers() {
+     { std::unique_lock lock(m_lock);
+ 
+@@ -144,7 +160,7 @@ namespace dxvk {
+           // highest-priority queue that is not empty
+           for (uint32_t i = 0; i <= maxPriorityIndex; i++) {
+             if (!m_buckets[i].queue.empty()) {
+-              entry = m_buckets[i].queue.front();
++              entry = std::move(m_buckets[i].queue.front());
+               m_buckets[i].queue.pop();
+               return true;
+             }
+@@ -161,7 +177,17 @@ namespace dxvk {
+           break;
+       }
+ 
+-      if (entry.pipelineLibrary) {
++      if (entry.background) {
++        // Optional work must not take the process down, for example
++        // when a 32-bit process runs out of address space.
++        try {
++          entry.background();
++        } catch (const DxvkError& e) {
++          Logger::warn(str::format("Background work failed: ", e.message()));
++        } catch (const std::bad_alloc&) {
++          Logger::warn("Background work failed: out of memory");
++        }
++      } else if (entry.pipelineLibrary) {
+         entry.pipelineLibrary->compilePipeline();
+       } else if (entry.graphicsPipeline) {
+         entry.graphicsPipeline->compilePipeline(entry.graphicsState);
+@@ -198,78 +224,48 @@ namespace dxvk {
+     if (shaders.cs == nullptr)
+       return nullptr;
+     
+-    std::lock_guard<dxvk::mutex> lock(m_pipelineMutex);
+-    
+-    auto pair = m_computePipelines.find(shaders);
+-    if (pair != m_computePipelines.end())
+-      return &pair->second;
+-
+-    DxvkShaderPipelineLibraryKey key;
+-    key.addShader(shaders.cs);
++    return getOrCreate(m_pipelineMutex, m_computePipelines, shaders, [&] (auto& result) {
++      DxvkShaderPipelineLibraryKey key;
++      key.addShader(shaders.cs);
++      result.emplace(m_device, this, shaders, createShaderPipelineLibrary(key));
++    });
++  }
+ 
+-    auto library = findPipelineLibraryLocked(key);
+ 
+-    auto iter = m_computePipelines.emplace(
+-      std::piecewise_construct,
+-      std::tuple(shaders),
+-      std::tuple(m_device, this, shaders, library));
+-    return &iter.first->second;
+-  }
+-  
+-  
+   DxvkGraphicsPipeline* DxvkPipelineManager::createGraphicsPipeline(
+     const DxvkGraphicsPipelineShaders& shaders) {
+     if (shaders.vs == nullptr)
+       return nullptr;
+     
+-    std::lock_guard<dxvk::mutex> lock(m_pipelineMutex);
+-
+-    auto pair = m_graphicsPipelines.find(shaders);
+-    if (pair != m_graphicsPipelines.end())
+-      return &pair->second;
+-
+-    DxvkShaderPipelineLibraryKey vsKey;
+-    vsKey.addShader(shaders.vs);
+-
+-    if (shaders.tcs) vsKey.addShader(shaders.tcs);
+-    if (shaders.tes) vsKey.addShader(shaders.tes);
+-    if (shaders.gs) vsKey.addShader(shaders.gs);
+-
+-    DxvkShaderPipelineLibrary* vsLibrary = findPipelineLibraryLocked(vsKey);
+-
+-    if (!vsLibrary) {
+-      // If multiple shader stages are participating, create a
+-      // pipeline library so that it can potentially be reused.
+-      // Don't dispatch the pipeline library to a worker thread
+-      // since it should be compiled on demand anyway.
+-      vsLibrary = createPipelineLibraryLocked(vsKey);
+-    }
+-
+-    DxvkShaderPipelineLibraryKey fsKey;
+-
+-    if (shaders.fs)
+-      fsKey.addShader(shaders.fs);
+-
+-    DxvkShaderPipelineLibrary* fsLibrary = findPipelineLibraryLocked(fsKey);
+-
+-    auto iter = m_graphicsPipelines.emplace(
+-      std::piecewise_construct,
+-      std::tuple(shaders),
+-      std::tuple(m_device, this, shaders, vsLibrary, fsLibrary));
+-    return &iter.first->second;
++    return getOrCreate(m_pipelineMutex, m_graphicsPipelines, shaders, [&] (auto& result) {
++      DxvkShaderPipelineLibraryKey vsKey;
++      vsKey.addShader(shaders.vs);
++      if (shaders.tcs) vsKey.addShader(shaders.tcs);
++      if (shaders.tes) vsKey.addShader(shaders.tes);
++      if (shaders.gs) vsKey.addShader(shaders.gs);
++
++      DxvkShaderPipelineLibraryKey fsKey;
++      if (shaders.fs)
++        fsKey.addShader(shaders.fs);
++
++      auto vsLibrary = createShaderPipelineLibrary(vsKey);
++      auto fsLibrary = createShaderPipelineLibrary(fsKey);
++      result.emplace(m_device, this, shaders, vsLibrary, fsLibrary);
++    });
+   }
+ 
+-  
++
+   DxvkShaderPipelineLibrary* DxvkPipelineManager::createShaderPipelineLibrary(
+     const DxvkShaderPipelineLibraryKey& key) {
+-    std::lock_guard<dxvk::mutex> lock(m_pipelineMutex);
+-    return createPipelineLibraryLocked(key);
++    // This constructor only retains shader references.
++    std::lock_guard lock(m_pipelineMutex);
++    return &m_shaderLibraries.try_emplace(key, m_device, this, key).first->second;
+   }
+ 
+ 
+   DxvkGraphicsPipelineVertexInputLibrary* DxvkPipelineManager::createVertexInputLibrary(
+     const DxvkGraphicsPipelineVertexInputState& state) {
+-    std::lock_guard<dxvk::mutex> lock(m_pipelineMutex);
++    std::lock_guard<dxvk::mutex> lock(m_vertexInputMutex);
+ 
+     auto pair = m_vertexInputLibraries.find(state);
+     if (pair != m_vertexInputLibraries.end())
+@@ -285,7 +281,7 @@ namespace dxvk {
+ 
+   DxvkGraphicsPipelineFragmentOutputLibrary* DxvkPipelineManager::createFragmentOutputLibrary(
+     const DxvkGraphicsPipelineFragmentOutputState& state) {
+-    std::lock_guard<dxvk::mutex> lock(m_pipelineMutex);
++    std::lock_guard<dxvk::mutex> lock(m_fragmentOutputMutex);
+ 
+     auto pair = m_fragmentOutputLibraries.find(state);
+     if (pair != m_fragmentOutputLibraries.end())
+@@ -299,6 +295,29 @@ namespace dxvk {
+   }
+   
+   
++  Rc<DxvkShader> DxvkPipelineManager::lookupReplayShader(
++          const std::string& name, const DxvkIrShaderCreateInfo& info) {
++    return m_replay ? m_replay->lookup(name, info) : nullptr;
++  }
++
++
++  void DxvkPipelineManager::enableReplay(DxvkShaderCache* cache,
++          const Rc<DxvkShader>& vs, const Rc<DxvkShader>& fs) {
++    if (m_device->config().enableGraphicsPipelineLibrary == Tristate::True
++     || env::getEnvVar("DXVK_PIPELINES_AHEAD") == "0")
++      return;
++
++    m_replay = std::make_unique<DxvkPipelineReplay>(m_device, this, &m_workers);
++    if (!m_replay->enabled()) {
++      m_replay.reset();
++      return;
++    }
++    registerShader(vs);
++    registerShader(fs);
++    m_replay->prefetch(cache);
++  }
++
++
+   void DxvkPipelineManager::registerShader(
+     const Rc<DxvkShader>&         shader) {
+     DxvkShaderPipelineLibraryKey key;
+@@ -306,6 +325,8 @@ namespace dxvk {
+ 
+     auto library = createShaderPipelineLibrary(key);
+     m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::Normal);
++    if (m_replay)
++      m_replay->registerShader(shader);
+   }
+ 
+ 
+@@ -320,7 +341,7 @@ namespace dxvk {
+     DxvkShaderPipelineLibraryKey key;
+     key.addShader(shader);
+ 
+-    auto library = findPipelineLibrary(key);
++    auto library = createShaderPipelineLibrary(key);
+ 
+     if (library)
+       m_workers.compilePipelineLibrary(library, DxvkPipelinePriority::High);
+@@ -338,66 +359,24 @@ namespace dxvk {
+ 
+   void DxvkPipelineManager::stopWorkerThreads() {
+     m_workers.stopWorkers();
++    if (m_replay)
++      m_replay->flush();
+   }
+ 
+ 
+   const DxvkDescriptorSetLayout* DxvkPipelineManager::createDescriptorSetLayout(
+     const DxvkDescriptorSetLayoutKey& key) {
+-    std::lock_guard<dxvk::mutex> lock(m_layoutMutex);
+-
+-    auto pair = m_descriptorSetLayouts.find(key);
+-    if (pair != m_descriptorSetLayouts.end())
+-      return &pair->second;
+-
+-    auto iter = m_descriptorSetLayouts.emplace(
+-      std::piecewise_construct,
+-      std::tuple(key),
+-      std::tuple(m_device, key));
+-    return &iter.first->second;
++    return getOrCreate(m_layoutMutex, m_descriptorSetLayouts, key, [&] (auto& result) {
++      result.emplace(m_device, key);
++    });
+   }
+ 
+ 
+   const DxvkPipelineLayout* DxvkPipelineManager::createPipelineLayout(
+     const DxvkPipelineLayoutKey& key) {
+-    std::lock_guard<dxvk::mutex> lock(m_layoutMutex);
+-
+-    auto pair = m_pipelineLayouts.find(key);
+-    if (pair != m_pipelineLayouts.end())
+-      return &pair->second;
+-
+-    auto iter = m_pipelineLayouts.emplace(
+-      std::piecewise_construct,
+-      std::tuple(key),
+-      std::tuple(m_device, key));
+-    return &iter.first->second;
+-  }
+-
+-
+-  DxvkShaderPipelineLibrary* DxvkPipelineManager::createPipelineLibraryLocked(
+-    const DxvkShaderPipelineLibraryKey& key) {
+-    auto iter = m_shaderLibraries.emplace(
+-      std::piecewise_construct,
+-      std::tuple(key),
+-      std::tuple(m_device, this, key));
+-    return &iter.first->second;
+-  }
+-
+-
+-  DxvkShaderPipelineLibrary* DxvkPipelineManager::findPipelineLibrary(
+-    const DxvkShaderPipelineLibraryKey& key) {
+-    std::lock_guard<dxvk::mutex> lock(m_pipelineMutex);
+-    return findPipelineLibraryLocked(key);
+-  }
+-
+-
+-  DxvkShaderPipelineLibrary* DxvkPipelineManager::findPipelineLibraryLocked(
+-    const DxvkShaderPipelineLibraryKey& key) {
+-    auto pair = m_shaderLibraries.find(key);
+-
+-    if (pair != m_shaderLibraries.end())
+-      return &pair->second;
+-
+-    return createPipelineLibraryLocked(key);
++    return getOrCreate(m_layoutMutex, m_pipelineLayouts, key, [&] (auto& result) {
++      result.emplace(m_device, key);
++    });
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_pipemanager.h b/src/dxvk/dxvk_pipemanager.h
+index 1543df7..fc2373a 100644
+--- a/src/dxvk/dxvk_pipemanager.h
++++ b/src/dxvk/dxvk_pipemanager.h
+@@ -1,7 +1,9 @@
+ 
+ #pragma once
+ 
++#include <functional>
+ #include <mutex>
++#include <optional>
+ #include <queue>
+ #include <unordered_map>
+ 
+@@ -11,6 +13,9 @@
+ namespace dxvk {
+ 
+   class DxvkDevice;
++  class DxvkPipelineReplay;
++  class DxvkShaderCache;
++  struct DxvkIrShaderCreateInfo;
+ 
+   /**
+    * \brief Pipeline count
+@@ -107,6 +112,8 @@ namespace dxvk {
+      */
+     void stopWorkers();
+ 
++    void enqueueBackground(std::function<void()> task);
++
+   private:
+ 
+     struct PipelineEntry {
+@@ -122,6 +129,7 @@ namespace dxvk {
+       DxvkShaderPipelineLibrary*    pipelineLibrary;
+       DxvkGraphicsPipeline*         graphicsPipeline;
+       DxvkGraphicsPipelineStateInfo graphicsState;
++      std::function<void()>         background;
+     };
+ 
+     struct PipelineBucket {
+@@ -240,6 +248,13 @@ namespace dxvk {
+     const DxvkPipelineLayout* createPipelineLayout(
+       const DxvkPipelineLayoutKey& key);
+ 
++    Rc<DxvkShader> lookupReplayShader(const std::string& name, const DxvkIrShaderCreateInfo& info);
++    DxvkPipelineWorkers* backgroundWorkers() {
++      return &m_workers;
++    }
++
++    void enableReplay(DxvkShaderCache* cache, const Rc<DxvkShader>& vs, const Rc<DxvkShader>& fs);
++
+     /**
+      * \brief Registers a shader
+      * 
+@@ -292,25 +307,53 @@ namespace dxvk {
+   private:
+     
+     DxvkDevice*               m_device;
++    std::unique_ptr<DxvkPipelineReplay> m_replay;
++    std::atomic<uint32_t> m_unclaimedLibraries = { 0u };
+     DxvkPipelineWorkers       m_workers;
+     DxvkPipelineStats         m_stats;
+ 
+     VkDescriptorSetLayout     m_specLayout = VK_NULL_HANDLE;
+ 
++    // Entries live until manager destruction. Rehashing an unordered_map
++    // preserves references, so only the table operation needs its mutex.
++    template<typename T>
++    struct Entry {
++      std::once_flag once;
++      std::optional<T> object;
++    };
++
++    template<typename K, typename T, typename Init>
++    static T* getOrCreate(
++            dxvk::mutex& mutex,
++            std::unordered_map<K, Entry<T>, DxvkHash, DxvkEq>& table,
++      const K& key, Init init) {
++      std::unique_lock lock(mutex);
++      auto& entry = table.try_emplace(key).first->second;
++      lock.unlock();
++
++      std::call_once(entry.once, [&] { init(entry.object); });
++      return &*entry.object;
++    }
++
+     dxvk::mutex               m_layoutMutex;
+ 
+     std::unordered_map<
+       DxvkDescriptorSetLayoutKey,
+-      DxvkDescriptorSetLayout,
++      Entry<DxvkDescriptorSetLayout>,
+       DxvkHash, DxvkEq> m_descriptorSetLayouts;
+ 
+     std::unordered_map<
+       DxvkPipelineLayoutKey,
+-      DxvkPipelineLayout,
++      Entry<DxvkPipelineLayout>,
+       DxvkHash, DxvkEq> m_pipelineLayouts;
+ 
+     dxvk::mutex m_pipelineMutex;
+ 
++    // Creating one of these compiles it, which can take milliseconds.
++    // Threads that only need to look up a shader must not wait for that.
++    dxvk::mutex m_vertexInputMutex;
++    dxvk::mutex m_fragmentOutputMutex;
++
+     std::unordered_map<
+       DxvkGraphicsPipelineVertexInputState,
+       DxvkGraphicsPipelineVertexInputLibrary,
+@@ -328,23 +371,14 @@ namespace dxvk {
+ 
+     std::unordered_map<
+       DxvkComputePipelineShaders,
+-      DxvkComputePipeline,
++      Entry<DxvkComputePipeline>,
+       DxvkHash, DxvkEq> m_computePipelines;
+ 
+     std::unordered_map<
+       DxvkGraphicsPipelineShaders,
+-      DxvkGraphicsPipeline,
++      Entry<DxvkGraphicsPipeline>,
+       DxvkHash, DxvkEq> m_graphicsPipelines;
+ 
+-    DxvkShaderPipelineLibrary* createPipelineLibraryLocked(
+-      const DxvkShaderPipelineLibraryKey& key);
+-
+-    DxvkShaderPipelineLibrary* findPipelineLibrary(
+-      const DxvkShaderPipelineLibraryKey& key);
+-
+-    DxvkShaderPipelineLibrary* findPipelineLibraryLocked(
+-      const DxvkShaderPipelineLibraryKey& key);
+-
+     VkDescriptorSetLayout createSpecDataSetLayout();
+ 
+   };
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index 4d06a0e..2470cad 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -1,3 +1,4 @@
++#include "../util/util_frametimes.h"
+ #include "dxvk_device.h"
+ #include "dxvk_queue.h"
+ 
+@@ -158,9 +159,11 @@ namespace dxvk {
+             m_semaphores, m_timelines);
+           entry.timelines = m_timelines;
+         } else if (entry.present.presenter != nullptr) {
++          double start = frametimes::now();
+           status = entry.present.presenter->presentImage(entry.present.frameId,
+             entry.present.latencyFrameId, entry.present.rects.size(),
+             entry.present.rects.data());
++          frametimes::event("present", entry.present.frameId, start);
+         }
+ 
+         if (m_callback)
+diff --git a/src/dxvk/dxvk_shader.cpp b/src/dxvk/dxvk_shader.cpp
+index a375b65..804826e 100644
+--- a/src/dxvk/dxvk_shader.cpp
++++ b/src/dxvk/dxvk_shader.cpp
+@@ -217,6 +217,9 @@ namespace dxvk {
+     if (m_device->mustTrackPipelineLifetime())
+       m_useCount += 1;
+ 
++    if (std::exchange(m_unclaimed, false))
++      m_manager->m_unclaimedLibraries -= 1u;
++
+     if (m_pipeline)
+       return *m_pipeline;
+ 
+@@ -249,9 +252,18 @@ namespace dxvk {
+       return;
+ 
+     if (m_device->mustTrackPipelineLifetime()) {
+-      // On 32-bit, destroy the pipeline immediately in order to
+-      // save memory. We should hit the driver's disk cache once
+-      // we need to recreate the pipeline.
++      // Keep a bounded number until first use. Even a driver cache
++      // hit can require another expensive IR conversion on the CS thread.
++      // The normal last-release rule applies once a library is claimed.
++      if (m_manager->m_replay) {
++        if (m_manager->m_unclaimedLibraries.fetch_add(1u) < 128u) {
++          m_unclaimed = true;
++          m_pipeline = pipeline;
++          return;
++        }
++        m_manager->m_unclaimedLibraries -= 1u;
++      }
++
+       auto vk = m_device->vkd();
+       vk->vkDestroyPipeline(vk->device(), pipeline.handle, nullptr);
+     } else {
+diff --git a/src/dxvk/dxvk_shader.h b/src/dxvk/dxvk_shader.h
+index c3628ba..6f1caeb 100644
+--- a/src/dxvk/dxvk_shader.h
++++ b/src/dxvk/dxvk_shader.h
+@@ -262,12 +262,7 @@ namespace dxvk {
+      * \brief Shader metadata
+      * \returns Shader metadata
+      */
+-    const DxvkShaderMetadata& metadata() {
+-      if (unlikely(!m_metadata))
+-        m_metadata = getShaderMetadata();
+-
+-      return *m_metadata;
+-    }
++    virtual const DxvkShaderMetadata& metadata() = 0;
+ 
+     /**
+      * \brief Tests whether this shader needs to be compiled
+@@ -297,14 +292,6 @@ namespace dxvk {
+      */
+     virtual DxvkPipelineLayoutBuilder getLayout() = 0;
+ 
+-    /**
+-     * \brief Queries uncached shader metadata
+-     *
+-     * Compiles the shader as necessary.
+-     * \returns Shader metadata
+-     */
+-    virtual DxvkShaderMetadata getShaderMetadata() = 0;
+-
+     /**
+      * \brief Compiles shader
+      *
+@@ -367,8 +354,6 @@ namespace dxvk {
+ 
+     std::atomic<bool>             m_needsCompile = { true };
+ 
+-    std::optional<DxvkShaderMetadata> m_metadata;
+-
+   };
+   
+ 
+@@ -672,6 +657,7 @@ namespace dxvk {
+ 
+     dxvk::mutex                     m_mutex;
+     uint32_t                        m_useCount      = 0u;
++    bool                            m_unclaimed     = false;
+     bool                            m_compiledOnce  = false;
+ 
+     std::optional<DxvkShaderPipelineLibraryHandle> m_pipeline;
+diff --git a/src/dxvk/dxvk_shader_cache.cpp b/src/dxvk/dxvk_shader_cache.cpp
+index 7d5ff3c..b32c8a8 100644
+--- a/src/dxvk/dxvk_shader_cache.cpp
++++ b/src/dxvk/dxvk_shader_cache.cpp
+@@ -1,3 +1,5 @@
++#include <algorithm>
++#include <cstring>
+ #include <iomanip>
+ #include <version.h>
+ 
+@@ -7,6 +9,107 @@
+ 
+ namespace dxvk {
+ 
++  // The LUT is a sequential stream. For an individual shader the LUT
++  // gives us both lengths, so parse its metadata directly from memory.
++  class DxvkShaderCache::Reader {
++
++  public:
++
++    explicit Reader(util::File& file)
++    : m_file(&file), m_remaining(file.size()),
++      m_buffer(std::min<size_t>(m_remaining, 64u << 10)) { }
++
++    Reader(const uint8_t* data, size_t size)
++    : m_remaining(size), m_data(data), m_available(size) { }
++
++    size_t remaining() const {
++      return m_remaining;
++    }
++
++    bool readBytes(char* dst, size_t size) {
++      if (size > m_remaining)
++        return false;
++
++      while (size) {
++        if (!m_available) {
++          size_t count = std::min(m_remaining, m_buffer.size());
++          if (!m_file || !m_file->read(m_offset, count, m_buffer.data()))
++            return false;
++
++          m_offset += count;
++          m_data = m_buffer.data();
++          m_available = count;
++        }
++
++        size_t count = std::min(size, m_available);
++        std::memcpy(dst, m_data, count);
++        m_data += count;
++        m_available -= count;
++        m_remaining -= count;
++        dst += count;
++        size -= count;
++      }
++
++      return true;
++    }
++
++    template<typename T>
++    bool read(T& value) {
++      static_assert(std::is_trivially_copyable_v<T>);
++      return readBytes(reinterpret_cast<char*>(&value), sizeof(value));
++    }
++
++    bool readString(std::string& value) {
++      uint16_t length = 0u;
++      if (!read(length) || length > remaining())
++        return false;
++
++      value.resize(length);
++      return readBytes(value.data(), length);
++    }
++
++  private:
++
++    util::File* m_file = nullptr;
++    size_t m_remaining = 0u;
++    size_t m_offset = 0u;
++    const uint8_t* m_data = nullptr;
++    size_t m_available = 0u;
++    std::vector<uint8_t> m_buffer;
++
++  };
++
++
++  class DxvkShaderCache::Writer {
++
++  public:
++
++    std::vector<uint8_t> bytes;
++
++    void writeBytes(const void* data, size_t count) {
++      auto first = static_cast<const uint8_t*>(data);
++      if (count)
++        bytes.insert(bytes.end(), first, first + count);
++    }
++
++    template<typename T>
++    void write(const T& value) {
++      static_assert(std::is_trivially_copyable_v<T>);
++      writeBytes(&value, sizeof(value));
++    }
++
++    void writeString(const std::string& value) {
++      write(uint16_t(value.size()));
++      writeBytes(value.data(), value.size());
++    }
++
++    bool appendTo(util::File& file) const {
++      return file.append(bytes.size(), bytes.data());
++    }
++
++  };
++
++
+   DxvkShaderCache::Instance DxvkShaderCache::s_instance;
+ 
+   DxvkShaderCache::DxvkShaderCache()
+@@ -53,17 +156,22 @@ namespace dxvk {
+         ", metadata: ", entry->second.metadataSize, ")"));
+     }
+ 
+-    std::unique_lock lock(m_fileMutex);
+-    auto shader = loadCachedShaderLocked(entry->first, entry->second);
++    auto shader = loadCachedShader(entry->first, entry->second);
+ 
+     if (!shader) {
++      // The LUT stays immutable even if another thread discards the file.
++      std::lock_guard lock(m_fileMutex);
++      if (m_status.load() != Status::OpenReadWrite)
++        return nullptr;
++
+       Logger::warn(str::format("Failed to load cached shader ", name));
+ 
+-      m_lut.clear();
+-      if (!openWriteOnlyLocked())
++      if (!openWriteOnlyLocked()) {
+         Logger::warn(str::format("Failed to re-initialize shader cache ", name));
+-
+-      m_status.store(Status::OpenWriteOnly);
++        m_status.store(Status::CacheDisabled);
++      } else {
++        m_status.store(Status::OpenWriteOnly);
++      }
+     }
+ 
+     return shader;
+@@ -78,7 +186,7 @@ namespace dxvk {
+     k.name = shader->debugName();
+     k.createInfo = shader->getShaderCreateInfo();
+ 
+-    if (m_lut.find(k) == m_lut.end()) {
++    if (m_status.load() != Status::OpenReadWrite || m_lut.find(k) == m_lut.end()) {
+       std::unique_lock lock(m_writeMutex);
+       m_writeQueue.push(std::move(shader));
+       m_writeCond.notify_one();
+@@ -189,7 +297,11 @@ namespace dxvk {
+     header.magic = { 'D', 'X', 'V', 'K' };
+     header.versionString = DXVK_VERSION;
+ 
+-    if (!writeHeader(m_lutFile, header)) {
++    Writer stream;
++    stream.write(header.magic);
++    stream.writeString(header.versionString);
++
++    if (!stream.appendTo(m_lutFile)) {
+       Logger::warn(str::format("Failed to write cache header: ", path + m_filePaths.lutFile));
+       return false;
+     }
+@@ -201,11 +313,11 @@ namespace dxvk {
+   bool DxvkShaderCache::parseLut() {
+     LutHeader header;
+ 
+-    size_t size = m_lutFile.size();
+-    size_t offset = 0u;
++    Reader stream(m_lutFile);
++    auto cacheSize = m_binFile.size();
+ 
+-    if (!readBytes(m_lutFile, header.magic.data(), offset, header.magic.size())
+-     || !readString(m_lutFile, offset, header.versionString)) {
++    if (!stream.read(header.magic) || std::memcmp(header.magic.data(), "DXVK", 4)
++     || !stream.readString(header.versionString)) {
+       Logger::warn("Failed to parse cache file header.");
+       return false;
+     }
+@@ -216,11 +328,12 @@ namespace dxvk {
+       return false;
+     }
+ 
+-    while (offset < size) {
++    while (stream.remaining()) {
+       LutKey k;
+       LutEntry e;
+ 
+-      if (!readShaderLutEntry(k, e, offset)) {
++      if (!readShaderLutKey(stream, k) || !stream.read(e) || !e.binarySize || !e.metadataSize
++       || e.offset > cacheSize || uint64_t(e.binarySize) + e.metadataSize > cacheSize - e.offset) {
+         Logger::warn("Failed to parse cache look-up table.");
+         return false;
+       }
+@@ -228,8 +341,6 @@ namespace dxvk {
+       m_lut.insert_or_assign(k, e);
+     }
+ 
+-    auto cacheSize = m_binFile.size();;
+-
+     std::stringstream message;
+     message << "Cache: " << m_lut.size() << " shaders (";
+ 
+@@ -247,97 +358,84 @@ namespace dxvk {
+   }
+ 
+ 
+-  bool DxvkShaderCache::writeShaderXfbInfo(util::File& stream, const dxbc_spv::ir::IoXfbInfo& xfb) {
+-    return writeString(stream, xfb.semanticName)
+-        && write(stream, xfb.semanticIndex)
+-        && write(stream, xfb.componentMask)
+-        && write(stream, xfb.stream)
+-        && write(stream, xfb.buffer)
+-        && write(stream, xfb.offset)
+-        && write(stream, xfb.stride);
++  void DxvkShaderCache::writeShaderXfbInfo(Writer& stream, const dxbc_spv::ir::IoXfbInfo& xfb) {
++    stream.writeString(xfb.semanticName);
++    stream.write(xfb.semanticIndex);
++    stream.write(xfb.componentMask);
++    stream.write(xfb.stream);
++    stream.write(xfb.buffer);
++    stream.write(xfb.offset);
++    stream.write(xfb.stride);
+   }
+ 
+ 
+-  bool DxvkShaderCache::writeShaderCreateInfo(util::File& stream, const DxvkIrShaderCreateInfo& createInfo) {
+-    bool status = write(stream, createInfo.options)
+-               && write(stream, createInfo.flatShadingInputs)
+-               && write(stream, createInfo.rasterizedStream);
++  void DxvkShaderCache::writeShaderCreateInfo(Writer& stream, const DxvkIrShaderCreateInfo& createInfo) {
++    stream.write(createInfo.options);
++    stream.write(createInfo.flatShadingInputs);
++    stream.write(createInfo.rasterizedStream);
+ 
+-    status = status && write(stream, uint32_t(createInfo.xfbEntries.size()));
++    stream.write(uint32_t(createInfo.xfbEntries.size()));
+ 
+     for (const auto& xfb : createInfo.xfbEntries)
+-      status = status && writeShaderXfbInfo(stream, xfb);
+-
+-    return status;
++      writeShaderXfbInfo(stream, xfb);
+   }
+ 
+ 
+-  Rc<DxvkIrShader> DxvkShaderCache::loadCachedShaderLocked(const LutKey& key, const LutEntry& entry) {
+-    std::vector<uint8_t> ir(entry.binarySize);
+-
+-    size_t offset = entry.offset;
++  Rc<DxvkIrShader> DxvkShaderCache::loadCachedShader(const LutKey& key, const LutEntry& entry) {
++    // parseLut checked the complete range against the file size before
++    // narrowing the offset or adding the lengths on 32-bit hosts.
++    std::vector<uint8_t> ir(size_t(entry.binarySize) + entry.metadataSize);
++    { std::lock_guard lock(m_fileMutex);
++      if (m_status.load() != Status::OpenReadWrite)
++        return nullptr;
+ 
+-    if (!readBytes(m_binFile, ir.data(), offset, entry.binarySize)) {
+-      Logger::warn("Failed to read cached shader binary");
+-      return nullptr;
++      if (!m_binFile.read(size_t(entry.offset), ir.size(), ir.data())) {
++        Logger::warn("Failed to read cached shader binary");
++        return nullptr;
++      }
+     }
+ 
+-    if (entry.checksum != bit::fnv1a_hash(ir.data(), ir.size())) {
++    if (entry.checksum != bit::fnv1a_hash(ir.data(), entry.binarySize)) {
+       Logger::warn("Checksum mismatch for cached shader");
+       return nullptr;
+     }
+ 
++    Reader stream(ir.data() + entry.binarySize, entry.metadataSize);
+     DxvkShaderMetadata metadata;
+ 
+-    if (!readShaderMetadata(m_binFile, offset, metadata)) {
++    if (!readShaderMetadata(stream, metadata)) {
+       Logger::warn("Failed to read cached shader metadata");
+       return nullptr;
+     }
+ 
+     DxvkPipelineLayoutBuilder layout;
+ 
+-    if (!readShaderLayout(m_binFile, offset, layout)) {
++    if (!readShaderLayout(stream, layout) || stream.remaining()) {
+       Logger::warn("Failed to read cached shader binding layout");
+       return nullptr;
+     }
+ 
++    ir.resize(entry.binarySize);
+     return new DxvkIrShader(key.name, key.createInfo, std::move(metadata), std::move(layout), std::move(ir));
+   }
+ 
+ 
+-  bool DxvkShaderCache::writeShaderLutEntry(DxvkIrShader& shader, const LutEntry& entry) {
+-    return writeString(m_lutFile, shader.debugName())
+-        && writeShaderCreateInfo(m_lutFile, shader.getShaderCreateInfo())
+-        && write(m_lutFile, entry);
+-  }
+-
+-
+-  bool DxvkShaderCache::writeShaderToCache(DxvkIrShader& shader) {
+-    auto entry = writeShaderBinary(m_binFile, shader);
+-
+-    if (!entry)
+-      return false;
+-
+-    return writeShaderLutEntry(shader, *entry);
+-  }
+-
+-
+-  bool DxvkShaderCache::readShaderIo(util::File& stream, size_t& offset, DxvkShaderIo& io) {
++  bool DxvkShaderCache::readShaderIo(Reader& stream, DxvkShaderIo& io) {
+     uint8_t varCount = 0u;
+ 
+-    if (!read(stream, offset, varCount))
++    if (!stream.read(varCount))
+       return false;
+ 
+     for (uint32_t i = 0u; i < varCount; i++) {
+       DxvkShaderIoVar var = { };
+ 
+-      if (!read(stream, offset, var.builtIn)
+-       || !read(stream, offset, var.location)
+-       || !read(stream, offset, var.componentIndex)
+-       || !read(stream, offset, var.componentCount)
+-       || !read(stream, offset, var.isPatchConstant)
+-       || !read(stream, offset, var.semanticIndex)
+-       || !readString(stream, offset, var.semanticName))
++      if (!stream.read(var.builtIn)
++       || !stream.read(var.location)
++       || !stream.read(var.componentIndex)
++       || !stream.read(var.componentCount)
++       || !stream.read(var.isPatchConstant)
++       || !stream.read(var.semanticIndex)
++       || !stream.readString(var.semanticName))
+         return false;
+ 
+       io.add(std::move(var));
+@@ -347,29 +445,29 @@ namespace dxvk {
+   }
+ 
+ 
+-  bool DxvkShaderCache::readShaderMetadata(util::File& stream, size_t& offset, DxvkShaderMetadata& metadata) {
+-    bool status = read(stream, offset, metadata.stage)
+-               && read(stream, offset, metadata.flags)
+-               && read(stream, offset, metadata.specConstantMask)
+-               && readShaderIo(stream, offset, metadata.inputs)
+-               && readShaderIo(stream, offset, metadata.outputs)
+-               && read(stream, offset, metadata.inputTopology)
+-               && read(stream, offset, metadata.outputTopology)
+-               && read(stream, offset, metadata.flatShadingInputs)
+-               && read(stream, offset, metadata.rasterizedStream)
+-               && read(stream, offset, metadata.patchVertexCount);
++  bool DxvkShaderCache::readShaderMetadata(Reader& stream, DxvkShaderMetadata& metadata) {
++    bool status = stream.read(metadata.stage)
++               && stream.read(metadata.flags)
++               && stream.read(metadata.specConstantMask)
++               && readShaderIo(stream, metadata.inputs)
++               && readShaderIo(stream, metadata.outputs)
++               && stream.read(metadata.inputTopology)
++               && stream.read(metadata.outputTopology)
++               && stream.read(metadata.flatShadingInputs)
++               && stream.read(metadata.rasterizedStream)
++               && stream.read(metadata.patchVertexCount);
+ 
+     for (auto& xfb : metadata.xfbStrides)
+-      status = status && read(stream, offset, xfb);
++      status = status && stream.read(xfb);
+ 
+     return status;
+   }
+ 
+ 
+-  bool DxvkShaderCache::readShaderLayout(util::File& stream, size_t& offset, DxvkPipelineLayoutBuilder& layout) {
++  bool DxvkShaderCache::readShaderLayout(Reader& stream, DxvkPipelineLayoutBuilder& layout) {
+     VkShaderStageFlags stageMask = { };
+ 
+-    if (!read(stream, offset, stageMask))
++    if (!stream.read(stageMask))
+       return false;
+ 
+     layout = DxvkPipelineLayoutBuilder(stageMask);
+@@ -377,13 +475,13 @@ namespace dxvk {
+     // Read push data blocks
+     uint32_t pushDataMask = 0u;
+ 
+-    if (!read(stream, offset, pushDataMask))
++    if (!stream.read(pushDataMask))
+       return false;
+ 
+     for (uint32_t i = 0u; i < bit::popcnt(pushDataMask); i++) {
+       DxvkPushDataBlock block = { };
+ 
+-      if (!read(stream, offset, block))
++      if (!stream.read(block))
+         return false;
+ 
+       layout.addPushData(block);
+@@ -392,13 +490,13 @@ namespace dxvk {
+     // Read shader binding info
+     uint32_t bindingCount = 0u;
+ 
+-    if (!read(stream, offset, bindingCount))
++    if (!stream.read(bindingCount))
+       return false;
+ 
+     for (uint32_t i = 0u; i < bindingCount; i++) {
+       DxvkShaderDescriptor binding = { };
+ 
+-      if (!read(stream, offset, binding))
++      if (!stream.read(binding))
+         return false;
+ 
+       layout.addBindings(1u, &binding);
+@@ -407,13 +505,13 @@ namespace dxvk {
+     // Read sampler heap mappings
+     uint32_t samplerHeapCount = 0u;
+ 
+-    if (!read(stream, offset, samplerHeapCount))
++    if (!stream.read(samplerHeapCount))
+       return false;
+ 
+     for (uint32_t i = 0u; i < samplerHeapCount; i++) {
+       DxvkShaderBinding binding = { };
+ 
+-      if (!read(stream, offset, binding))
++      if (!stream.read(binding))
+         return false;
+ 
+       layout.addSamplerHeap(binding);
+@@ -422,13 +520,13 @@ namespace dxvk {
+     // Read spec data mappings
+     uint32_t specDataCount = 0u;
+ 
+-    if (!read(stream, offset, specDataCount))
++    if (!stream.read(specDataCount))
+       return false;
+ 
+     for (uint32_t i = 0u; i < specDataCount; i++) {
+       DxvkShaderBinding binding = { };
+ 
+-      if (!read(stream, offset, binding))
++      if (!stream.read(binding))
+         return false;
+ 
+       layout.addSpecDataBuffer(binding);
+@@ -438,42 +536,42 @@ namespace dxvk {
+   }
+ 
+ 
+-  bool DxvkShaderCache::readShaderXfbInfo(util::File& stream, size_t& offset, dxbc_spv::ir::IoXfbInfo& xfb) {
+-    return readString(stream, offset, xfb.semanticName)
+-        && read(stream, offset, xfb.semanticIndex)
+-        && read(stream, offset, xfb.componentMask)
+-        && read(stream, offset, xfb.stream)
+-        && read(stream, offset, xfb.buffer)
+-        && read(stream, offset, xfb.offset)
+-        && read(stream, offset, xfb.stride);
++  bool DxvkShaderCache::readShaderXfbInfo(Reader& stream, dxbc_spv::ir::IoXfbInfo& xfb) {
++    return stream.readString(xfb.semanticName)
++        && stream.read(xfb.semanticIndex)
++        && stream.read(xfb.componentMask)
++        && stream.read(xfb.stream)
++        && stream.read(xfb.buffer)
++        && stream.read(xfb.offset)
++        && stream.read(xfb.stride);
+  }
+ 
+ 
+-  bool DxvkShaderCache::readShaderLutKey(util::File& stream, size_t& offset, LutKey& key) {
+-    bool status = readString(stream, offset, key.name)
+-               && read(stream, offset, key.createInfo.options)
+-               && read(stream, offset, key.createInfo.flatShadingInputs)
+-               && read(stream, offset, key.createInfo.rasterizedStream);
++  bool DxvkShaderCache::readShaderLutKey(Reader& stream, LutKey& key) {
++    bool status = stream.readString(key.name)
++               && stream.read(key.createInfo.options)
++               && stream.read(key.createInfo.flatShadingInputs)
++               && stream.read(key.createInfo.rasterizedStream);
+ 
+     uint32_t xfbCount = 0u;
+-    status = status && read(stream, offset, xfbCount);
+-
+-    key.createInfo.xfbEntries.resize(xfbCount);
++    status = status && stream.read(xfbCount);
+ 
+-    for (uint32_t i = 0u; i < xfbCount; i++)
+-      status = status && readShaderXfbInfo(stream, offset, key.createInfo.xfbEntries[i]);
++    for (uint32_t i = 0u; status && i < xfbCount; i++)
++      status = readShaderXfbInfo(stream, key.createInfo.xfbEntries.emplace_back());
+ 
+     return status;
+   }
+ 
+ 
+-  bool DxvkShaderCache::readShaderLutEntry(LutKey& key, LutEntry& entry, size_t& offset) {
+-    return readShaderLutKey(m_lutFile, offset, key) && read(m_lutFile, offset, entry);
+-  }
+-
+-
+   void DxvkShaderCache::runWriter() {
++    struct Record {
++      size_t position;
++      LutEntry entry;
++    };
++
+     small_vector<Rc<DxvkIrShader>, 32u> localQueue;
++    small_vector<Record, 32u> records;
++    Writer bin, lut;
+ 
+     env::setThreadName("dxvk-cache");
+ 
+@@ -482,36 +580,71 @@ namespace dxvk {
+     while (!stop) {
+       std::unique_lock lock(m_writeMutex);
+ 
+-      m_writeCond.wait(lock, [this] {
+-        return !m_writeQueue.empty();
+-      });
+-
+-      auto entry = std::move(m_writeQueue.front());
+-      m_writeQueue.pop();
++      // A level can introduce fewer than 32 shaders. Do not rely on
++      // orderly device teardown to make those available next launch.
++      auto ready = [this] { return !m_writeQueue.empty(); };
++      if (localQueue.empty())
++        m_writeCond.wait(lock, ready);
++      else
++        m_writeCond.wait_for(lock, std::chrono::milliseconds(200), ready);
++
++      if (!m_writeQueue.empty()) {
++        auto entry = std::move(m_writeQueue.front());
++        m_writeQueue.pop();
++        stop = !entry;
++
++        if (entry) {
++          localQueue.push_back(std::move(entry));
++          if (localQueue.size() < localQueue.capacity())
++            continue;
++        }
++      }
+ 
+       lock.unlock();
+ 
+-      stop = !entry;
+-      bool drain = stop;
+-
+-      if (entry) {
+-        localQueue.push_back(std::move(entry));
+-        drain = localQueue.size() == localQueue.capacity();
+-      }
+-
+-      if (drain) {
+-        std::unique_lock fileLock(m_fileMutex);
++      if (!localQueue.empty()) {
++        // IR conversion may still be pending. Finish it and serialize the
++        // entire batch without blocking lookups on the file mutex.
++        bin.bytes.clear();
++        lut.bytes.clear();
++        records.clear();
+ 
+         for (const auto& shader : localQueue) {
+-          if (!writeShaderToCache(*shader)) {
+-            Logger::err("Failed to write cache file.");
+-            m_status = Status::CacheDisabled;
+-            return;
+-          }
++          auto [data, size] = shader->getSerializedIr();
++          LutEntry info = { };
++          info.offset = bin.bytes.size();
++          info.binarySize = uint32_t(size);
++          info.checksum = bit::fnv1a_hash(data, size);
++
++          bin.writeBytes(data, size);
++          auto start = bin.bytes.size();
++          writeShaderMetadata(bin, shader->metadata());
++          writeShaderLayout(bin, shader->getLayout());
++          info.metadataSize = uint32_t(bin.bytes.size() - start);
++
++          lut.writeString(shader->debugName());
++          writeShaderCreateInfo(lut, shader->getShaderCreateInfo());
++          records.push_back(Record { lut.bytes.size(), info });
++          lut.bytes.resize(lut.bytes.size() + sizeof(info));
+         }
+ 
+         localQueue.clear();
+ 
++        // A failed read can truncate the files. Resolve absolute offsets
++        // only once the lock is held and always append the binary first.
++        std::lock_guard fileLock(m_fileMutex);
++        auto base = m_binFile.size();
++        for (auto& record : records) {
++          record.entry.offset += base;
++          std::memcpy(lut.bytes.data() + record.position, &record.entry, sizeof(LutEntry));
++        }
++
++        if (!bin.appendTo(m_binFile) || !lut.appendTo(m_lutFile)) {
++          Logger::err("Failed to write cache file.");
++          m_status = Status::CacheDisabled;
++          return;
++        }
++
+         m_binFile.flush();
+         m_lutFile.flush();
+       }
+@@ -519,93 +652,62 @@ namespace dxvk {
+   }
+ 
+ 
+-  bool DxvkShaderCache::writeShaderLayout(util::File& stream, const DxvkPipelineLayoutBuilder& layout) {
+-    bool status = write(stream, layout.getStageMask())
+-               && write(stream, layout.getPushDataMask());
++  void DxvkShaderCache::writeShaderLayout(Writer& stream, const DxvkPipelineLayoutBuilder& layout) {
++    stream.write(layout.getStageMask());
++    stream.write(layout.getPushDataMask());
+ 
+     for (auto pushIndex : bit::BitMask(layout.getPushDataMask()))
+-      status = status && write(stream, layout.getPushDataBlock(pushIndex));
++      stream.write(layout.getPushDataBlock(pushIndex));
+ 
+     auto bindings = layout.getBindings();
+-    status = status && write(stream, uint32_t(bindings.bindingCount));
++    stream.write(uint32_t(bindings.bindingCount));
+ 
+     for (size_t i = 0u; i < bindings.bindingCount; i++)
+-      status = status && write(stream, bindings.bindings[i]);
++      stream.write(bindings.bindings[i]);
+ 
+-    status = status && write(stream, uint32_t(layout.getSamplerHeapBindingCount()));
++    stream.write(uint32_t(layout.getSamplerHeapBindingCount()));
+ 
+     for (size_t i = 0u; i < layout.getSamplerHeapBindingCount(); i++)
+-      status = status && write(stream, layout.getSamplerHeapBinding(i));
++      stream.write(layout.getSamplerHeapBinding(i));
+ 
+-    status = status && write(stream, uint32_t(layout.getSpecDataBindingCount()));
++    stream.write(uint32_t(layout.getSpecDataBindingCount()));
+ 
+     for (size_t i = 0u; i < layout.getSpecDataBindingCount(); i++)
+-      status = status && write(stream, layout.getSpecDataBinding(i));
+-
+-    return status;
++      stream.write(layout.getSpecDataBinding(i));
+   }
+ 
+ 
+-  bool DxvkShaderCache::writeShaderIo(util::File& stream, const DxvkShaderIo& io) {
+-    bool status = write(stream, uint8_t(io.getVarCount()));
++  void DxvkShaderCache::writeShaderIo(Writer& stream, const DxvkShaderIo& io) {
++    stream.write(uint8_t(io.getVarCount()));
+ 
+     for (uint32_t i = 0u; i < io.getVarCount(); i++) {
+       const auto& var = io.getVar(i);
+ 
+-      status = status && write(stream, var.builtIn)
+-                      && write(stream, var.location)
+-                      && write(stream, var.componentIndex)
+-                      && write(stream, var.componentCount)
+-                      && write(stream, var.isPatchConstant)
+-                      && write(stream, var.semanticIndex)
+-                      && writeString(stream, var.semanticName);
++      stream.write(var.builtIn);
++      stream.write(var.location);
++      stream.write(var.componentIndex);
++      stream.write(var.componentCount);
++      stream.write(var.isPatchConstant);
++      stream.write(var.semanticIndex);
++      stream.writeString(var.semanticName);
+     }
+-
+-    return status;
+   }
+ 
+ 
+-  bool DxvkShaderCache::writeShaderMetadata(util::File& stream, const DxvkShaderMetadata& metadata) {
+-    bool status = write(stream, metadata.stage)
+-               && write(stream, metadata.flags)
+-               && write(stream, metadata.specConstantMask)
+-               && writeShaderIo(stream, metadata.inputs)
+-               && writeShaderIo(stream, metadata.outputs)
+-               && write(stream, metadata.inputTopology)
+-               && write(stream, metadata.outputTopology)
+-               && write(stream, metadata.flatShadingInputs)
+-               && write(stream, metadata.rasterizedStream)
+-               && write(stream, metadata.patchVertexCount);
++  void DxvkShaderCache::writeShaderMetadata(Writer& stream, const DxvkShaderMetadata& metadata) {
++    stream.write(metadata.stage);
++    stream.write(metadata.flags);
++    stream.write(metadata.specConstantMask);
++    writeShaderIo(stream, metadata.inputs);
++    writeShaderIo(stream, metadata.outputs);
++    stream.write(metadata.inputTopology);
++    stream.write(metadata.outputTopology);
++    stream.write(metadata.flatShadingInputs);
++    stream.write(metadata.rasterizedStream);
++    stream.write(metadata.patchVertexCount);
+ 
+     for (const auto& xfb : metadata.xfbStrides)
+-      status = status && write(stream, xfb);
+-
+-    return status;
+-  }
+-
+-
+-  std::optional<DxvkShaderCache::LutEntry> DxvkShaderCache::writeShaderBinary(util::File& stream, DxvkIrShader& shader) {
+-    auto [data, size] = shader.getSerializedIr();
+-
+-    LutEntry entry = { };
+-    entry.offset = stream.size();
+-    entry.binarySize = size;
+-
+-    if (!writeBytes(stream, data, size)
+-     || !writeShaderMetadata(stream, shader.getShaderMetadata())
+-     || !writeShaderLayout(stream, shader.getLayout()))
+-      return std::nullopt;
+-
+-
+-    entry.metadataSize = uint32_t(uint64_t(stream.size()) - (entry.offset + entry.binarySize));
+-    entry.checksum = bit::fnv1a_hash(data, size);
+-    return std::make_optional(entry);
+-  }
+-
+-
+-  bool DxvkShaderCache::writeHeader(util::File& stream, const LutHeader& header) {
+-    return writeBytes(stream, header.magic.data(), header.magic.size())
+-        && writeString(stream, header.versionString);
++      stream.write(xfb);
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_shader_cache.h b/src/dxvk/dxvk_shader_cache.h
+index 2392dda..eee5d79 100644
+--- a/src/dxvk/dxvk_shader_cache.h
++++ b/src/dxvk/dxvk_shader_cache.h
+@@ -1,7 +1,6 @@
+ #pragma once
+ 
+ #include <array>
+-#include <optional>
+ #include <string>
+ #include <queue>
+ #include <type_traits>
+@@ -66,6 +65,15 @@ namespace dxvk {
+      */
+     void addShader(Rc<DxvkIrShader> shader);
+ 
++    // As for lookupShader, the LUT is immutable after successful open.
++    template<typename Fn>
++    void visitKeys(Fn&& fn) {
++      if (ensureStatus(Status::OpenReadWrite)) {
++        for (const auto& pair : m_lut)
++          fn(pair.first.name, pair.first.createInfo);
++      }
++    }
++
+     /**
+      * \brief Determines cache file path based on current environment and executable
+      * \returns File paths and file names for cache files
+@@ -149,83 +157,34 @@ namespace dxvk {
+ 
+     bool parseLut();
+ 
+-    Rc<DxvkIrShader> loadCachedShaderLocked(const LutKey& key, const LutEntry& entry);
+-
+-    bool writeShaderLutEntry(DxvkIrShader& shader, const LutEntry& entry);
++    Rc<DxvkIrShader> loadCachedShader(const LutKey& key, const LutEntry& entry);
+ 
+-    bool writeShaderToCache(DxvkIrShader& shader);
+-
+-    bool readShaderLutEntry(LutKey& key, LutEntry& entry, size_t& offset);
++    class Writer;
++    class Reader;
+ 
+     void runWriter();
+ 
+     void freeInstance();
+ 
+-    static bool writeShaderXfbInfo(util::File& stream, const dxbc_spv::ir::IoXfbInfo& xfb);
+-
+-    static bool writeShaderCreateInfo(util::File& stream, const DxvkIrShaderCreateInfo& createInfo);
+-
+-    static bool writeShaderLayout(util::File& stream, const DxvkPipelineLayoutBuilder& layout);
+-
+-    static bool writeShaderIo(util::File& stream, const DxvkShaderIo& io);
+-
+-    static bool writeShaderMetadata(util::File& stream, const DxvkShaderMetadata& metadata);
+-
+-    static std::optional<LutEntry> writeShaderBinary(util::File& stream, DxvkIrShader& shader);
+-
+-    static bool writeHeader(util::File& stream, const LutHeader& header);
+-
+-    static bool readShaderIo(util::File& stream, size_t& offset, DxvkShaderIo& io);
+-
+-    static bool readShaderXfbInfo(util::File& stream, size_t& offset, dxbc_spv::ir::IoXfbInfo& xfb);
++    static void writeShaderXfbInfo(Writer& stream, const dxbc_spv::ir::IoXfbInfo& xfb);
+ 
+-    static bool readShaderLutKey(util::File& stream, size_t& offset, LutKey& key);
++    static void writeShaderCreateInfo(Writer& stream, const DxvkIrShaderCreateInfo& createInfo);
+ 
+-    static bool readShaderMetadata(util::File& stream, size_t& offset, DxvkShaderMetadata& metadata);
++    static void writeShaderLayout(Writer& stream, const DxvkPipelineLayoutBuilder& layout);
+ 
+-    static bool readShaderLayout(util::File& stream, size_t& offset, DxvkPipelineLayoutBuilder& layout);
++    static void writeShaderIo(Writer& stream, const DxvkShaderIo& io);
+ 
+-    static bool writeBytes(util::File& stream, const char* data, size_t size) {
+-      return stream.append(size, data);
+-    }
+-
+-    static bool writeBytes(util::File& stream, const uint8_t* data, size_t size) {
+-      return writeBytes(stream, reinterpret_cast<const char*>(data), size);
+-    }
+-
+-    static bool writeString(util::File& stream, const std::string& string) {
+-      return write(stream, uint16_t(string.size())) && writeBytes(stream, string.data(), string.size());
+-    }
+-
+-    template<typename T, std::enable_if_t<std::is_trivially_copyable_v<T>, bool> = true>
+-    static bool write(util::File& stream, const T& data) {
+-      return writeBytes(stream, reinterpret_cast<const char*>(&data), sizeof(data));
+-    }
+-
+-    static bool readBytes(util::File& stream, char* data, size_t& offset, size_t size) {
+-      bool result = stream.read(offset, size, data);
+-      offset += size;
+-      return result;
+-    }
++    static void writeShaderMetadata(Writer& stream, const DxvkShaderMetadata& metadata);
+ 
+-    static bool readBytes(util::File& stream, uint8_t* data, size_t& offset, size_t size) {
+-      return readBytes(stream, reinterpret_cast<char*>(data), offset, size);
+-    }
++    static bool readShaderIo(Reader& stream, DxvkShaderIo& io);
+ 
+-    static bool readString(util::File& stream, size_t& offset, std::string& string) {
+-      uint16_t len = 0u;
++    static bool readShaderXfbInfo(Reader& stream, dxbc_spv::ir::IoXfbInfo& xfb);
+ 
+-      if (!read(stream, offset, len))
+-        return false;
++    static bool readShaderLutKey(Reader& stream, LutKey& key);
+ 
+-      string.resize(len);
+-      return readBytes(stream, string.data(), offset, len);
+-    }
++    static bool readShaderMetadata(Reader& stream, DxvkShaderMetadata& metadata);
+ 
+-    template<typename T, std::enable_if_t<std::is_trivially_copyable_v<T>, bool> = true>
+-    static bool read(util::File& stream, size_t& offset, T& data) {
+-      return readBytes(stream, reinterpret_cast<char*>(&data), offset, sizeof(data));
+-    }
++    static bool readShaderLayout(Reader& stream, DxvkPipelineLayoutBuilder& layout);
+ 
+   };
+ 
+diff --git a/src/dxvk/dxvk_shader_ir.cpp b/src/dxvk/dxvk_shader_ir.cpp
+index 853806d..ad63b18 100644
+--- a/src/dxvk/dxvk_shader_ir.cpp
++++ b/src/dxvk/dxvk_shader_ir.cpp
+@@ -2017,8 +2017,8 @@ namespace dxvk {
+   }
+ 
+ 
+-  DxvkShaderMetadata DxvkIrShader::getShaderMetadata() {
+-    convertIr("getShaderMetadata()");
++  const DxvkShaderMetadata& DxvkIrShader::metadata() {
++    convertIr("metadata()");
+ 
+     return m_metadata;
+   }
+diff --git a/src/dxvk/dxvk_shader_ir.h b/src/dxvk/dxvk_shader_ir.h
+index a97992f..56cffd9 100644
+--- a/src/dxvk/dxvk_shader_ir.h
++++ b/src/dxvk/dxvk_shader_ir.h
+@@ -136,7 +136,7 @@ namespace dxvk {
+      * Compiles the shader on demand.
+      * \returns Shader metadata
+      */
+-    DxvkShaderMetadata getShaderMetadata();
++    const DxvkShaderMetadata& metadata() override;
+ 
+     /**
+      * \brief Compiles shader to internal IR
+diff --git a/src/dxvk/dxvk_shader_spirv.cpp b/src/dxvk/dxvk_shader_spirv.cpp
+index 3033b33..595a959 100644
+--- a/src/dxvk/dxvk_shader_spirv.cpp
++++ b/src/dxvk/dxvk_shader_spirv.cpp
+@@ -53,7 +53,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  DxvkShaderMetadata DxvkSpirvShader::getShaderMetadata() {
++  const DxvkShaderMetadata& DxvkSpirvShader::metadata() {
+     return m_metadata;
+   }
+ 
+diff --git a/src/dxvk/dxvk_shader_spirv.h b/src/dxvk/dxvk_shader_spirv.h
+index 6020f64..ff720cb 100644
+--- a/src/dxvk/dxvk_shader_spirv.h
++++ b/src/dxvk/dxvk_shader_spirv.h
+@@ -76,7 +76,7 @@ namespace dxvk {
+      * \brief Queries shader metadata
+      * \returns Shader metadata
+      */
+-    DxvkShaderMetadata getShaderMetadata();
++    const DxvkShaderMetadata& metadata() override;
+ 
+     /**
+      * \brief Called when the shader itself needs to be compiled
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index 73d8b22..056e2cc 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -64,6 +64,7 @@ dxvk_src = [
+   'dxvk_options.cpp',
+   'dxvk_pipelayout.cpp',
+   'dxvk_pipemanager.cpp',
++  'dxvk_pipeline_replay.cpp',
+   'dxvk_platform_exts.cpp',
+   'dxvk_presenter.cpp',
+   'dxvk_queue.cpp',
+diff --git a/src/util/util_frametimes.h b/src/util/util_frametimes.h
+new file mode 100644
+index 0000000..dbb999c
+--- /dev/null
++++ b/src/util/util_frametimes.h
+@@ -0,0 +1,51 @@
++#pragma once
++
++#include "util_env.h"
++
++#include <chrono>
++#include <cstdio>
++#include <mutex>
++
++namespace dxvk::frametimes {
++
++  // Opt-in diagnostics. QPC microseconds line up with the game's log.
++  inline const std::string path = env::getEnvVar("DXVK_FRAME_TIMES");
++
++  inline double now() {
++    if (path.empty())
++      return 0.0;
++    return std::chrono::duration<double, std::micro>(
++      std::chrono::steady_clock::now().time_since_epoch()).count();
++  }
++
++  inline void event(const char* label, uint64_t id, double start, double a = 0,
++          double b = 0, double c = 0, double d = 0, double e = 0, double f = 0) {
++    if (!start)
++      return;
++
++    double end = now();
++    static std::mutex mutex;
++    std::lock_guard lock(mutex);
++    static auto output = [] {
++      auto file = std::fopen(path.c_str(), "w");
++      if (file) {
++        std::setvbuf(file, nullptr, _IOFBF, 65536);
++        std::fputs("event,id,start,end,a,b,c,d,e,f\n", file);
++      }
++      return file;
++    }();
++    if (!output)
++      return;
++
++    std::fprintf(output, "%s,%llu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
++      label, (unsigned long long)id, start, end, a, b, c, d, e, f);
++
++    // The test harness terminates the process without a graceful exit.
++    static double last = 0;
++    if (end - last > 250000) {
++      std::fflush(output);
++      last = end;
++    }
++  }
++
++}
+diff --git a/src/util/util_unmap.cpp b/src/util/util_unmap.cpp
+index c385651..1d764ed 100644
+--- a/src/util/util_unmap.cpp
++++ b/src/util/util_unmap.cpp
+@@ -1,6 +1,8 @@
+ #include "util_unmap.h"
+ 
+ #include "./log/log.h"
++#include "util_env.h"
++#include "util_math.h"
+ 
+ #ifdef _WIN32
+ #include "./com/com_include.h"
+@@ -31,7 +33,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  size_t MemoryFile::granularity() const {
++  size_t MemoryFile::granularity() {
+     static std::atomic<size_t> s_granularity = { 0u };
+ 
+     size_t result = s_granularity.load(std::memory_order_relaxed);
+@@ -80,18 +82,37 @@ namespace dxvk {
+ 
+ 
+ 
+-  MemoryFilePool::MemoryFilePool()
+-  : m_poolAllocator(m_pageAllocator) {
+-
++  MemoryFilePool::MemoryFilePool(size_t mappingBudget)
++  : m_mappingBudget(mappingBudget), m_poolAllocator(m_pageAllocator) {
++    if (m_mappingBudget) {
++      try {
++        m_worker = dxvk::thread([this] { runWorker(); });
++        m_worker.set_priority(ThreadPriority::Lowest);
++      } catch (const std::system_error&) {
++        Logger::warn("Failed to start texture unmap worker.");
++      }
++    }
+   }
+ 
+ 
+   MemoryFilePool::~MemoryFilePool() {
++    if (!m_worker.joinable())
++      return;
++
++    if (this_thread::isInModuleDetachment()) {
++      m_worker.detach();
++      return;
++    }
+ 
++    { std::lock_guard lock(m_queueMutex);
++      m_stop = true;
++    }
++    m_queueCond.notify_all();
++    m_worker.join();
+   }
+ 
+ 
+-  int32_t MemoryFilePool::alloc(size_t size) {
++  int32_t MemoryFilePool::alloc(size_t size, bool& fresh) {
+     std::lock_guard lock(m_mutex);
+ 
+     int32_t index;
+@@ -106,7 +127,10 @@ namespace dxvk {
+ 
+     auto& allocInfo = m_allocations.at(index);
+ 
+-    if (size <= DxvkPageAllocator::MaxChunkSize) {
++    // Give large textures their own zero-filled section. Recycling a
++    // range here would require touching all its pages during creation.
++    bool dedicated = m_mappingBudget && size >= (256u << 10);
++    if (!dedicated && size <= DxvkPageAllocator::MaxChunkSize) {
+       auto address = (size <= DxvkPoolAllocator::MaxSize)
+         ? m_poolAllocator.alloc(size)
+         : m_pageAllocator.alloc(size, 1u);
+@@ -126,9 +150,17 @@ namespace dxvk {
+ 
+       allocInfo.address = address;
+       allocInfo.size = size;
++
++      // A hole below the high water mark might contain data left by a
++      // previous owner. Conservatively clear it even if it was padding.
++      auto& chunk = m_chunks.at(address >> DxvkPageAllocator::ChunkAddressBits);
++      size_t offset = address & DxvkPageAllocator::ChunkAddressMask;
++      fresh = offset >= chunk.highWaterMark;
++      chunk.highWaterMark = std::max(chunk.highWaterMark, offset + size);
+     } else {
+       allocInfo.file = MemoryFile(size);
+       allocInfo.size = size;
++      fresh = true;
+ 
+       m_memoryAllocated += size;
+     }
+@@ -144,7 +176,7 @@ namespace dxvk {
+     auto& allocInfo = m_allocations.at(allocation);
+     m_memoryUsed -= allocInfo.size;
+ 
+-    if (allocInfo.size <= DxvkPageAllocator::MaxChunkSize) {
++    if (!allocInfo.file) {
+       auto chunkIndex = allocInfo.address >> DxvkPageAllocator::ChunkAddressBits;
+ 
+       if (allocInfo.size <= DxvkPoolAllocator::MaxSize)
+@@ -170,11 +202,9 @@ namespace dxvk {
+     auto& allocInfo = m_allocations.at(allocation);
+ 
+     if (!(allocInfo.mapCount++)) {
+-      m_memoryMapped += allocInfo.size;
+-
+       if (allocInfo.file) {
+         // Map entire file if the allocation owns it
+-        allocInfo.mapPtr = allocInfo.file.map(0u, allocInfo.size);
++        allocInfo.mapPtr = mapView(allocInfo.file, 0u, allocInfo.size);
+       } else {
+         // Check whether the allocation is contained inside one page
+         auto& chunk = m_chunks.at(allocInfo.address >> DxvkPageAllocator::ChunkAddressBits);
+@@ -192,33 +222,38 @@ namespace dxvk {
+ 
+           auto& page = chunk.pages.at(pageLo);
+ 
+-          if (!(page.mapCount++))
+-            page.mapPtr = chunk.file.map(chunkOffset - pageOffset, pageSize);
++          if (!page.mapCount)
++            page.mapPtr = mapView(chunk.file, chunkOffset - pageOffset, pageSize);
+ 
+-          allocInfo.mapPtr = reinterpret_cast<char*>(page.mapPtr) + pageOffset;
++          if (page.mapPtr) {
++            page.mapCount++;
++            allocInfo.mapPtr = reinterpret_cast<char*>(page.mapPtr) + pageOffset;
++          }
+         } else {
+           // We're straddling multiple pages, map them all and offset the base address
+-          auto mapPtr = chunk.file.map(pageLo * pageSize, (pageHi - pageLo + 1u) * pageSize);
+-          allocInfo.mapPtr = reinterpret_cast<char*>(mapPtr) + pageOffset;
++          auto mapPtr = mapView(chunk.file, pageLo * pageSize, (pageHi - pageLo + 1u) * pageSize);
++          if (mapPtr)
++            allocInfo.mapPtr = reinterpret_cast<char*>(mapPtr) + pageOffset;
+         }
+       }
++
++      if (!allocInfo.mapPtr)
++        allocInfo.mapCount--;
+     }
+ 
+     return allocInfo.mapPtr;
+   }
+ 
+ 
+-  void MemoryFilePool::unmap(int32_t allocation) {
++  void MemoryFilePool::unmap(int32_t allocation, bool defer) {
+     std::lock_guard lock(m_mutex);
+ 
+     auto& allocInfo = m_allocations.at(allocation);
+ 
+     if (!(--allocInfo.mapCount)) {
+-      m_memoryMapped -= allocInfo.size;
+-
+       if (allocInfo.file) {
+         // Unmap entire file
+-        allocInfo.file.unmap(allocInfo.mapPtr);
++        retireView(allocInfo.mapPtr, allocInfo.size, defer);
+       } else {
+         // Check whether the allocation is contained inside one page
+         auto& chunk = m_chunks.at(allocInfo.address >> DxvkPageAllocator::ChunkAddressBits);
+@@ -234,13 +269,13 @@ namespace dxvk {
+           auto& page = chunk.pages.at(pageLo);
+ 
+           if (!(--page.mapCount)) {
+-            chunk.file.unmap(page.mapPtr);
++            retireView(page.mapPtr, pageSize, defer);
+             page.mapPtr = nullptr;
+           }
+         } else {
+           // Apply page offset to mapped pointer and unmap all pages
+           auto basePtr = reinterpret_cast<char*>(allocInfo.mapPtr) - pageOffset;
+-          chunk.file.unmap(basePtr);
++          retireView(basePtr, (pageHi - pageLo + 1u) * pageSize, defer);
+         }
+       }
+ 
+@@ -249,6 +284,88 @@ namespace dxvk {
+   }
+ 
+ 
++  void* MemoryFilePool::mapView(MemoryFile& file, size_t offset, size_t size) {
++    // Account for whole views, including shared pages and alignment gaps.
++    uint64_t projected = activeBytes() + align<uint64_t>(size, file.granularity());
++    // Only this thread can enqueue while it holds the allocator lock.
++    // Skip taking the queue lock when the worker can finish on its own.
++    auto pending = m_pendingBytes.load(std::memory_order_relaxed);
++    if (pending && projected + pending > m_mappingBudget)
++      trimPending(projected < m_mappingBudget ? size_t(m_mappingBudget - projected) : 0u);
++
++    void* ptr = file.map(offset, size);
++    if (!ptr && pending) {
++      // Fragmentation may matter even below the configured limit.
++      trimPending(0u);
++      ptr = file.map(offset, size);
++    }
++
++    if (ptr)
++      m_memoryMapped = projected;
++
++    return ptr;
++  }
++
++
++  void MemoryFilePool::retireView(void* ptr, size_t size, bool defer) {
++    size = align(size, MemoryFile::granularity());
++    auto pending = m_pendingBytes.load(std::memory_order_relaxed);
++    auto limit = std::min<size_t>(m_mappingBudget / 4u, 16u << 20);
++    if (defer && m_worker.joinable() && activeBytes() + pending < m_mappingBudget
++     && size <= limit - pending) {
++      std::lock_guard lock(m_queueMutex);
++      if (m_count < m_views.size()) {
++        m_views[(m_head + m_count++) % m_views.size()] = { ptr, size };
++        m_pendingBytes += size;
++        m_memoryMapped -= size;
++        m_queueCond.notify_one();
++        return;
++      }
++    }
++
++    MemoryFile::unmap(ptr);
++    m_memoryMapped -= size;
++  }
++
++
++  void MemoryFilePool::trimPending(size_t limit) {
++    // The worker never needs the allocator lock. Help it under pressure,
++    // waiting only when the last view is already being unmapped.
++    std::unique_lock lock(m_queueMutex);
++    while (m_pendingBytes.load() > limit) {
++      if (m_count)
++        unmapNext(lock);
++      else
++        m_queueCond.wait(lock);
++    }
++  }
++
++
++  void MemoryFilePool::unmapNext(std::unique_lock<dxvk::mutex>& lock) {
++    auto view = m_views[m_head];
++    m_head = (m_head + 1u) % m_views.size();
++    m_count--;
++    lock.unlock();
++    MemoryFile::unmap(view.ptr);
++    lock.lock();
++    m_pendingBytes -= view.size;
++    m_queueCond.notify_all();
++  }
++
++
++  void MemoryFilePool::runWorker() {
++    env::setThreadName("dxvk-unmap");
++    std::unique_lock lock(m_queueMutex);
++    while (true) {
++      m_queueCond.wait(lock, [this] { return m_stop || m_count; });
++      if (!m_count)
++        return;
++
++      unmapNext(lock);
++    }
++  }
++
++
+   void MemoryFilePool::addChunk(size_t minSize) {
+     auto chunkSize = DefaultChunkSize;
+ 
+diff --git a/src/util/util_unmap.h b/src/util/util_unmap.h
+index fc20fcd..1ee1dc8 100644
+--- a/src/util/util_unmap.h
++++ b/src/util/util_unmap.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <array>
+ #include <atomic>
+ #include <cstddef>
+ #include <cstdint>
+@@ -52,7 +53,7 @@ namespace dxvk {
+      * file, except for size when offset + size is equal to the
+      * file size.
+      */
+-    size_t granularity() const;
++    static size_t granularity();
+ 
+     /**
+      * \brief Maps file to virtual address space
+@@ -67,7 +68,7 @@ namespace dxvk {
+      * \brief Unmaps file
+      * \param [in] ptr Pointer to mapped memory region
+      */
+-    void unmap(void* ptr);
++    static void unmap(void* ptr);
+ 
+     /**
+      * \brief Checks whether the file is valid
+@@ -107,7 +108,7 @@ namespace dxvk {
+     static constexpr size_t DefaultChunkSize = 16ull << 20u;
+   public:
+ 
+-    MemoryFilePool();
++    explicit MemoryFilePool(size_t mappingBudget = 0u);
+ 
+     ~MemoryFilePool();
+ 
+@@ -118,9 +119,10 @@ namespace dxvk {
+      * \brief Allocates unmappable memory
+      *
+      * \param [in] size Size, in bytes
++     * \param [out] fresh Set only for never allocated bytes
+      * \returns Allocation index, or -1 on error
+      */
+-    int32_t alloc(size_t size);
++    int32_t alloc(size_t size, bool& fresh);
+ 
+     /**
+      * \brief Frees unmappable memory
+@@ -140,9 +142,13 @@ namespace dxvk {
+      * \brief Unmaps previously mapped memory
+      *
+      * \param [in] allocation Allocation index
+-     * \returns Pointer to mapped memory region
++     * \param [in] defer Allow retiring the view on the worker
+      */
+-    void unmap(int32_t allocation);
++    void unmap(int32_t allocation, bool defer);
++
++    uint64_t activeBytes() const {
++      return m_memoryMapped.load(std::memory_order_relaxed);
++    }
+ 
+     /**
+      * \brief Queries memory allocation statistics
+@@ -157,7 +163,7 @@ namespace dxvk {
+       DxvkMemoryFileStats result = {};
+       result.memoryAllocated = m_memoryAllocated.load(std::memory_order_relaxed);
+       result.memoryUsed = m_memoryUsed.load(std::memory_order_relaxed);
+-      result.memoryMapped = m_memoryMapped.load(std::memory_order_relaxed);
++      result.memoryMapped = activeBytes() + m_pendingBytes.load(std::memory_order_relaxed);
+       return result;
+     }
+ 
+@@ -171,6 +177,7 @@ namespace dxvk {
+     struct ChunkInfo {
+       MemoryFile  file = {};
+       size_t      size = 0u;
++      size_t      highWaterMark = 0u;
+ 
+       std::vector<PageInfo> pages;
+     };
+@@ -184,6 +191,7 @@ namespace dxvk {
+     };
+ 
+     dxvk::mutex m_mutex;
++    const size_t m_mappingBudget;
+ 
+     DxvkPageAllocator m_pageAllocator;
+     DxvkPoolAllocator m_poolAllocator;
+@@ -197,6 +205,27 @@ namespace dxvk {
+     std::vector<AllocInfo>  m_allocations;
+     std::vector<int32_t>    m_freeList;
+ 
++    struct View {
++      void*  ptr;
++      size_t size;
++    };
++
++    // Entries own just a view, independent of allocation and file lifetime.
++    std::array<View, 16> m_views = {};
++    size_t m_head = 0u;
++    size_t m_count = 0u;
++    std::atomic<size_t> m_pendingBytes = { 0u };
++    dxvk::mutex m_queueMutex;
++    dxvk::condition_variable m_queueCond;
++    dxvk::thread m_worker;
++    bool m_stop = false;
++
++    void* mapView(MemoryFile& file, size_t offset, size_t size);
++    void retireView(void* ptr, size_t size, bool defer);
++    void trimPending(size_t limit);
++    void unmapNext(std::unique_lock<dxvk::mutex>& lock);
++    void runWorker();
++
+     void addChunk(size_t minSize);
+ 
+     void freeChunk(uint32_t index);
+@@ -215,7 +244,7 @@ namespace dxvk {
+ 
+     MemoryFileRegion(MemoryFilePool& pool, size_t size)
+     : m_pool      (&pool)
+-    , m_allocation(pool.alloc(size))
++    , m_allocation(pool.alloc(size, m_fresh))
+     , m_mapPtr    (nullptr) { }
+ 
+     ~MemoryFileRegion() {
+@@ -224,6 +253,7 @@ namespace dxvk {
+ 
+     MemoryFileRegion(MemoryFileRegion&& other)
+     : m_pool        (std::exchange(other.m_pool,        nullptr))
++    , m_fresh       (std::exchange(other.m_fresh,       false))
+     , m_allocation  (std::exchange(other.m_allocation,  -1))
+     , m_mapPtr      (std::exchange(other.m_mapPtr,      nullptr)) {
+ 
+@@ -233,6 +263,7 @@ namespace dxvk {
+       free();
+ 
+       m_pool        = std::exchange(other.m_pool,        nullptr);
++      m_fresh       = std::exchange(other.m_fresh,       false);
+       m_allocation  = std::exchange(other.m_allocation,  -1);
+       m_mapPtr      = std::exchange(other.m_mapPtr,      nullptr);
+       return *this;
+@@ -243,6 +274,7 @@ namespace dxvk {
+      * \returns Pointer to mapped memory region
+      */
+     void* map() {
++      m_fresh = false;
+       if (!m_mapPtr && m_allocation >= 0)
+         m_mapPtr = m_pool->map(m_allocation);
+ 
+@@ -252,9 +284,9 @@ namespace dxvk {
+     /**
+      * \brief Unmaps memory
+      */
+-    void unmap() {
++    void unmap(bool defer = false) {
+       if (m_mapPtr) {
+-        m_pool->unmap(m_allocation);
++        m_pool->unmap(m_allocation, defer);
+         m_mapPtr = nullptr;
+       }
+     }
+@@ -267,24 +299,29 @@ namespace dxvk {
+       return m_mapPtr != nullptr;
+     }
+ 
++    bool isFresh() const {
++      return m_fresh;
++    }
++
+     /**
+      * \brief Checks whether allocation is valid
+      * \returns \c true if allocation is valid
+      */
+     explicit operator bool () const {
+-      return m_allocation > 0;;
++      return m_allocation >= 0;
+     }
+ 
+   private:
+ 
+     MemoryFilePool* m_pool        = nullptr;
++    bool            m_fresh       = false;
+     int32_t         m_allocation  = -1;
+     void*           m_mapPtr      = nullptr;
+ 
+     void free() {
+       if (m_allocation >= 0) {
+         if (m_mapPtr)
+-          m_pool->unmap(m_allocation);
++          m_pool->unmap(m_allocation, true);
+ 
+         m_pool->free(m_allocation);
+       }
+@@ -299,6 +336,8 @@ namespace dxvk {
+ 
+   public:
+ 
++    explicit MemoryFilePool(size_t = 0u) { }
++
+     DxvkMemoryFileStats getStats() const {
+       return DxvkMemoryFileStats();
+     }
+@@ -340,12 +379,16 @@ namespace dxvk {
+       return m_data;
+     }
+ 
+-    void unmap() { }
++    void unmap(bool = false) { }
+ 
+     bool isMapped() const {
+       return true;
+     }
+ 
++    bool isFresh() const {
++      return false;
++    }
++
+     explicit operator bool () const {
+       return m_data != nullptr;
+     }
+diff --git a/tests/pipeline_replay_test.py b/tests/pipeline_replay_test.py
+new file mode 100644
+index 0000000..1c30a32
+--- /dev/null
++++ b/tests/pipeline_replay_test.py
+@@ -0,0 +1,56 @@
++"""Run with python tests/pipeline_replay_test.py build-x86 after build_ahead.bat test."""
++import csv
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++
++build = Path(sys.argv[1]).resolve()
++exe = build / "upload_ahead_test.exe"
++dll = build / "src/d3d9/d3d9.dll"
++
++
++def run(folder, label, want, enabled=True):
++    trace = folder / (label + ".csv")
++    env = dict(os.environ, DXVK_SHADER_CACHE="1", DXVK_SHADER_CACHE_PATH=str(folder),
++               DXVK_LOG_PATH=str(folder), DXVK_FRAME_TIMES=str(trace),
++               DXVK_CONFIG_FILE=str(folder / "none"), DXVK_CONFIG="d3d9.presentInterval = 0",
++               DXVK_PIPELINES_AHEAD=str(int(enabled)))
++    output = subprocess.check_output([exe, dll, "replay"], cwd=folder, env=env,
++                                     text=True, timeout=60)
++    assert "PASS 128 shader read-backs" in output, output
++    with trace.open(newline="") as f:
++        rows = list(csv.DictReader(f))
++    scheduled = sum(r["event"] == "warm" for r in rows)
++    ready = sum(r["event"] == "warm" and float(r["a"]) == 1 for r in rows)
++    late = sum(r["event"] == "miss" for r in rows)
++    print(label, scheduled, "scheduled,", ready, "ready,", late, "misses,",
++          next(s for s in output.splitlines() if s.startswith("Draw and read")))
++    assert scheduled == want
++    if enabled:
++        assert late + ready == 128 and (not want or ready > 0)
++
++
++with tempfile.TemporaryDirectory(dir=build) as tmp:
++    folder = Path(tmp)
++    run(folder, "cold", 0)
++    cache, = folder.glob("*.pipelines")
++    good = cache.read_bytes()
++    stride, remainder = divmod(len(good) - 16, 128)
++    assert not remainder and stride > 24
++    run(folder, "warm", 128)
++    run(folder, "disabled", 0, False)
++    assert cache.read_bytes() == good
++
++    damaged = bytearray(good)
++    damaged[16 + 3 * stride + 20] ^= 1
++    cache.write_bytes(damaged)
++    run(folder, "badRecord", 127)
++    cache.write_bytes(good[:-7])
++    run(folder, "shortTail", 127)
++    cache.write_bytes(good[:8] + bytes(8) + good[16:])
++    run(folder, "wrongVersion", 0)
++    cache.write_bytes(good + bytes(stride * 2048))
++    run(folder, "oversize", 0)
++    assert cache.stat().st_size == len(good)
+diff --git a/tests/upload_ahead_test.cpp b/tests/upload_ahead_test.cpp
+new file mode 100644
+index 0000000..a68b9ea
+--- /dev/null
++++ b/tests/upload_ahead_test.cpp
+@@ -0,0 +1,653 @@
++// MSVC x86: cl /EHsc /std:c++17 /O2 upload_ahead_test.cpp user32.lib /link /LARGEADDRESSAWARE
++// upload_ahead_test.exe path\to\d3d9.dll [presents] [percent or "config"]
++// Run "shader" twice with the same DXVK_SHADER_CACHE_PATH to compare writes and hits.
++// Run "replay" twice to separate first-draw cost from background work.
++// "parallel" races four shader creators. Use DXVK_SHADER_CACHE=0 for "pipeline".
++// Use d3d9.textureMemory = 16 for "zero" and "unmap". "sampler" checks redundant binds.
++#define NOMINMAX
++#include <windows.h>
++#include <d3d9.h>
++#include <wrl/client.h>
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++using Microsoft::WRL::ComPtr;
++using Clock = std::chrono::steady_clock;
++using Texture = ComPtr<IDirect3DTexture9>;
++using Surface = ComPtr<IDirect3DSurface9>;
++constexpr UINT Size = 64;
++using Pixels = std::array<DWORD, Size * Size>;
++
++static void check(HRESULT hr, const char* call, int line) {
++  if (FAILED(hr)) {
++    std::fprintf(stderr, "line %d: %s failed (%08lx)\n", line, call, hr);
++    std::exit(1);
++  }
++}
++
++#define CHECK(call) check((call), #call, __LINE__)
++
++static double elapsedUs(Clock::time_point start) {
++  return std::chrono::duration<double, std::micro>(Clock::now() - start).count();
++}
++
++// Every BC block uses endpoint zero, including alpha for DXT5. Vary both
++// axes so a misplaced strip, pitch or mip offset changes the read-back.
++static UINT pattern(UINT x, UINT y, UINT seed) {
++  return (seed + 3 * (x / 4) + 5 * (y / 4)) % 7;
++}
++
++static DWORD color(D3DFORMAT fmt, UINT i) {
++  if (fmt == D3DFMT_L8)
++    return 0xff000000 | (31 * i + 17) * 0x010101;
++
++  DWORD rgb = ((i & 1) ? 0xff0000 : 0) | ((i & 2) ? 0xff00 : 0) | ((i & 4) ? 0xff : 0);
++  return rgb | ((fmt == D3DFMT_DXT1 ? 255u : 41u + 29 * i) << 24);
++}
++
++static void fillRect(D3DLOCKED_RECT lock, D3DFORMAT fmt, RECT r, UINT seed, bool solid = false) {
++  bool bc = fmt == D3DFMT_DXT1 || fmt == D3DFMT_DXT5;
++  int step = bc ? 4 : 1;
++  auto row = static_cast<BYTE*>(lock.pBits);
++  for (int y = r.top; y < r.bottom; y += step, row += lock.Pitch) {
++    BYTE* dst = row;
++    for (int x = r.left; x < r.right; x += step) {
++      UINT i = solid ? seed % 7 : pattern(x, y, seed);
++      DWORD c = color(fmt, i);
++      if (bc) {
++        if (fmt == D3DFMT_DXT5) {
++          std::memset(dst, 0, 8);
++          dst[0] = BYTE(c >> 24);
++          dst += 8;
++        }
++        WORD rgb = WORD(((i & 1) ? 0xf800 : 0) | ((i & 2) ? 0x7e0 : 0) | ((i & 4) ? 31 : 0));
++        std::memset(dst, 0, 8);
++        std::memcpy(dst, &rgb, 2);
++        dst += 8;
++      } else if (fmt == D3DFMT_L8) {
++        *dst++ = BYTE(c);
++      } else {
++        std::memcpy(dst, &c, 4);
++        dst += 4;
++      }
++    }
++  }
++}
++
++static void fill(IDirect3DTexture9* tex, UINT level, UINT seed, const RECT* rect = nullptr, DWORD flags = 0) {
++  D3DSURFACE_DESC desc;
++  CHECK(tex->GetLevelDesc(level, &desc));
++  D3DLOCKED_RECT lock;
++  CHECK(tex->LockRect(level, &lock, rect, flags));
++  fillRect(lock, desc.Format, rect ? *rect : RECT{0, 0, LONG(desc.Width), LONG(desc.Height)}, seed);
++  CHECK(tex->UnlockRect(level));
++}
++
++struct Test {
++  ComPtr<IDirect3DDevice9> dev;
++  D3DPRESENT_PARAMETERS pp = {};
++  Surface target, read;
++  std::vector<Pixels>& reference;
++  bool baseline;
++  size_t index = 0;
++  double longest = 0;
++
++  Test(IDirect3D9* api, HWND window, std::vector<Pixels>& ref, bool off)
++  : reference(ref), baseline(off) {
++    pp.Windowed = TRUE;
++    pp.hDeviceWindow = window;
++    pp.BackBufferWidth = pp.BackBufferHeight = Size;
++    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
++    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
++    pp.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
++    CHECK(api->CreateDevice(0, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING
++      | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE, &pp, &dev));
++    setup();
++  }
++
++  void setup() {
++    CHECK(dev->CreateRenderTarget(Size, Size, D3DFMT_A8R8G8B8, D3DMULTISAMPLE_NONE, 0, FALSE, &target, nullptr));
++    CHECK(dev->CreateOffscreenPlainSurface(Size, Size, D3DFMT_A8R8G8B8, D3DPOOL_SYSTEMMEM, &read, nullptr));
++    CHECK(dev->SetRenderTarget(0, target.Get()));
++    CHECK(dev->SetRenderState(D3DRS_LIGHTING, FALSE));
++    CHECK(dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE));
++    CHECK(dev->SetFVF(D3DFVF_XYZRHW | D3DFVF_TEX1 | D3DFVF_TEXCOORDSIZE3(0)));
++    CHECK(dev->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1));
++    CHECK(dev->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1));
++    CHECK(dev->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_NONE));
++  }
++
++  Texture create(D3DFORMAT fmt, UINT width, UINT height, UINT seed, UINT levels = 1) {
++    Texture tex;
++    CHECK(dev->CreateTexture(width, height, levels, 0, fmt, D3DPOOL_MANAGED, &tex, nullptr));
++    for (UINT m = 0; m < tex->GetLevelCount(); m++)
++      fill(tex.Get(), m, seed + m);
++    return tex;
++  }
++
++  void present(UINT count = 1) {
++    for (UINT i = 0; i < count; i++) {
++      auto start = Clock::now();
++      CHECK(dev->Present(nullptr, nullptr, nullptr, nullptr));
++      longest = std::max(longest, elapsedUs(start));
++    }
++  }
++
++  void draw(IDirect3DBaseTexture9* tex, int face = -1, float offset = 0.0f) {
++    struct Vertex { float x, y, z, rhw, u, v, w; };
++    Vertex vertices[4] = {};
++    for (int i = 0; i < 4; i++) {
++      float u = float(i & 1), v = float(i >> 1);
++      vertices[i] = { u * Size - 0.5f, v * Size - 0.5f, 0, 1,
++        u - 0.125f / Size + offset, v - 0.125f / Size, 0 };
++      if (face >= 0) {
++        float dir = (face & 1) ? -1.0f : 1.0f;
++        vertices[i].u = face / 2 == 0 ? dir : 0;
++        vertices[i].v = face / 2 == 1 ? dir : 0;
++        vertices[i].w = face / 2 == 2 ? dir : 0;
++      }
++    }
++    CHECK(dev->SetTexture(0, tex));
++    CHECK(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, vertices, sizeof(Vertex)));
++  }
++
++  void verify(IDirect3DBaseTexture9* tex, UINT seed, UINT level = 0, int face = -1,
++              const RECT* patch = nullptr, UINT patchSeed = 0, bool zeroOutside = false) {
++    tex->SetLOD(level);
++    D3DSURFACE_DESC desc;
++    if (face < 0)
++      CHECK(static_cast<IDirect3DTexture9*>(tex)->GetLevelDesc(level, &desc));
++    else
++      CHECK(static_cast<IDirect3DCubeTexture9*>(tex)->GetLevelDesc(level, &desc));
++    CHECK(dev->BeginScene());
++    draw(tex, face);
++    CHECK(dev->EndScene());
++    CHECK(dev->GetRenderTargetData(target.Get(), read.Get()));
++    D3DLOCKED_RECT lock;
++    CHECK(read->LockRect(&lock, nullptr, D3DLOCK_READONLY));
++    Pixels result;
++    for (UINT y = 0; y < Size; y++) {
++      auto row = static_cast<BYTE*>(lock.pBits) + y * lock.Pitch;
++      for (UINT x = 0; x < Size; x++) {
++        LONG s = LONG((8 * x + 3) * desc.Width / (8 * Size));
++        LONG t = LONG((8 * y + 3) * desc.Height / (8 * Size));
++        bool changed = patch && s >= patch->left && s < patch->right && t >= patch->top && t < patch->bottom;
++        DWORD expected = color(desc.Format, face >= 0 ? seed % 7 : pattern(s, t, changed ? patchSeed : seed));
++        if (zeroOutside && !changed)
++          expected = 0;
++        DWORD actual = reinterpret_cast<DWORD*>(row)[x];
++        result[y * Size + x] = actual;
++        if (actual != expected || (!baseline && actual != reference.at(index)[y * Size + x])) {
++          std::fprintf(stderr, "read %zu fmt %08x face %d mip %u (%u,%u) got %08lx expected %08lx\n",
++            index, desc.Format, face, level, x, y, actual, expected);
++          std::exit(1);
++        }
++      }
++    }
++    CHECK(read->UnlockRect());
++    if (baseline)
++      reference.push_back(result);
++    ++index;
++  }
++
++  void zero() {
++    // Keep the pool alive across frees. Poison a range, release it,
++    // then partially initialize another texture of exactly the same size.
++    constexpr auto fmt = D3DFMT_A8R8G8B8;
++    auto keep = create(fmt, 64, 64, 1);
++    for (UINT side : {32u, 128u, 240u, 256u, 1024u, 2048u}) {
++      std::array<double, 24> creates, fills;
++      for (size_t i = 0; i < creates.size(); i++) {
++        Texture tex;
++        auto start = Clock::now();
++        CHECK(dev->CreateTexture(side, side, 1, 0, fmt, D3DPOOL_MANAGED, &tex, nullptr));
++        creates[i] = elapsedUs(start);
++        start = Clock::now();
++        D3DLOCKED_RECT lock;
++        CHECK(tex->LockRect(0, &lock, nullptr, 0));
++        std::memset(lock.pBits, 0xa5, lock.Pitch * side);
++        CHECK(tex->UnlockRect(0));
++        fills[i] = elapsedUs(start);
++      }
++      std::sort(creates.begin(), creates.end());
++      std::sort(fills.begin(), fills.end());
++      std::printf("%ux%u CreateTexture median %.1f p95 %.1f max %.1f us, first fill median %.1f us\n",
++        side, side, creates[12], creates[22], creates.back(), fills[12]);
++      Texture tex;
++      CHECK(dev->CreateTexture(side, side, 1, 0, fmt, D3DPOOL_MANAGED, &tex, nullptr));
++      LONG q = side / 4;
++      RECT patch = {q, q, 3*q, 3*q};
++      fill(tex.Get(), 0, 5, &patch);
++      D3DLOCKED_RECT lock;
++      CHECK(tex->LockRect(0, &lock, nullptr, D3DLOCK_READONLY));
++      for (LONG y = 0; y < LONG(side); y++) {
++        auto row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lock.pBits) + y * lock.Pitch);
++        for (LONG x = 0; x < LONG(side); x++) {
++          bool inside = x >= q && x < 3*q && y >= q && y < 3*q;
++          if (row[x] != (inside ? color(fmt, pattern(x, y, 5)) : 0)) {
++            std::fprintf(stderr, "poison at %ld,%ld of %u\n", x, y, side);
++            std::exit(1);
++          }
++        }
++      }
++      CHECK(tex->UnlockRect(0));
++      verify(tex.Get(), 0, 0, -1, &patch, 5, true);
++      CHECK(dev->SetTexture(0, nullptr));
++    }
++    // Isolate the largest pooled clear from Vulkan image allocation.
++    constexpr UINT edge = 255;
++    std::array<double, 128> reused;
++    for (double& us : reused) {
++      Texture tex;
++      auto start = Clock::now();
++      CHECK(dev->CreateTexture(edge, edge, 1, 0, fmt, D3DPOOL_SYSTEMMEM, &tex, nullptr));
++      us = elapsedUs(start);
++      D3DLOCKED_RECT lock;
++      CHECK(tex->LockRect(0, &lock, nullptr, 0));
++      for (UINT y = 0; y < edge; y++) {
++        auto row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lock.pBits) + y * lock.Pitch);
++        for (UINT x = 0; x < edge; x++) {
++          if (row[x])
++            std::exit(1);
++        }
++        std::memset(row, 0x5a, edge * sizeof(DWORD));
++      }
++      CHECK(tex->UnlockRect(0));
++    }
++    std::sort(reused.begin(), reused.end());
++    std::printf("255x255 SYSTEMMEM reuse median %.1f p95 %.1f max %.1f us\n",
++      reused[64], reused[121], reused.back());
++
++    // Migrating a fresh destination to a Vulkan buffer must preserve
++    // the other mip levels, even when no section has ever been mapped.
++    Texture dst;
++    CHECK(dev->CreateTexture(4 * Size, 4 * Size, 4, 0, fmt, D3DPOOL_SYSTEMMEM, &dst, nullptr));
++    Surface middle;
++    CHECK(dst->GetSurfaceLevel(2, &middle));
++    CHECK(dev->GetRenderTargetData(target.Get(), middle.Get()));
++    D3DLOCKED_RECT lock;
++    CHECK(dst->LockRect(3, &lock, nullptr, D3DLOCK_READONLY));
++    for (UINT y = 0; y < Size / 2; y++) {
++      auto row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lock.pBits) + y * lock.Pitch);
++      for (UINT x = 0; x < Size / 2; x++) {
++        if (row[x])
++          std::exit(1);
++      }
++    }
++    CHECK(dst->UnlockRect(3));
++    std::puts("PASS zero background and partial writes, CPU + GPU");
++  }
++
++  void unmap() {
++    // Run with d3d9.textureMemory = 16. Cycle through twice the budget
++    // and keep a second lock alive across evictions and address reuse.
++    constexpr UINT side = 512;
++    std::array<Texture, 32> batch;
++    for (UINT i = 0; i < batch.size(); i++)
++      batch[i] = create(D3DFMT_A8R8G8B8, side, side, i);
++    D3DLOCKED_RECT pinned;
++    CHECK(batch[0]->LockRect(0, &pinned, nullptr, D3DLOCK_READONLY));
++    for (bool paced : {false, true}) {
++      std::array<double, 248> times;
++      double total = 0, faults = 0;
++      for (UINT j = 0; j < times.size(); j++) {
++        UINT i = 1 + j % (batch.size() - 1);
++        D3DLOCKED_RECT lock;
++        auto start = Clock::now();
++        CHECK(batch[i]->LockRect(0, &lock, nullptr, D3DLOCK_READONLY));
++        double t = elapsedUs(start);
++        start = Clock::now();
++        for (UINT y = 0; y < side; y += 2) {
++          auto row = static_cast<BYTE*>(lock.pBits) + y * lock.Pitch;
++          if (*reinterpret_cast<DWORD*>(row) != color(D3DFMT_A8R8G8B8, pattern(0, y, i)))
++            std::exit(1);
++        }
++        faults += elapsedUs(start);
++        start = Clock::now();
++        CHECK(batch[i]->UnlockRect(0));
++        total += times[j] = t + elapsedUs(start);
++        if (paced)
++          Sleep(1);
++      }
++      std::sort(times.begin(), times.end());
++      std::printf("%s 248 lock+unlock total %.1f us median %.1f p95 %.1f max %.1f, page touches %.1f us\n",
++        paced ? "paced" : "burst", total, times[124], times[235], times.back(), faults);
++    }
++    if (*static_cast<DWORD*>(pinned.pBits) != color(D3DFMT_A8R8G8B8, 0))
++      std::exit(1);
++    CHECK(batch[0]->UnlockRect(0));
++    for (UINT i = 0; i < batch.size(); i++)
++      verify(batch[i].Get(), i);
++    CHECK(dev->SetTexture(0, nullptr));
++    for (UINT i = 1; i < batch.size(); i++)
++      batch[i].Reset();
++    target.Reset();
++    read.Reset();
++    CHECK(dev->Reset(&pp));
++    setup();
++    verify(batch[0].Get(), 0);
++    std::puts("PASS eviction, remap, pinned pointer, release and Reset, 33 read-backs");
++  }
++
++  void sampler() {
++    auto tex = create(D3DFMT_A8R8G8B8, Size, Size, 3);
++    verify(tex.Get(), 3);
++    CHECK(dev->SetSamplerState(0, D3DSAMP_ADDRESSU, D3DTADDRESS_BORDER));
++    auto start = Clock::now();
++    for (UINT i = 0; i < 8; i++) {
++      DWORD border = (i & 1) ? 0xffffffff : 0xff000000;
++      CHECK(dev->SetSamplerState(0, D3DSAMP_BORDERCOLOR, border));
++      CHECK(dev->BeginScene());
++      for (UINT j = 0; j < 512; j++) {
++        // Irrelevant to the selected point filter, but dirties the slot.
++        CHECK(dev->SetSamplerState(0, D3DSAMP_MAXANISOTROPY, 1 + (j & 1)));
++        draw(tex.Get(), -1, 1.0f);
++      }
++      CHECK(dev->EndScene());
++      CHECK(dev->GetRenderTargetData(target.Get(), read.Get()));
++      D3DLOCKED_RECT lock;
++      CHECK(read->LockRect(&lock, nullptr, D3DLOCK_READONLY));
++      for (UINT y = 0; y < Size; y++) {
++        auto row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lock.pBits) + y * lock.Pitch);
++        for (UINT x = 0; x < Size; x++) {
++          if (row[x] != border)
++            std::exit(1);
++        }
++      }
++      CHECK(read->UnlockRect());
++    }
++    std::printf("PASS 4096 sampler draws, 8 border changes and read-backs in %.1f us\n", elapsedUs(start));
++  }
++
++  void shaders(bool pipeline, bool parallel, bool replay) {
++    std::array<ComPtr<IDirect3DPixelShader9>, 128> shaders;
++    std::array<double, 128> times;
++    IO_COUNTERS before = {}, after = {};
++    GetProcessIoCounters(GetCurrentProcess(), &before);
++    auto start = Clock::now();
++    auto createShader = [&] (UINT i, IDirect3DPixelShader9** out) {
++      // ps_2_0: def c0, i / 255, 1, 0, 1; mov oC0, c0
++      DWORD code[] = {0xffff0200, 0x05000051, 0xa00f0000, 0, 0x3f800000, 0, 0x3f800000,
++                      0x02000001, 0x800f0800, 0xa0e40000, 0xffff};
++      float red = float(i) / 255.0f;
++      std::memcpy(&code[3], &red, sizeof(red));
++      CHECK(dev->CreatePixelShader(code, out));
++    };
++    std::array<std::thread, 3> workers;
++    if (parallel) {
++      for (UINT w = 0; w < workers.size(); w++) {
++        workers[w] = std::thread([&, w] {
++          for (UINT j = 0; j < shaders.size(); j++) {
++            ComPtr<IDirect3DPixelShader9> other;
++            createShader((j + 32 * w) % shaders.size(), &other);
++          }
++        });
++      }
++    }
++    for (UINT i = 0; i < shaders.size(); i++) {
++      auto t = Clock::now();
++      createShader(i, &shaders[i]);
++      times[i] = elapsedUs(t);
++      // Leave a short batch at the end, as in a streaming level.
++      if (replay && i == 110)
++        Sleep(350);
++      if (pipeline) {
++        // Feed first-use pipelines to the command stream while registering
++        // other shaders. Exclude draws and Presents from registration time.
++        CHECK(dev->SetPixelShader(shaders[i].Get()));
++        CHECK(dev->BeginScene());
++        draw(nullptr);
++        CHECK(dev->EndScene());
++        if (i % 4 == 3)
++          present();
++      }
++    }
++    if (parallel) {
++      for (auto& worker : workers)
++        worker.join();
++    }
++    double wall = elapsedUs(start), total = 0;
++    for (double t : times)
++      total += t;
++    GetProcessIoCounters(GetCurrentProcess(), &after);
++    std::sort(times.begin(), times.end());
++    std::printf("128 CreatePixelShader total %.1f us median %.1f p95 %.1f max %.1f process reads %llu wall %.1f us\n",
++      total, times[64], times[121], times.back(), after.ReadOperationCount - before.ReadOperationCount, wall);
++
++    if (replay) {
++      Sleep(500);
++      GetProcessIoCounters(GetCurrentProcess(), &after);
++      std::printf("Writes with device still live %llu\n", after.WriteOperationCount - before.WriteOperationCount);
++    }
++    auto firstDraws = Clock::now();
++    for (UINT i = 0; i < shaders.size(); i++) {
++      CHECK(dev->SetPixelShader(shaders[i].Get()));
++      CHECK(dev->BeginScene());
++      draw(nullptr);
++      CHECK(dev->EndScene());
++      CHECK(dev->GetRenderTargetData(target.Get(), read.Get()));
++      D3DLOCKED_RECT lock;
++      CHECK(read->LockRect(&lock, nullptr, D3DLOCK_READONLY));
++      for (UINT y = 0; y < Size; y++) {
++        auto row = reinterpret_cast<DWORD*>(static_cast<BYTE*>(lock.pBits) + y * lock.Pitch);
++        for (UINT x = 0; x < Size; x++) {
++          if (row[x] != (0xff00ff00u | (i << 16))) {
++            std::fprintf(stderr, "shader %u (%u,%u) got %08lx\n", i, x, y, row[x]);
++            std::exit(1);
++          }
++        }
++      }
++      CHECK(read->UnlockRect());
++    }
++    GetProcessIoCounters(GetCurrentProcess(), &after);
++    std::printf("Draw and read 128 first uses %.1f us\n", elapsedUs(firstDraws));
++    std::printf("PASS 128 shader read-backs, process writes %llu\n",
++      after.WriteOperationCount - before.WriteOperationCount);
++  }
++
++  void run(UINT n) {
++    present();
++    std::printf("first Present (swapchain creation) %.1f us\n", longest);
++    longest = 0;
++
++    for (auto fmt : {D3DFMT_DXT1, D3DFMT_DXT5, D3DFMT_A8R8G8B8, D3DFMT_L8}) {
++      auto tex = fmt == D3DFMT_L8 ? create(fmt, 127, 65, 2, 0) : create(fmt, 1024, 512, 2, 0);
++      present(n);
++      for (UINT m = 0; m < tex->GetLevelCount(); m++)
++        verify(tex.Get(), 2 + m, m);
++    }
++    ComPtr<IDirect3DCubeTexture9> cube;
++    CHECK(dev->CreateCubeTexture(128, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &cube, nullptr));
++    for (UINT f = 0; f < 6; f++) {
++      for (UINT m = 0; m < cube->GetLevelCount(); m++) {
++        D3DLOCKED_RECT lock;
++        CHECK(cube->LockRect(D3DCUBEMAP_FACES(f), m, &lock, nullptr, 0));
++        fillRect(lock, D3DFMT_A8R8G8B8, {0, 0, 128 >> m, 128 >> m}, 2 * f + m, true);
++        CHECK(cube->UnlockRect(D3DCUBEMAP_FACES(f), m));
++      }
++    }
++    present(n);
++    for (UINT f = 0; f < 6; f++)
++      for (UINT m = 0; m < cube->GetLevelCount(); m++)
++        verify(cube.Get(), 2 * f + m, m, f);
++    std::printf("formats, all mips and cube OK (%zu reads)\n", index);
++
++    auto preload = create(D3DFMT_DXT5, 1024, 1024, 3, 0);
++    present();
++    Surface mip;
++    CHECK(preload->GetSurfaceLevel(2, &mip));
++    mip->PreLoad();
++    mip.Reset();
++    present(n);
++    for (UINT m = 0; m < preload->GetLevelCount(); m++)
++      verify(preload.Get(), 3 + m, m);
++
++    Texture autogen;
++    CHECK(dev->CreateTexture(Size, Size, 0, D3DUSAGE_AUTOGENMIPMAP,
++      D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &autogen, nullptr));
++    fill(autogen.Get(), 0, 4);
++    present(n);
++    verify(autogen.Get(), 4);
++
++    auto early = create(D3DFMT_DXT5, 4096, 4096, 1);
++    present();
++    verify(early.Get(), 1);
++    fill(early.Get(), 0, 2);
++    present();
++    D3DLOCKED_RECT lock;
++    CHECK(early->LockRect(0, &lock, nullptr, 0));
++    present(3);
++    fillRect(lock, D3DFMT_DXT5, {0, 0, 4096, 4096}, 5);
++    CHECK(early->UnlockRect(0));
++    present(2);
++    verify(early.Get(), 5);
++
++    RECT patch = {12, 20, 48, 56};
++    for (auto fmt : {D3DFMT_A8R8G8B8, D3DFMT_DXT1}) {
++      auto tex = create(fmt, Size, Size, 0);
++      verify(tex.Get(), 0);
++      fill(tex.Get(), 0, 3, &patch);
++      present(n);
++      verify(tex.Get(), 0, 0, -1, &patch, 3);
++      fill(tex.Get(), 0, 4, &patch, D3DLOCK_NO_DIRTY_UPDATE);
++      CHECK(tex->AddDirtyRect(&patch));
++      present(n);
++      verify(tex.Get(), 0, 0, -1, &patch, 4);
++    }
++    auto survivor = create(D3DFMT_DXT5, 2048, 2048, 4);
++    auto drop = create(D3DFMT_DXT5, 2048, 2048, 1);
++    present();
++    drop.Reset();
++    present();
++    auto bound = create(D3DFMT_DXT1, 256, 256, 3);
++    CHECK(dev->SetTexture(0, bound.Get()));
++    bound.Reset();
++    target.Reset();
++    read.Reset();
++    CHECK(dev->Reset(&pp));
++    setup();
++    present(n);
++    verify(survivor.Get(), 4);
++    std::printf("PreLoad, autogen base, early draw, re-lock, dirty rectangles, release and Reset OK (%zu reads)\n", index);
++
++    std::atomic<bool> done = false;
++    Texture streamed;
++    std::thread worker([&] {
++      for (UINT i = 0; i < 128; i++)
++        streamed = create(D3DFMT_DXT5, 512, 512, i);
++      done = true;
++    });
++    while (!done) {
++      present();
++      std::this_thread::yield();
++    }
++    worker.join();
++    present(n);
++    verify(streamed.Get(), 127);
++    std::printf("concurrent creation and release OK, test max Present %.1f us\n", longest);
++
++    // Give the benchmark a separate log interval, including the last
++    // on-demand uploads even if they fall just after a log message.
++    char log[2] = {};
++    bool logging = GetEnvironmentVariableA("DXVK_UPLOAD_AHEAD_LOG", log, 2) == 1 && log[0] == '1';
++    if (logging) {
++      Sleep(1010);
++      present();
++    }
++    std::array<Texture, 40> batch;
++    for (UINT i = 0; i < batch.size(); i++)
++      batch[i] = create(D3DFMT_DXT5, 2048, 2048, i);
++    auto start = Clock::now();
++    longest = 0;
++    UINT frames = 0;
++    do {
++      present();
++      ++frames;
++      Sleep(1);
++    } while (elapsedUs(start) < 2e6);
++
++    CHECK(dev->BeginScene());
++    start = Clock::now();
++    for (auto& tex : batch)
++      draw(tex.Get());
++    double first = elapsedUs(start);
++    CHECK(dev->EndScene());
++    std::printf("%u Presents in 2 s, max Present %.1f us, 40 first draws %.1f us\n", frames, longest, first);
++    for (UINT i = 0; i < batch.size(); i++)
++      verify(batch[i].Get(), i);
++    if (logging)
++      Sleep(1010);
++    present();
++    if (index != reference.size())
++      std::exit(1);
++    std::printf("PASS %zu read-backs (%s)\n", index, baseline ? "expected" : "expected and off");
++  }
++};
++
++int main(int argc, char** argv) {
++  if (argc < 2 || sizeof(void*) != 4)
++    return 2;
++  std::setvbuf(stdout, nullptr, _IONBF, 0);
++  SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
++  HWND window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, L"STATIC", L"",
++    WS_POPUP, -32000, -32000, Size, Size, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
++  if (!window || IsWindowVisible(window))
++    return 2;
++
++  HMODULE dll = LoadLibraryA(argv[1]);
++  if (!dll) {
++    std::fprintf(stderr, "LoadLibrary failed (%lu)\n", GetLastError());
++    return 2;
++  }
++  auto create = reinterpret_cast<decltype(&Direct3DCreate9)>(GetProcAddress(dll, "Direct3DCreate9"));
++  if (!create)
++    return 2;
++  std::vector<Pixels> reference;
++  if (argc > 2 && (!std::strcmp(argv[2], "shader") || !std::strcmp(argv[2], "zero")
++                || !std::strcmp(argv[2], "unmap") || !std::strcmp(argv[2], "pipeline")
++                || !std::strcmp(argv[2], "replay")
++                || !std::strcmp(argv[2], "parallel") || !std::strcmp(argv[2], "sampler"))) {
++    ComPtr<IDirect3D9> api;
++    api.Attach(create(D3D_SDK_VERSION));
++    if (!api)
++      return 2;
++    IO_COUNTERS before = {}, after = {};
++    GetProcessIoCounters(GetCurrentProcess(), &before);
++    auto start = Clock::now();
++    if (!std::strcmp(argv[2], "zero"))
++      Test(api.Get(), window, reference, true).zero();
++    else if (!std::strcmp(argv[2], "unmap"))
++      Test(api.Get(), window, reference, true).unmap();
++    else if (!std::strcmp(argv[2], "sampler"))
++      Test(api.Get(), window, reference, true).sampler();
++    else
++      Test(api.Get(), window, reference, true).shaders(!std::strcmp(argv[2], "pipeline"),
++        !std::strcmp(argv[2], "parallel"), !std::strcmp(argv[2], "replay"));
++    api.Reset();
++    GetProcessIoCounters(GetCurrentProcess(), &after);
++    std::printf("Including device setup and teardown %.1f us, process writes %llu\n",
++      elapsedUs(start), after.WriteOperationCount - before.WriteOperationCount);
++    DestroyWindow(window);
++    return 0;
++  }
++  UINT n = argc > 2 ? UINT(std::atoi(argv[2])) : 64;
++  for (const char* percent : {"0", argc > 3 ? argv[3] : "10"}) {
++    SetEnvironmentVariableA("DXVK_UPLOAD_AHEAD", std::strcmp(percent, "config") ? percent : nullptr);
++    std::printf("DXVK_UPLOAD_AHEAD=%s N=%u\n", percent, n);
++    ComPtr<IDirect3D9> api;
++    api.Attach(create(D3D_SDK_VERSION));
++    if (!api)
++      return 2;
++    Test(api.Get(), window, reference, reference.empty()).run(n);
++  }
++  DestroyWindow(window);
++  return 0;
++}

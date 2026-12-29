@@ -1,0 +1,77 @@
+# Mirror's Edge Unbound
+
+Unbound is a mod for Mirror's Edge (2008) on PC. You can run one game step per frame without a built-in frame rate limit, or keep the original 62 steps per second while drawing more frames. You can also change the graphics, controller prompts and mouse input.
+
+![Original and Unbound side by side](docs/images/overview.jpg)
+
+## First steps
+
+You need the Steam release of Mirror's Edge (`MirrorsEdge.exe` 1.0.1.0) and 64-bit Windows 10 or 11. For the default Vulkan renderer, use a graphics card with Vulkan 1.3. Setup checks the game before changing files.
+
+1. **Install.** Download `UnboundSetup.exe` and `SHA256SUMS.txt` from the project's GitHub Releases page. Setup is unsigned. [Check the download](docs/INSTALL.md), close the game, run Setup and check the folder. Choose **Install** for all five parts, or **What to install** to pick [individual parts](docs/PARTS.md).
+2. **Open Options → UNBOUND.** Start the game through Steam. You can open the page from the main menu or while paused. Move left or right on **Group**, the first row.
+3. **Choose a preset.** With Graphics installed, select **Presets and frame rate → Preset**. Choose **Unbound Frames** for higher frame rates or **Unbound Ultra** for more detail. Select **Save Settings** and restart if prompted. Leave **Custom** selected to keep the defaults on a new install.
+
+![Group and settings on the UNBOUND page](docs/images/settings.jpg)
+
+Both [presets](docs/PRESETS.md) also appear after **Highest** on **Video → Graphics Quality** in the main menu. Game Settings stays unchanged. You can edit all [82 settings](docs/SETTINGS.md) in `Binaries\unbound.ini`.
+
+To set a cap, go to **Presets and frame rate → Frame rate limit**. You can choose your screen's refresh rate. The default is **None**.
+
+Ultra selects **World → Window glass → All buildings** when available. The first time, Unbound prepares maps from your game files in the background. Allow about 4.4 GB with compression and up to 10.6 GB during preparation. Check the Window glass description for progress.
+
+Setup backs up files before replacing them. Run it again to update, change parts, repair or uninstall. See [Installation and removal](docs/INSTALL.md) for backups and manual ZIP instructions.
+
+## Speed
+
+The same 58 second flight through the first chapter, at 2560×1440, highest quality, PhysX on. Median of three runs without recording. Ryzen 9 7950X3D, Radeon RX 7900 XTX, Windows 11.
+
+| Version | Average FPS | 1% low | 0.1% low | Slowest frame |
+| --- | ---: | ---: | ---: | ---: |
+| Original game (limited to 62 FPS) | 50 | 19 | 15 | 79.1 ms |
+| Unbound Frames | 1143 | 727 | 584 | 2.9 ms |
+| Unbound Frames with the original 62 steps | 1172 | 708 | 525 | 5.7 ms |
+| Unbound Ultra | 595 | 398 | 340 | 3.9 ms |
+
+The Frames preset turns Anti-Aliasing off, the original and Ultra run with 4×. Other PCs will show other numbers. This is the only PC it has been measured on so far.
+
+## What you can install
+
+| Part | What changes |
+|---|---|
+| Frame rate | Movement, jumps, enemies and animation use the original 62 Hz timing as a reference. You can set a frame limit independently. |
+| Performance | The game checks visibility in batches, shares particle collision work across cores and skips the one-second wait after death once textures finish loading. |
+| Graphics | You can adjust reflections, shading, shadows, character detail, HDR and field of view. See [graphics costs](docs/GRAPHICS.md). |
+| Glass | You can keep glass, wood and paper on the ground longer. People and wind can move the pieces again. |
+| Interface | You get scaled menus and HUD, sharper text, raw mouse input and button prompts that follow the last device you used. |
+
+Several parts share a modified [DXVK](https://github.com/doitsujin/dxvk) renderer. You can switch to Direct3D 9 under **Presets and frame rate → Renderer**.
+
+## Speedruns
+
+Choose **Options → UNBOUND → Speedrun → Game engine → Original (62 Hz)** for the original movement steps. Movement keys can take up to one step longer to respond. In **Every frame** mode, some tricks have different timing or success rates. See [movement tests](docs/SPEEDRUN.md) and check the rules of your leaderboard before submitting a run.
+
+## Known limits
+
+* Setup accepts only the Steam executable above. GOG, EA App and disc releases are unsupported.
+* Testing used one AMD PC. NVIDIA and Intel graphics cards, slower PCs and Windows 10 are untested.
+* Floor reflections show only objects on screen. All buildings leaves out people, doors, trains and water.
+* Filmed cutscenes keep their original frame rate and shape.
+
+## Other mods and troubleshooting
+
+* **Framerate Independence** also uses `dinput8.dll`. Setup backs it up and restores it on uninstall. Avoid running both frame rate mods together.
+* **UnhobbleX** can stay installed. Unbound leaves its particle collision work alone.
+* Compatibility with other mods, including texture, map and save mods, is unverified.
+
+See [Troubleshooting](docs/TROUBLESHOOTING.md). If you report a problem, copy `Binaries\unbound.log` before you start the game again and attach it to your report.
+
+## Project files
+
+[What's new](CHANGELOG.md) · [Documentation](docs/README.md) · [Building](docs/BUILDING.md) · [Contributing](CONTRIBUTING.md) · [Roadmap](docs/ROADMAP.md)
+
+## Licence and credits
+
+Unbound uses the [MIT licence](LICENSE). See [Credits](CREDITS.md) and [third-party licences](LICENSES) for DXVK, MinHook and other contributions.
+
+This fan project is independent of Electronic Arts and DICE. You need your own copy of the game. The mod contains no game files.

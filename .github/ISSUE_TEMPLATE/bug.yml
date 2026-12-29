@@ -1,0 +1,42 @@
+name: Bug report
+description: Report a crash, wrong behaviour or installation problem
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happened?
+      description: Include the chapter, steps to reproduce, what you expected and what you saw.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Unbound version or commit
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game version and store
+      description: See the Details tab in the properties of MirrorsEdge.exe.
+    validations:
+      required: true
+  - type: textarea
+    id: pc
+    attributes:
+      label: PC and settings
+      description: Windows version, CPU, GPU, driver, resolution, refresh rate, renderer and preset.
+    validations:
+      required: true
+  - type: textarea
+    id: mods
+    attributes:
+      label: Other mods and overlays
+      description: List them or write none.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: unbound.log
+      description: Attach the log next to dinput8.dll after reproducing the issue. Remove personal names and paths first. If no log was created, say so. Never upload game files or saves.

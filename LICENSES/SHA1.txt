@@ -1,0 +1,6 @@
+DXVK src/util/sha1/sha1.c and sha1.h
+OpenBSD implementation
+
+SHA-1 in C
+By Steve Reid
+100% Public Domain

@@ -1,0 +1,704 @@
+From 5d6369004ab7168b8ece3f6cf6dcee7ea4341a17 Mon Sep 17 00:00:00 2001
+Date: Sat, 26 Dec 2026 05:12:53 -0700
+Subject: [PATCH] D3D9: AMD Anti-Lag 2 (VK_AMD_anti_lag), driven by the game's
+ own input point
+
+---
+ dxvk.conf                     |   8 +++
+ src/d3d9/d3d9.def             |   3 +
+ src/d3d9/d3d9.sym             |   2 +
+ src/d3d9/d3d9_device.cpp      |   6 +-
+ src/d3d9/d3d9_main.cpp        |  11 ++++
+ src/d3d9/d3d9_options.cpp     |   1 +
+ src/d3d9/d3d9_options.h       |   3 +
+ src/d3d9/d3d9_swapchain.cpp   |  56 ++++++++++++++--
+ src/d3d9/d3d9_swapchain.h     |   8 ++-
+ src/dxvk/dxvk_antilag.cpp     | 117 ++++++++++++++++++++++++++++++++++
+ src/dxvk/dxvk_antilag.h       |  54 ++++++++++++++++
+ src/dxvk/dxvk_device.h        |   2 +-
+ src/dxvk/dxvk_device_info.cpp |   4 ++
+ src/dxvk/dxvk_device_info.h   |   2 +
+ src/dxvk/dxvk_presenter.cpp   |  17 +++--
+ src/dxvk/dxvk_presenter.h     |   5 +-
+ src/dxvk/meson.build          |   1 +
+ src/vulkan/vulkan_loader.h    |   4 ++
+ 18 files changed, 292 insertions(+), 12 deletions(-)
+ create mode 100644 src/dxvk/dxvk_antilag.cpp
+ create mode 100644 src/dxvk/dxvk_antilag.h
+
+diff --git a/dxvk.conf b/dxvk.conf
+index bf65586..2fadda1 100644
+--- a/dxvk.conf
++++ b/dxvk.conf
+@@ -96,6 +96,14 @@
+ # dxvk.maxFrameRate = 0
+ 
+ 
++# AMD Anti-Lag 2 for D3D9. Requires VK_AMD_anti_lag.
++# Auto enables it on the first DxvkAntiLagInput call. True applies
++# the one-frame latency cap immediately. Call DxvkAntiLagInput just
++# before reading input in either mode. False disables both.
++
++# d3d9.antiLag = Auto
++
++
+ # Whether to enable VK_NV_low_latency2 for the Reflex implementation.
+ # On 32-bit, this is disabled by default due to massive frame pacing
+ # issues.
+diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
+index 96ae240..6407ec8 100644
+--- a/src/d3d9/d3d9.def
++++ b/src/d3d9/d3d9.def
+@@ -28,3 +28,6 @@ EXPORTS
+   
+   Direct3DCreate9On12 @20
+   Direct3DCreate9On12Ex @21
++
++  DxvkAntiLagInput
++  DxvkAntiLagStatus
+diff --git a/src/d3d9/d3d9.sym b/src/d3d9/d3d9.sym
+index bbfaee0..8e4e701 100644
+--- a/src/d3d9/d3d9.sym
++++ b/src/d3d9/d3d9.sym
+@@ -20,6 +20,8 @@
+     Direct3D9ForceHybridEnumeration;
+     Direct3DCreate9On12;
+     Direct3DCreate9On12Ex;
++    DxvkAntiLagInput;
++    DxvkAntiLagStatus;
+ 
+   local:
+     *;
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 6de0072..0e84a5f 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -458,6 +458,7 @@ namespace dxvk {
+ 
+   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::Reset(D3DPRESENT_PARAMETERS* pPresentationParameters) {
+     D3D9DeviceLock lock = LockDevice();
++    m_implicitSwapchain->ResetAntiLag();
+ 
+     m_deviceLostState = D3D9DeviceLostState::Ok;
+ 
+@@ -4527,6 +4528,7 @@ namespace dxvk {
+           D3DPRESENT_PARAMETERS* pPresentationParameters,
+           D3DDISPLAYMODEEX*      pFullscreenDisplayMode) {
+     D3D9DeviceLock lock = LockDevice();
++    m_implicitSwapchain->ResetAntiLag();
+ 
+     HRESULT hr;
+     if (likely(m_deviceType != D3DDEVTYPE_NULLREF)) {
+@@ -8945,7 +8947,7 @@ namespace dxvk {
+         return hr;
+     }
+     else {
+-      m_implicitSwapchain = new D3D9SwapChainEx(this, pPresentationParameters, pFullscreenDisplayMode, m_adapter);
++      m_implicitSwapchain = new D3D9SwapChainEx(this, pPresentationParameters, pFullscreenDisplayMode, m_adapter, true);
+       m_mostRecentlyUsedSwapchain = m_implicitSwapchain.ptr();
+     }
+ 
+@@ -9160,6 +9162,8 @@ namespace dxvk {
+     } else if (!activated && m_deviceLostState != D3D9DeviceLostState::Lost && m_fullscreenWindow == window) {
+       Logger::info("Device lost");
+       m_deviceLostState = D3D9DeviceLostState::Lost;
++      if (m_implicitSwapchain)
++        m_implicitSwapchain->ResetAntiLag();
+       m_fullscreenWindow = NULL;
+     }
+   }
+diff --git a/src/d3d9/d3d9_main.cpp b/src/d3d9/d3d9_main.cpp
+index 3fe778a..5f3cd33 100644
+--- a/src/d3d9/d3d9_main.cpp
++++ b/src/d3d9/d3d9_main.cpp
+@@ -1,6 +1,7 @@
+ #include "../dxvk/dxvk_instance.h"
+ 
+ #include "d3d9_interface.h"
++#include "d3d9_swapchain.h"
+ #include "d3d9_shader_validator.h"
+ 
+ #include "d3d9_annotation.h"
+@@ -28,6 +29,16 @@ namespace dxvk {
+ 
+ extern "C" {
+ 
++  DLLEXPORT void __stdcall DxvkAntiLagInput(void) {
++    if (auto antiLag = dxvk::D3D9SwapChainEx::GetAntiLag())
++      antiLag->input();
++  }
++
++  DLLEXPORT int __stdcall DxvkAntiLagStatus(void) {
++    auto antiLag = dxvk::D3D9SwapChainEx::GetAntiLag();
++    return antiLag ? antiLag->status() : 0;
++  }
++
+   DLLEXPORT IDirect3D9* __stdcall Direct3DCreate9(UINT nSDKVersion) {
+     IDirect3D9Ex* pDirect3D = nullptr;
+     dxvk::CreateD3D9(false, &pDirect3D, nullptr, 0);
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index bc98dc9..8260f5b 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -42,6 +42,7 @@ namespace dxvk {
+     this->hideAmdGpu                    = config.getOption<Tristate>    ("d3d9.hideAmdGpu",                    Tristate::Auto) == Tristate::True;
+     this->hideIntelGpu                  = config.getOption<Tristate>    ("d3d9.hideIntelGpu",                  Tristate::True) == Tristate::True;
+     this->maxFrameLatency               = config.getOption<int32_t>     ("d3d9.maxFrameLatency",               0);
++    this->antiLag                       = config.getOption<Tristate>    ("d3d9.antiLag",                       Tristate::Auto);
+     this->maxFrameRate                  = config.getOption<int32_t>     ("dxvk.maxFrameRate",
+                                           config.getOption<int32_t>     ("d3d9.maxFrameRate",                  0));
+     this->presentInterval               = config.getOption<int32_t>     ("d3d9.presentInterval",               -1);
+diff --git a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+index afb1311..f381efe 100644
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -43,6 +43,9 @@ namespace dxvk {
+     /// a higher value. May help with frame timing issues.
+     int32_t maxFrameLatency;
+ 
++    /// AMD Anti-Lag 2 input and present markers
++    Tristate antiLag;
++
+     /// Limit frame rate
+     int32_t maxFrameRate;
+ 
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index eee5a6d..b403e5b 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -7,6 +7,10 @@
+ 
+ namespace dxvk {
+ 
++  // The C entry points target the newest live implicit swap chain.
++  static dxvk::mutex s_antiLagMutex;
++  static std::vector<DxvkAntiLag*> s_antiLagDevices;
++
+   static uint16_t MapGammaControlPoint(float x) {
+     if (x < 0.0f) x = 0.0f;
+     if (x > 1.0f) x = 1.0f;
+@@ -17,7 +21,8 @@ namespace dxvk {
+           D3D9DeviceEx*          pDevice,
+           D3DPRESENT_PARAMETERS* pPresentParams,
+     const D3DDISPLAYMODEEX*      pFullscreenDisplayMode,
+-          D3D9Adapter*           pAdapter)
++          D3D9Adapter*           pAdapter,
++          bool                   implicit)
+     : D3D9SwapChainExBase(pDevice)
+     , m_device           (pDevice->GetDXVKDevice())
+     , m_frameLatencyCap  (pDevice->GetOptions()->maxFrameLatency)
+@@ -27,6 +32,11 @@ namespace dxvk {
+     m_presentParams = *pPresentParams;
+     m_window = m_presentParams.hDeviceWindow;
+ 
++    if (implicit && m_device->features().amdAntiLag.antiLag && m_device->vkd()->vkAntiLagUpdateAMD) {
++      auto options = pDevice->GetOptions();
++      m_antiLag = new DxvkAntiLag(m_device->vkd(), options->antiLag, options->maxFrameRate);
++    }
++
+     UpdateWindowCtx();
+ 
+     UpdatePresentRegion(nullptr, nullptr);
+@@ -41,6 +51,11 @@ namespace dxvk {
+     // Apply initial window mode and fullscreen state
+     if (!m_presentParams.Windowed && FAILED(EnterFullscreenMode(pPresentParams, pFullscreenDisplayMode)))
+       throw DxvkError("D3D9: Failed to set initial fullscreen state");
++
++    if (m_antiLag) {
++      std::lock_guard lock(s_antiLagMutex);
++      s_antiLagDevices.push_back(m_antiLag.ptr());
++    }
+   }
+ 
+ 
+@@ -50,6 +65,11 @@ namespace dxvk {
+     if (this_thread::isInModuleDetachment())
+       return;
+ 
++    if (m_antiLag) {
++      std::lock_guard lock(s_antiLagMutex);
++      s_antiLagDevices.erase(std::find(s_antiLagDevices.begin(), s_antiLagDevices.end(), m_antiLag.ptr()));
++    }
++
+     {
+       // Locking here and in Device::GetFrontBufferData
+       // ensures that other threads don't accidentally access a stale pointer.
+@@ -146,6 +166,7 @@ namespace dxvk {
+       window = hDestWindowOverride;
+ 
+     if (m_window != window) {
++      ResetAntiLag();
+       m_window = window;
+       m_displayRefreshRateDirty = true;
+     }
+@@ -182,8 +203,10 @@ namespace dxvk {
+ 
+ #ifdef _WIN32
+     const bool useGDIFallback = m_partialCopy && !SwapWithFrontBuffer();
+-    if (useGDIFallback)
++    if (useGDIFallback) {
++      ResetAntiLag();
+       return PresentImageGDI(m_window);
++    }
+ #endif
+ 
+     try {
+@@ -192,6 +215,7 @@ namespace dxvk {
+       PresentImage(presentInterval);
+       return D3D_OK;
+     } catch (const DxvkError& e) {
++      ResetAntiLag();
+       Logger::err(e.message());
+ #ifdef _WIN32
+       return PresentImageGDI(m_window);
+@@ -919,7 +943,8 @@ namespace dxvk {
+         cDstView        = backBuffer->createView(viewInfo),
+         cDstRect        = dstRect,
+         cSync           = sync,
+-        cFrameId        = m_wctx->frameId
++        cFrameId        = m_wctx->frameId,
++        cLatencyFrameId = m_antiLag ? m_antiLag->beginFrame(m_wctx->presenter.ptr(), m_window) : 0u
+       ] (DxvkContext* ctx) {
+         if (cHud)
+           cHud->update(*cPresenter);
+@@ -943,10 +968,12 @@ namespace dxvk {
+         ctx->synchronizeWsi(cSync);
+         ctx->flushCommandList(nullptr, 0u);
+ 
+-        cDevice->presentImage(cPresenter, cFrameId, 0, 0, nullptr);
++        cDevice->presentImage(cPresenter, cFrameId, cLatencyFrameId, 0, nullptr);
+       });
+ 
+       m_parent->FlushCsChunk();
++    } else {
++      ResetAntiLag();
+     }
+ 
+     SyncFrameLatency();
+@@ -973,6 +1000,7 @@ namespace dxvk {
+   Rc<Presenter> D3D9SwapChainEx::CreatePresenter(HWND Window, Rc<sync::Signal> Signal) {
+     PresenterDesc presenterDesc;
+     presenterDesc.deferSurfaceCreation = m_parent->GetOptions()->deferSurfaceCreation;
++    presenterDesc.antiLag = m_antiLag;
+ 
+     Rc<Presenter> presenter = new Presenter(m_device, Signal, presenterDesc, [
+       cDevice = m_device,
+@@ -1128,6 +1156,11 @@ namespace dxvk {
+           frameRate = -m_displayRefreshRate / double(SyncInterval);
+       }
+ 
++      // Anti-Lag already enforces maxFPS at input. Keep DXVK's limiter
++      // for frames without input and for conditional (negative) limits.
++      if (frameRate > 0.0 && m_antiLag && m_antiLag->hasInput())
++        frameRate = 0.0;
++
+       // Head 0 paces presentation for the whole adapter group.
+       if (IsGroupSubordinate())
+         frameRate = 0.0;
+@@ -1143,7 +1176,22 @@ namespace dxvk {
+     m_wctx->frameLatencySignal->wait(m_wctx->frameId - GetActualFrameLatency());
+   }
+ 
++  Rc<DxvkAntiLag> D3D9SwapChainEx::GetAntiLag() {
++    std::unique_lock lock(s_antiLagMutex, std::try_to_lock);
++    return lock && !s_antiLagDevices.empty() ? s_antiLagDevices.back() : nullptr;
++  }
++
++
++  void D3D9SwapChainEx::ResetAntiLag() {
++    if (m_antiLag)
++      m_antiLag->reset();
++  }
++
++
+   uint32_t D3D9SwapChainEx::GetActualFrameLatency() {
++    if (m_antiLag && m_antiLag->enabled())
++      return 1u;
++
+     uint32_t maxFrameLatency = m_parent->GetFrameLatency();
+ 
+     if (m_frameLatencyCap)
+diff --git a/src/d3d9/d3d9_swapchain.h b/src/d3d9/d3d9_swapchain.h
+index e31e737..ae43421 100644
+--- a/src/d3d9/d3d9_swapchain.h
++++ b/src/d3d9/d3d9_swapchain.h
+@@ -70,7 +70,8 @@ namespace dxvk {
+             D3D9DeviceEx*          pDevice,
+             D3DPRESENT_PARAMETERS* pPresentParams,
+       const D3DDISPLAYMODEEX*      pFullscreenDisplayMode,
+-            D3D9Adapter*           pAdapter);
++            D3D9Adapter*           pAdapter,
++            bool                   implicit = false);
+ 
+     ~D3D9SwapChainEx();
+ 
+@@ -136,6 +137,10 @@ namespace dxvk {
+ 
+     void SyncFrameLatency();
+ 
++    void ResetAntiLag();
++
++    static Rc<DxvkAntiLag> GetAntiLag();
++
+     void DestroyBackBuffers();
+ 
+     bool UpdateWindowCtx();
+@@ -151,6 +156,7 @@ namespace dxvk {
+     D3DGAMMARAMP              m_ramp;
+ 
+     Rc<DxvkDevice>            m_device;
++    Rc<DxvkAntiLag>           m_antiLag;
+     Rc<DxvkSwapchainBlitter>  m_blitter;
+ 
+     Rc<hud::Hud>              m_hud;
+diff --git a/src/dxvk/dxvk_antilag.cpp b/src/dxvk/dxvk_antilag.cpp
+new file mode 100644
+index 0000000..b359c6b
+--- /dev/null
++++ b/src/dxvk/dxvk_antilag.cpp
+@@ -0,0 +1,117 @@
++#include "dxvk_antilag.h"
++
++#include "../wsi/wsi_window.h"
++
++namespace dxvk {
++
++  DxvkAntiLag::DxvkAntiLag(const Rc<vk::DeviceFn>& vkd, Tristate mode, int32_t maxFps)
++  : m_vkd(vkd), m_mode(mode), m_maxFps(maxFps > 0 ? uint32_t(maxFps) : 0u),
++    m_enabled(mode == Tristate::True) { }
++
++
++  int DxvkAntiLag::status() {
++    std::lock_guard lock(m_mutex);
++    bool active = m_lastActive != high_resolution_clock::time_point()
++               && high_resolution_clock::now() - m_lastActive < std::chrono::seconds(1);
++    return 1 | (enabled() ? 2 : 0) | (active ? 4 : 0);
++  }
++
++
++  void DxvkAntiLag::input() {
++    if (m_mode == Tristate::False)
++      return;
++
++    if (!enabled())
++      m_enabled = true;
++
++    // Only a successful acquire can free the input slot. This bounds
++    // outstanding work even if a loading screen stops presenting entirely.
++    std::unique_lock lock(m_mutex, std::try_to_lock);
++    if (!lock || m_input || !m_window || m_lastPresent == high_resolution_clock::time_point())
++      return;
++
++    if (high_resolution_clock::now() - m_lastPresent >= std::chrono::seconds(1)
++     || !wsi::isWindow(m_window) || wsi::isMinimized(m_window))
++      return;
++
++    m_inputThread = this_thread::get_id();
++    uint64_t frameId = m_input = ++m_frameId;
++
++    // The driver may sleep here. It needs no queue access or external
++    // device lock, and submission must be able to make progress.
++    lock.unlock();
++    update(VK_ANTI_LAG_STAGE_INPUT_AMD, frameId);
++    m_completedInput = frameId;
++  }
++
++
++  bool DxvkAntiLag::hasInput() {
++    std::lock_guard lock(m_mutex);
++    return m_input || m_delayed;
++  }
++
++
++  uint64_t DxvkAntiLag::beginFrame(const Presenter* presenter, HWND window) {
++    std::lock_guard lock(m_mutex);
++    m_presenter = presenter;
++    m_window = window;
++
++    // A single-threaded app presents the input it just sampled. With a
++    // separate render thread, the current D3D9 Present is one game frame
++    // behind. Save this input for the following Present, even across gaps
++    // in input calls. The CS and Vulkan queues carry the latched ID by value.
++    if (!m_delayed && m_inputThread == this_thread::get_id())
++      return std::exchange(m_input, 0u);
++
++    // Extra presents during a driver sleep must not overtake INPUT.
++    if (m_delayed > m_completedInput.load())
++      return 0u;
++
++    return std::exchange(m_delayed, std::exchange(m_input, 0u));
++  }
++
++
++  void DxvkAntiLag::present(uint64_t frameId) {
++    update(VK_ANTI_LAG_STAGE_PRESENT_AMD, frameId);
++  }
++
++
++  void DxvkAntiLag::endFrame(const Presenter* presenter, uint64_t frameId, VkResult result) {
++    std::lock_guard lock(m_mutex);
++    if (m_presenter != presenter)
++      return;
++
++    m_lastPresent = result == VK_SUCCESS
++      ? high_resolution_clock::now() : high_resolution_clock::time_point();
++    if (frameId && result == VK_SUCCESS)
++      m_lastActive = m_lastPresent;
++  }
++
++
++  void DxvkAntiLag::reset(const Presenter* presenter) {
++    std::lock_guard lock(m_mutex);
++    if (presenter && presenter != m_presenter)
++      return;
++
++    m_presenter = nullptr;
++    m_window = nullptr;
++    m_input = 0;
++    m_delayed = 0;
++    m_lastPresent = { };
++  }
++
++
++  void DxvkAntiLag::update(VkAntiLagStageAMD stage, uint64_t frameId) {
++    VkAntiLagPresentationInfoAMD info = { VK_STRUCTURE_TYPE_ANTI_LAG_PRESENTATION_INFO_AMD };
++    info.stage = stage;
++    info.frameIndex = frameId;
++
++    VkAntiLagDataAMD data = { VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD };
++    data.mode = VK_ANTI_LAG_MODE_ON_AMD;
++    data.maxFPS = m_maxFps;
++    data.pPresentationInfo = &info;
++
++    m_vkd->vkAntiLagUpdateAMD(m_vkd->device(), &data);
++  }
++
++}
+diff --git a/src/dxvk/dxvk_antilag.h b/src/dxvk/dxvk_antilag.h
+new file mode 100644
+index 0000000..96de3f2
+--- /dev/null
++++ b/src/dxvk/dxvk_antilag.h
+@@ -0,0 +1,54 @@
++#pragma once
++
++#include <atomic>
++
++#include "../util/config/config.h"
++#include "../util/thread.h"
++#include "../util/util_time.h"
++
++namespace dxvk {
++
++  class Presenter;
++
++  /** AMD Anti-Lag 2 state shared by the input, render and submission threads. */
++  class DxvkAntiLag : public RcObject {
++  public:
++
++    DxvkAntiLag(const Rc<vk::DeviceFn>& vkd, Tristate mode, int32_t maxFps);
++
++    bool enabled() const { return m_enabled.load(); }
++
++    int status();
++    void input();
++    bool hasInput();
++
++    uint64_t beginFrame(const Presenter* presenter, HWND window);
++    void present(uint64_t frameId);
++    void endFrame(const Presenter* presenter, uint64_t frameId, VkResult result);
++    void reset(const Presenter* presenter = nullptr);
++
++  private:
++
++    Rc<vk::DeviceFn>  m_vkd;
++    Tristate          m_mode;
++    uint32_t          m_maxFps;
++    std::atomic<bool> m_enabled;
++
++    std::atomic<uint64_t> m_completedInput = { 0u };
++
++    dxvk::mutex      m_mutex;
++    const Presenter* m_presenter = nullptr;
++    HWND             m_window = nullptr;
++    uint64_t         m_frameId = 0;
++    uint64_t         m_input = 0;
++    uint64_t         m_delayed = 0;
++    uint32_t         m_inputThread = 0;
++
++    high_resolution_clock::time_point m_lastPresent = { };
++    high_resolution_clock::time_point m_lastActive = { };
++
++    void update(VkAntiLagStageAMD stage, uint64_t frameId);
++
++  };
++
++}
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index a394c83..1a3d88b 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -646,7 +646,7 @@ namespace dxvk {
+      * can be retrieved with \ref waitForSubmission.
+      * \param [in] presenter The presenter
+      * \param [in] frameId Frame ID
+-     * \param [in] latencyFrameId App-provided Reflex frame ID
++     * \param [in] latencyFrameId Reflex or Anti-Lag frame ID
+      * \param [in] rectCount Number of dirty rectangles,
+      * \param [in] rects Dirty rectangles
+      */
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index 0720e78..67a3f9a 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -71,6 +71,7 @@ namespace dxvk {
+     HANDLE_EXT(khrSwapchainMutableFormat);         \
+     HANDLE_EXT(khrUnifiedImageLayouts);            \
+     HANDLE_EXT(khrWin32KeyedMutex);                \
++    HANDLE_EXT(amdAntiLag);                        \
+     HANDLE_EXT(amdBufferMarker);                   \
+     HANDLE_EXT(amdMixedAttachmentSamples);         \
+     HANDLE_EXT(nvDeviceDiagnosticCheckpoints);     \
+@@ -1124,6 +1125,9 @@ namespace dxvk {
+       /* Keyed mutex support in wine */
+       ENABLE_EXT(khrWin32KeyedMutex, false),
+ 
++      /* Anti-Lag 2 */
++      ENABLE_EXT_FEATURE(amdAntiLag, antiLag, false),
++
+       /* Hang debugging on AMD */
+       ENABLE_EXT(amdBufferMarker, false),
+ 
+diff --git a/src/dxvk/dxvk_device_info.h b/src/dxvk/dxvk_device_info.h
+index 5776f3c..3784f4c 100644
+--- a/src/dxvk/dxvk_device_info.h
++++ b/src/dxvk/dxvk_device_info.h
+@@ -115,6 +115,7 @@ namespace dxvk {
+     VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR            khrUnifiedImageLayouts          = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR };
+     VkBool32                                                  khrSwapchainMutableFormat       = VK_FALSE;
+     VkBool32                                                  khrWin32KeyedMutex              = VK_FALSE;
++    VkPhysicalDeviceAntiLagFeaturesAMD                         amdAntiLag                      = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ANTI_LAG_FEATURES_AMD };
+     VkBool32                                                  amdBufferMarker                 = VK_FALSE;
+     VkBool32                                                  amdMixedAttachmentSamples       = VK_FALSE;
+     VkBool32                                                  nvDeviceDiagnosticCheckpoints   = VK_FALSE;
+@@ -195,6 +196,7 @@ namespace dxvk {
+     VkExtensionProperties khrSwapchainMutableFormat         = vk::makeExtension(VK_KHR_SWAPCHAIN_MUTABLE_FORMAT_EXTENSION_NAME);
+     VkExtensionProperties khrUnifiedImageLayouts            = vk::makeExtension(VK_KHR_UNIFIED_IMAGE_LAYOUTS_EXTENSION_NAME);
+     VkExtensionProperties khrWin32KeyedMutex                = vk::makeExtension(VK_KHR_WIN32_KEYED_MUTEX_EXTENSION_NAME);
++    VkExtensionProperties amdAntiLag                        = vk::makeExtension(VK_AMD_ANTI_LAG_EXTENSION_NAME);
+     VkExtensionProperties amdBufferMarker                   = vk::makeExtension(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+     VkExtensionProperties amdMixedAttachmentSamples         = vk::makeExtension(VK_AMD_MIXED_ATTACHMENT_SAMPLES_EXTENSION_NAME);
+     VkExtensionProperties nvDeviceDiagnosticCheckpoints     = vk::makeExtension(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+index efb0e41..9d43a27 100644
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -24,7 +24,7 @@ namespace dxvk {
+   : m_device(device), m_signal(signal),
+     m_vki(device->instance()->vki()),
+     m_vkd(device->vkd()),
+-    m_surfaceProc(std::move(proc)) {
++    m_surfaceProc(std::move(proc)), m_antiLag(desc.antiLag) {
+     // Only enable FSE if the user explicitly opts in. On Windows, FSE
+     // is required to support VRR or HDR, but blocks alt-tabbing or
+     // overlapping windows, which breaks a number of games.
+@@ -286,13 +286,19 @@ namespace dxvk {
+     if (m_hasIncrementalPresent && !m_presentRepaint && m_acquireStatus == VK_SUCCESS && rectCount)
+       regionInfo.pNext = const_cast<void*>(std::exchange(info.pNext, &regionInfo));
+ 
+-    if (latencyFrameId)
+-      setLatencyMarker(latencyFrameId, VK_LATENCY_MARKER_PRESENT_START_NV);
++    if (latencyFrameId) {
++      if (m_antiLag)
++        m_antiLag->present(latencyFrameId);
++      else
++        setLatencyMarker(latencyFrameId, VK_LATENCY_MARKER_PRESENT_START_NV);
++    }
+ 
+     VkResult status = m_vkd->vkQueuePresentKHR(
+       m_device->queues().graphics.queueHandle, &info);
+ 
+-    if (latencyFrameId)
++    if (m_antiLag)
++      m_antiLag->endFrame(this, latencyFrameId, status);
++    else if (latencyFrameId)
+       setLatencyMarker(latencyFrameId, VK_LATENCY_MARKER_PRESENT_END_NV);
+ 
+     // Maintain valid state if presentation succeeded, even if we want to
+@@ -2018,6 +2024,9 @@ namespace dxvk {
+ 
+ 
+   void Presenter::destroySwapchain() {
++    if (m_antiLag)
++      m_antiLag->reset(this);
++
+     // Without present fence support, waiting for the queue or device to go idle
+     // is the only way to properly synchronize swapchain teardown. Care must be
+     // taken not to call this method while the submission queue is locked.
+diff --git a/src/dxvk/dxvk_presenter.h b/src/dxvk/dxvk_presenter.h
+index 008e4c3..23fa201 100644
+--- a/src/dxvk/dxvk_presenter.h
++++ b/src/dxvk/dxvk_presenter.h
+@@ -16,6 +16,7 @@
+ 
+ #include "../vulkan/vulkan_loader.h"
+ 
++#include "dxvk_antilag.h"
+ #include "dxvk_format.h"
+ #include "dxvk_image.h"
+ 
+@@ -34,6 +35,7 @@ namespace dxvk {
+    */
+   struct PresenterDesc {
+     bool deferSurfaceCreation = false;
++    Rc<DxvkAntiLag> antiLag;
+   };
+ 
+   /**
+@@ -199,7 +201,7 @@ namespace dxvk {
+      * 
+      * Presents the last successfuly acquired image.
+      * \param [in] frameId Frame number.
+-     * \param [in] latencyFrameId Reflex frame ID
++     * \param [in] latencyFrameId Reflex or Anti-Lag frame ID
+      * \param [in] rectCount Number of dirty rects
+      * \param [in] rects Dirty rectangles
+      * \returns Status of the operation
+@@ -358,6 +360,7 @@ namespace dxvk {
+     Rc<vk::DeviceFn>            m_vkd;
+ 
+     PresenterSurfaceProc        m_surfaceProc;
++    Rc<DxvkAntiLag>             m_antiLag;
+ 
+     dxvk::mutex                 m_surfaceMutex;
+     dxvk::condition_variable    m_surfaceCond;
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index 29b6d44..73d8b22 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -30,6 +30,7 @@ dxvk_src = [
+   'dxvk_access.cpp',
+   'dxvk_adapter.cpp',
+   'dxvk_allocator.cpp',
++  'dxvk_antilag.cpp',
+   'dxvk_barrier.cpp',
+   'dxvk_buffer.cpp',
+   'dxvk_cmdlist.cpp',
+diff --git a/src/vulkan/vulkan_loader.h b/src/vulkan/vulkan_loader.h
+index c24698c..b942435 100644
+--- a/src/vulkan/vulkan_loader.h
++++ b/src/vulkan/vulkan_loader.h
+@@ -534,6 +534,10 @@ namespace dxvk::vk {
+     VULKAN_FN(vkGetDeviceFaultDebugInfoKHR);
+     #endif
+ 
++    #ifdef VK_AMD_anti_lag
++    VULKAN_FN(vkAntiLagUpdateAMD);
++    #endif
++
+     #ifdef VK_AMD_buffer_marker
+     VULKAN_FN(vkCmdWriteBufferMarkerAMD);
+     VULKAN_FN(vkCmdWriteBufferMarker2AMD);
+-- 
+2.54.0.windows.1
+

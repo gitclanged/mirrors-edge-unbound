@@ -1,0 +1,323 @@
+diff --git a/src/d3d9/d3d9_city.cpp b/src/d3d9/d3d9_city.cpp
+index ddf6527..36e5852 100644
+--- a/src/d3d9/d3d9_city.cpp
++++ b/src/d3d9/d3d9_city.cpp
+@@ -272,7 +272,6 @@ namespace dxvk {
+       ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+       : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+ 
+-    m_memory += result.image->getMemoryInfo().size;
+     return result;
+   }
+ 
+@@ -282,37 +281,46 @@ namespace dxvk {
+       return i.image && i.image->info().extent.width == e.width && i.image->info().extent.height == e.height;
+     };
+ 
+-    auto drop = [this] (Image& i) {
+-      if (i.image)
+-        m_memory -= i.image->getMemoryInfo().size;
+-      i = Image();
+-    };
++    const bool full = !fits(m_depth, size);
++    const bool trace = !fits(m_rayImage, rays);
++    if (!full && !trace)
++      return;
+ 
+-    if (!fits(m_depth, size)) {
+-      m_hasBefore = false;
+-      drop(m_depth);
+-      m_depth = createImage(ctx, VK_FORMAT_D32_SFLOAT, size,
++    // No publication, accounting or history change until every image and
++    // view needed for the new dimensions has been constructed.
++    Image depth, planes, ray;
++    std::array<Image, 2> marks, results;
++    if (full) {
++      depth = createImage(ctx, VK_FORMAT_D32_SFLOAT, size,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, "City depth");
+-
+-      drop(m_planes);
+-      m_planes = createImage(ctx, VK_FORMAT_R32_UINT, size,
++      planes = createImage(ctx, VK_FORMAT_R32_UINT, size,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "City planes");
+ 
+       for (uint32_t i = 0; i < 2; i++) {
+-        drop(m_marks[i]);
+-        drop(m_results[i]);
+-        m_marks[i] = createImage(ctx, VK_FORMAT_R32_UINT, size,
++        marks[i] = createImage(ctx, VK_FORMAT_R32_UINT, size,
+           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "City marks");
+-        m_results[i] = createImage(ctx, VK_FORMAT_R16G16B16A16_SFLOAT, size,
++        results[i] = createImage(ctx, VK_FORMAT_R16G16B16A16_SFLOAT, size,
+           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "City result");
+       }
+     }
+-
+-    if (!fits(m_rayImage, rays)) {
+-      drop(m_rayImage);
+-      m_rayImage = createImage(ctx, VK_FORMAT_R32G32_UINT, rays,
++    if (trace)
++      ray = createImage(ctx, VK_FORMAT_R32G32_UINT, rays,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "City rays");
++
++    if (full) {
++      m_depth = std::move(depth);
++      m_planes = std::move(planes);
++      m_marks = std::move(marks);
++      m_results = std::move(results);
+     }
++    if (trace)
++      m_rayImage = std::move(ray);
++
++    uint64_t bytes = 0u;
++    for (auto* i : { &m_planes, &m_marks[0], &m_marks[1], &m_results[0], &m_results[1], &m_depth, &m_rayImage })
++      bytes += i->image->getMemoryInfo().size;
++    m_memory = bytes;
++    m_hasBefore = false;
+   }
+ 
+ 
+@@ -372,7 +380,7 @@ namespace dxvk {
+   }
+ 
+ 
+-  void D3D9CityPass::render(
++  bool D3D9CityPass::render(
+           DxvkContext*          ctx,
+     const Rc<D3D9CityState>&    state,
+     const Rc<DxvkImage>&        target,
+@@ -390,15 +398,7 @@ namespace dxvk {
+     usage.access = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+ 
+     if (!ctx->ensureImageCompatibility(target, usage))
+-      return;
+-
+-    ctx->transformImage(target, target->getAvailableSubresources(),
+-      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+-
+-    for (const auto& c : state->classes) {
+-      ctx->transformImage(c->image(), c->image()->getAvailableSubresources(),
+-        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+-    }
++      return false;
+ 
+     DxvkImageViewKey targetKey = { };
+     targetKey.viewType = VK_IMAGE_VIEW_TYPE_2D;
+@@ -410,37 +410,6 @@ namespace dxvk {
+     targetKey.layout = VK_IMAGE_LAYOUT_GENERAL;
+     auto targetView = target->createView(targetKey);
+ 
+-    Rc<DxvkCommandList> cmd = ctx->beginExternalRendering();
+-
+-    if (m_queries && m_measure.load()) {
+-      readStamps();
+-      cmd->cmdResetQueryPool(DxvkCmdBuffer::ExecBuffer, m_queries, m_slot * Stamps, Stamps);
+-      m_used |= 1u << m_slot;
+-    }
+-
+-    stamp(cmd, 0u);
+-
+-    // 1. Which flat piece of glass is in which pixel
+-    VkRenderingAttachmentInfo colour = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+-    colour.imageView = m_planes.attachment->handle();
+-    colour.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+-    colour.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+-    colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+-
+-    VkRenderingAttachmentInfo depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
+-    depth.imageView = m_depth.attachment->handle();
+-    depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+-    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+-    depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+-
+-    VkRenderingInfo rendering = { VK_STRUCTURE_TYPE_RENDERING_INFO };
+-    rendering.renderArea.extent = size;
+-    rendering.layerCount = 1u;
+-    rendering.pDepthAttachment = &depth;
+-
+-    VkViewport viewport = { 0.0f, 0.0f, float(size.width), float(size.height), 0.0f, 1.0f };
+-    VkRect2D scissor = { { 0, 0 }, size };
+-
+     D3D9CityRows rows(view);
+     D3D9CityDrawArgs draw = { };
+     float move[3] = { };
+@@ -521,6 +490,45 @@ namespace dxvk {
+       }
+     }
+ 
++    ctx->transformImage(target, target->getAvailableSubresources(),
++      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
++
++    for (const auto& c : state->classes) {
++      ctx->transformImage(c->image(), c->image()->getAvailableSubresources(),
++        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
++    }
++
++    Rc<DxvkCommandList> cmd = ctx->beginExternalRendering();
++
++    if (m_queries && m_measure.load()) {
++      readStamps();
++      cmd->cmdResetQueryPool(DxvkCmdBuffer::ExecBuffer, m_queries, m_slot * Stamps, Stamps);
++      m_used |= 1u << m_slot;
++    }
++
++    stamp(cmd, 0u);
++
++    // 1. Which flat piece of glass is in which pixel
++    VkRenderingAttachmentInfo colour = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
++    colour.imageView = m_planes.attachment->handle();
++    colour.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++    colour.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++    colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++
++    VkRenderingAttachmentInfo depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
++    depth.imageView = m_depth.attachment->handle();
++    depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++    depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++
++    VkRenderingInfo rendering = { VK_STRUCTURE_TYPE_RENDERING_INFO };
++    rendering.renderArea.extent = size;
++    rendering.layerCount = 1u;
++    rendering.pDepthAttachment = &depth;
++
++    VkViewport viewport = { 0.0f, 0.0f, float(size.width), float(size.height), 0.0f, 1.0f };
++    VkRect2D scissor = { { 0, 0 }, size };
++
+     auto drawAll = [&] (bool glass) {
+       auto indices = state->buffers[glass ? UbCityGlassIndices : UbCitySolidIndices]->getSliceInfo();
+ 
+@@ -733,6 +741,7 @@ namespace dxvk {
+ 
+     std::lock_guard lock(m_timesMutex);
+     m_times.record = float(cityNow() - start);
++    return true;
+   }
+ 
+ 
+@@ -1577,17 +1586,50 @@ namespace dxvk {
+     if (!image || image->info().sampleCount != VK_SAMPLE_COUNT_1_BIT)
+       return D3DERR_INVALIDCALL;
+ 
+-    m_parent->EmitCs([
+-      cPass   = m_pass,
+-      cState  = m_state,
+-      cTarget = std::move(image),
+-      cView   = *view
+-    ] (DxvkContext* ctx) {
+-      cPass->render(ctx, cState, cTarget, cView);
+-    });
++    // Wait for the first successful recording by leaving the ordinary
++    // reflection in place. Never wait for the command stream on this thread.
++    try {
++      auto output = m_output;
++      HRESULT result = S_FALSE;
++      if (!output || output->target != image || output->width != view->raysWidth || output->height != view->raysHeight) {
++        output = std::make_shared<D3D9CityOutput>();
++        output->target = std::move(image);
++        output->width = view->raysWidth;
++        output->height = view->raysHeight;
++      } else {
++        result = output->status.load();
++        if (result != D3D_OK)
++          return result;
++      }
+ 
+-    m_callMs = float(cityNow() - start);
+-    return D3D_OK;
++      m_parent->EmitCs([
++        cPass   = m_pass,
++        cState  = m_state,
++        cOutput = output,
++        cView   = *view
++      ] (DxvkContext* ctx) {
++        const HRESULT previous = cOutput->status.load();
++        if (FAILED(previous))
++          return;
++        try {
++          if (!cPass->render(ctx, cState, cOutput->target, cView))
++            cOutput->status = D3DERR_INVALIDCALL;
++          else if (previous == S_FALSE)
++            cOutput->status = D3D_OK;
++        } catch (const DxvkError& e) {
++          cOutput->status = D3DERR_OUTOFVIDEOMEMORY;
++          Logger::err(e.message());
++        } catch (...) {
++          cOutput->status = D3DERR_OUTOFVIDEOMEMORY;
++        }
++      });
++      if (result == S_FALSE)
++        m_output = std::move(output);
++      m_callMs = float(cityNow() - start);
++      return result;
++    } catch (...) {
++      return D3DERR_OUTOFVIDEOMEMORY;
++    }
+   }
+ 
+ 
+@@ -1634,6 +1676,7 @@ namespace dxvk {
+       m_busy = false;
+     }
+ 
++    m_output.reset();
+     m_state = nullptr;
+     m_pass = nullptr;
+     m_parts.clear();
+diff --git a/src/d3d9/d3d9_city.h b/src/d3d9/d3d9_city.h
+index 8c9138c..c8e71e4 100644
+--- a/src/d3d9/d3d9_city.h
++++ b/src/d3d9/d3d9_city.h
+@@ -16,6 +16,13 @@ namespace dxvk {
+ 
+   class D3D9DeviceEx;
+ 
++  // The command keeps this result alive across Clear, resize and chapter changes.
++  struct D3D9CityOutput {
++    Rc<DxvkImage> target;
++    uint32_t width, height;
++    std::atomic<HRESULT> status = { S_FALSE };
++  };
++
+   /**
+    * \brief Pool of equal elements in one buffer of video memory
+    *
+@@ -60,7 +67,7 @@ namespace dxvk {
+     D3D9CityPass(const Rc<DxvkDevice>& device);
+     ~D3D9CityPass();
+ 
+-    void render(
++    bool render(
+             DxvkContext*          ctx,
+       const Rc<D3D9CityState>&    state,
+       const Rc<DxvkImage>&        target,
+@@ -182,6 +189,7 @@ namespace dxvk {
+ 
+     D3D9DeviceEx*                             m_parent;
+     Rc<D3D9CityPass>                          m_pass;
++    std::shared_ptr<D3D9CityOutput>           m_output;
+     Rc<D3D9CityState>                         m_state; // what is drawn now, null: nothing
+     std::array<D3D9CityPool, UbCityStreamCount> m_pools;
+     Rc<DxvkBuffer>                            m_tables;
+diff --git a/src/d3d9/d3d9_city_api.h b/src/d3d9/d3d9_city_api.h
+index 9328bcc..d729fe9 100644
+--- a/src/d3d9/d3d9_city_api.h
++++ b/src/d3d9/d3d9_city_api.h
+@@ -25,7 +25,7 @@
+ //   Once a picture, when the camera is known and before the first glass of the main view is drawn
+ //     Render(view, target)
+ //       D3D_OK    ub::city::Begin(device, target, rectangle of the view), ub::city::End after the lights
+-//       S_FALSE   nothing there yet, target untouched: no ub::city::Begin, the glass keeps its cube
++//       S_FALSE   preparing the first picture: no ub::city::Begin, the glass keeps its cube
+ //       an error  the same, and turn the setting off
+ //     Not for the nested views of mirrors. No state of the device changes.
+ //     Pictures without this call (menu, pause) do no harm.
+@@ -201,7 +201,7 @@ IUbCity : public IUnknown {
+   virtual HRESULT STDMETHODCALLTYPE FinishPart(uint32_t id) = 0;
+   virtual HRESULT STDMETHODCALLTYPE RemovePart(uint32_t id) = 0;
+ 
+-  // Fills the texture for this camera. S_FALSE: nothing there yet, target untouched.
++  // Fills the texture for this camera. S_FALSE: preparing the first picture.
+   virtual HRESULT STDMETHODCALLTYPE Render(const UbCityView* view, IDirect3DTexture9* target) = 0;
+   // measure: take the card's times from now on (four time stamps a picture). parts, joining, videoMemory are there without.
+   virtual HRESULT STDMETHODCALLTYPE GetTimes(UbCityTimes* times, BOOL measure = TRUE) = 0;

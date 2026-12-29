@@ -1,0 +1,109 @@
+Subject: [PATCH] Constants are written straight into video memory, new memory comes in small steps
+
+With resizable BAR the copy to the transfer queue in every frame is unnecessary. 256 MiB requested at once stopped the GPU for 6 to 9 ms.
+---
+diff --git a/src/d3d9/d3d9_constant_buffer.cpp b/src/d3d9/d3d9_constant_buffer.cpp
+index 13bff17..9fc768e 100644
+--- a/src/d3d9/d3d9_constant_buffer.cpp
++++ b/src/d3d9/d3d9_constant_buffer.cpp
+@@ -19,6 +19,9 @@ namespace dxvk {
+   , m_align     (DetermineAlignment(pDevice, m_usage))
+   , m_memType   (DetermineMemoryType(CbvType))
+   , m_useDma    (DetermineDmaUsage(pDevice, CbvType)) {
++    // Written in order and never read back, so the video memory can take the place of the uncached system memory
++    if (!m_useDma && !(m_memType & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) && CanWriteVideoMemory(pDevice))
++      m_memType |= VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+ 
+   }
+ 
+@@ -252,6 +255,25 @@ namespace dxvk {
+   }
+ 
+ 
++  // The copies cost a submission to the transfer queue in every single frame, and the graphics queue waits for it.
++  // With resizable BAR the CPU reaches all of the video memory, which makes them unnecessary.
++  bool D3D9ConstantBuffer::CanWriteVideoMemory(
++          D3D9DeviceEx*       pDevice) {
++    constexpr VkMemoryPropertyFlags flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
++      | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++
++    auto memory = pDevice->GetDXVKDevice()->adapter()->memoryProperties();
++
++    for (uint32_t i = 0; i < memory.memoryTypeCount; i++) {
++      if ((memory.memoryTypes[i].propertyFlags & flags) == flags
++       && memory.memoryHeaps[memory.memoryTypes[i].heapIndex].size > (1ull << 30))
++        return true;
++    }
++
++    return false;
++  }
++
++
+   bool D3D9ConstantBuffer::DetermineDmaUsage(
+           D3D9DeviceEx*       pDevice,
+           Kind                CbvType) {
+@@ -261,7 +283,8 @@ namespace dxvk {
+     if (option != Tristate::Auto)
+       return option == Tristate::True;
+ 
+-    return dxvkDevice->properties().core.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
++    return dxvkDevice->properties().core.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
++        && !CanWriteVideoMemory(pDevice);
+   }
+ 
+ }
+diff --git a/src/d3d9/d3d9_constant_buffer.h b/src/d3d9/d3d9_constant_buffer.h
+index 07a5ac1..3a1688e 100644
+--- a/src/d3d9/d3d9_constant_buffer.h
++++ b/src/d3d9/d3d9_constant_buffer.h
+@@ -122,6 +122,9 @@ namespace dxvk {
+     static VkMemoryPropertyFlags DetermineMemoryType(
+             Kind                CbvType);
+ 
++    static bool CanWriteVideoMemory(
++            D3D9DeviceEx*       pDevice);
++
+     static bool DetermineDmaUsage(
+             D3D9DeviceEx*       pDevice,
+             Kind                CbvType);
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 31c1164..cb619ee 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -953,6 +953,11 @@ namespace dxvk {
+       // multiple resources of the type we're tying to allocate.
+       VkDeviceSize desiredSize = selectedPool.nextChunkSize;
+ 
++      // Windows clears new video memory before it hands it out, and the GPU does nothing
++      // else meanwhile: 6 to 9 ms for 256 MiB. Get the memory for textures in small steps.
++      if (&selectedPool == &type.devicePool)
++        desiredSize = std::min(desiredSize, DxvkMemoryPool::MaxChunkSizeForSmallResources);
++
+       while (desiredSize < size * minResourcesPerChunk)
+         desiredSize *= 2u;
+ 
+@@ -1866,7 +1871,11 @@ namespace dxvk {
+       // Free the chunk if it is smaller than the current chunk size of
+       // the pool, since it is unlikely to be useful for future allocations.
+       // Also free if the pending allocation would exceed the heap budget.
+-      bool shouldFree = (chunk.memory.size < pool.nextChunkSize && allocationSize)
++      VkDeviceSize usefulSize = &pool == &type.devicePool
++        ? std::min(pool.nextChunkSize, DxvkMemoryPool::MaxChunkSizeForSmallResources)
++        : pool.nextChunkSize;
++
++      bool shouldFree = (chunk.memory.size < usefulSize && allocationSize)
+         || allocationSize + heapAllocated > heapBudget
+         || allocationSize > heapBudget;
+ 
+diff --git a/src/dxvk/dxvk_memory.h b/src/dxvk/dxvk_memory.h
+index a71a77f..6c8659b 100644
+--- a/src/dxvk/dxvk_memory.h
++++ b/src/dxvk/dxvk_memory.h
+@@ -156,6 +156,7 @@ namespace dxvk {
+   struct DxvkMemoryPool {
+     constexpr static VkDeviceSize MaxChunkSize = DxvkPageAllocator::MaxChunkSize;
+     constexpr static VkDeviceSize MinChunkSize = MaxChunkSize / 64u;
++    constexpr static VkDeviceSize MaxChunkSizeForSmallResources = 32ull << 20;
+ 
+     /// Backing storage for allocated memory chunks
+     std::vector<DxvkMemoryChunk> chunks;

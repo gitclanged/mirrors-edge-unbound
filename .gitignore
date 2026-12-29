@@ -1,0 +1,7 @@
+build*/
+*.log
+*.lib
+*.exp
+*.obj
+tools/cards/examples-out/
+__pycache__/

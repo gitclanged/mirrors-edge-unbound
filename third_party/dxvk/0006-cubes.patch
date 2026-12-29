@@ -1,0 +1,87 @@
+From 031073f9e957d1fc8ca104b5ceb0bef089c9e761 Mon Sep 17 00:00:00 2001
+Date: Mon, 28 Dec 2026 03:43:34 -0700
+Subject: [PATCH] [d3d9] Do not filter cube textures anisotropically in
+ Mirror's Edge
+
+The Windows driver offers only linear filtering for cubes and ignores the game's request. With 16x the finest picture
+of the chrome cube was read on curved pipes, which made them far too shiny.
+
+---
+ src/d3d9/d3d9_adapter.cpp  | 3 +++
+ src/d3d9/d3d9_device.cpp   | 3 ++-
+ src/d3d9/d3d9_options.cpp  | 1 +
+ src/d3d9/d3d9_options.h    | 3 +++
+ src/util/config/config.cpp | 6 ++++++
+ 5 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/src/d3d9/d3d9_adapter.cpp b/src/d3d9/d3d9_adapter.cpp
+index 2332e6d..1a57bc5 100644
+--- a/src/d3d9/d3d9_adapter.cpp
++++ b/src/d3d9/d3d9_adapter.cpp
+@@ -582,6 +582,9 @@ namespace dxvk {
+                                  /* | D3DPTFILTERCAPS_MAGFGAUSSIANQUAD */;
+     // Cube Texture Filter Caps
+     pCaps->CubeTextureFilterCaps    = pCaps->TextureFilterCaps;
++    if (!options.anisotropicCubes)
++      pCaps->CubeTextureFilterCaps &= ~(D3DPTFILTERCAPS_MINFANISOTROPIC | D3DPTFILTERCAPS_MAGFANISOTROPIC);
++
+     // Volume Texture Filter Caps
+     pCaps->VolumeTextureFilterCaps  = pCaps->TextureFilterCaps;
+     // Texture Address Caps
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 66c3197..379efbf 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -7537,7 +7537,8 @@ namespace dxvk {
+         if (m_d3d9Options.samplerAnisotropy != -1 && cState.minFilter > D3DTEXF_POINT)
+           anisotropy = m_d3d9Options.samplerAnisotropy;
+ 
+-        key.setAniso(anisotropy);
++        if (!cIsCube || m_d3d9Options.anisotropicCubes)
++          key.setAniso(anisotropy);
+ 
+         float lodBias = cState.mipLodBias;
+         lodBias += m_d3d9Options.samplerLodBias;
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index ba5e03a..6c0e91a 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -73,6 +73,7 @@ namespace dxvk {
+     this->allowDirectBufferMapping      = config.getOption<bool>        ("d3d9.allowDirectBufferMapping",      true);
+     this->forceDrawTimeBufferUpload     = config.getOption<bool>        ("d3d9.forceDrawTimeBufferUpload",     false);
+     this->ignoreDefaultBufferLockRange  = config.getOption<bool>        ("d3d9.ignoreDefaultBufferLockRange",  false);
++    this->anisotropicCubes              = config.getOption<bool>        ("d3d9.anisotropicCubes",              true);
+     this->seamlessCubes                 = config.getOption<bool>        ("d3d9.seamlessCubes",                 false);
+     this->textureMemory                 = config.getOption<int32_t>     ("d3d9.textureMemory",                 100) << 20;
+     this->uploadAhead                   = config.getOption<int32_t>     ("d3d9.uploadAhead",                   10);
+diff --git a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+index 520edf3..bd25f5c 100644
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -145,6 +145,9 @@ namespace dxvk {
+     /// Used for games that pass incorrect values.
+     bool ignoreDefaultBufferLockRange;
+ 
++    /// Allow anisotropic filtering of cube textures
++    bool anisotropicCubes;
++
+     /// Don't use non seamless cube maps
+     bool seamlessCubes;
+ 
+diff --git a/src/util/config/config.cpp b/src/util/config/config.cpp
+index 2dbda63..3cec28a 100644
+--- a/src/util/config/config.cpp
++++ b/src/util/config/config.cpp
+@@ -1025,6 +1025,12 @@ namespace dxvk {
+     { R"(\\(AH3LM|AALib)\.exe$)", {{
+       { "d3d9.maxFrameRate",                 "-60" },
+     }} },
++    /* Mirror's Edge requests anisotropic filtering even when
++     * the native driver only supports linear cube filtering.
++     * This selects overly fine mips on curved chrome surfaces. */
++    { R"(\\MirrorsEdge\.exe$)", {{
++      { "d3d9.anisotropicCubes",           "False" },
++    }} },
+     /* May Payne 3 - Visual issues on drivers     *
+      * such as ANV (and amdvlk when set to True)  */
+     { R"(\\MaxPayne3\.exe$)", {{

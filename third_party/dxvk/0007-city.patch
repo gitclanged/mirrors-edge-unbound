@@ -1,0 +1,3114 @@
+From 78b122d18a5bed0015290cb00dab589a9d1d04f9 Mon Sep 17 00:00:00 2001
+Date: Mon, 28 Dec 2026 06:16:02 -0700
+Subject: [PATCH] [d3d9] City pass: the glass of all buildings mirrors the
+ static city
+
+Reached through IUbCity on the device, off until the mod asks for it.
+
+---
+ src/d3d9/d3d9_city.cpp                 | 1640 ++++++++++++++++++++++++
+ src/d3d9/d3d9_city.h                   |  217 ++++
+ src/d3d9/d3d9_city_api.h               |  215 ++++
+ src/d3d9/d3d9_device.cpp               |   11 +
+ src/d3d9/d3d9_device.h                 |    5 +
+ src/d3d9/meson.build                   |    6 +
+ src/d3d9/shaders/d3d9_city_calm.comp   |  388 ++++++
+ src/d3d9/shaders/d3d9_city_common.glsl |   63 +
+ src/d3d9/shaders/d3d9_city_glass.vert  |   15 +
+ src/d3d9/shaders/d3d9_city_plane.frag  |   21 +
+ src/d3d9/shaders/d3d9_city_rays.comp   |  361 ++++++
+ src/d3d9/shaders/d3d9_city_solid.vert  |    7 +
+ src/d3d9/shaders/d3d9_city_vertex.glsl |    8 +
+ 13 files changed, 2957 insertions(+)
+ create mode 100644 src/d3d9/d3d9_city.cpp
+ create mode 100644 src/d3d9/d3d9_city.h
+ create mode 100644 src/d3d9/d3d9_city_api.h
+ create mode 100644 src/d3d9/shaders/d3d9_city_calm.comp
+ create mode 100644 src/d3d9/shaders/d3d9_city_common.glsl
+ create mode 100644 src/d3d9/shaders/d3d9_city_glass.vert
+ create mode 100644 src/d3d9/shaders/d3d9_city_plane.frag
+ create mode 100644 src/d3d9/shaders/d3d9_city_rays.comp
+ create mode 100644 src/d3d9/shaders/d3d9_city_solid.vert
+ create mode 100644 src/d3d9/shaders/d3d9_city_vertex.glsl
+
+diff --git a/src/d3d9/d3d9_city.cpp b/src/d3d9/d3d9_city.cpp
+new file mode 100644
+index 0000000..7eb3f22
+--- /dev/null
++++ b/src/d3d9/d3d9_city.cpp
+@@ -0,0 +1,1640 @@
++#include "d3d9_city.h"
++#include "d3d9_device.h"
++#include "d3d9_texture.h"
++
++#include <queue>
++
++#include <d3d9_city_glass.h>
++#include <d3d9_city_solid.h>
++#include <d3d9_city_rays.h>
++#include <d3d9_city_calm.h>
++
++// Vertex and fragment shader share a base name, so the generated names clash
++// and the fragment shader has a file of its own.
++#include <d3d9_city_plane.h>
++
++namespace dxvk {
++
++  static constexpr uint32_t MaxClasses = UbCityMaxClasses;
++
++  // First part of the table buffer, followed by the materials
++  struct D3D9CityTables {
++    UbCityEnvironment environment;
++    uint32_t pad[12];
++  };
++
++  static_assert(sizeof(UbCityEnvironment) == 144u && sizeof(D3D9CityTables) == 192u && sizeof(UbCityMaterial) == 48u);
++  static_assert(sizeof(UbCityNode) == 128u && sizeof(UbCityTriangle) == 48u && sizeof(UbCityShade) == 48u);
++
++  struct D3D9CityDrawArgs {
++    float viewProjection[16];
++    VkDeviceAddress corners;
++    VkDeviceAddress points;
++    uint32_t samplerMask, flags;
++  };
++
++  struct D3D9CityRayArgs {
++    VkDeviceAddress nodes, triangles, shades, planes, tables;
++    float eye[3], cone;
++    float forward[3];
++    uint32_t flags;
++    float right[3], fadeStart;
++    float up[3], fadeEnd;
++    uint32_t rays[2];
++    uint32_t size[2];
++    uint32_t samplerRepeat, samplerClamp;
++    float shift[2];
++    uint32_t nodeCount, triangleCount;
++  };
++
++  struct D3D9CityCalmArgs {
++    VkDeviceAddress planes;
++    float eye[3], cone;
++    float forward[3];
++    uint32_t flags;
++    float right[3], fadeStart;
++    float up[3], fadeEnd;
++    float eyeBefore[3], history;
++    float rowX[3], rowY[3], rowW[3];
++    uint32_t rays[2];
++    uint32_t size[2];
++    float shift[2];
++    uint32_t samplerClamp, samplerPoint;
++  };
++
++  // The four rows of the camera without the way to the eye, see camera() in the shaders:
++  // right and up have the length of the tangent of half the opening angle.
++  struct D3D9CityRows {
++    float x[3], y[3], w[3], rr;
++
++    explicit D3D9CityRows(const UbCityView& view) {
++      rr = 0.0f;
++      float uu = 0.0f;
++
++      for (uint32_t i = 0; i < 3; i++) {
++        rr += view.right[i] * view.right[i];
++        uu += view.up[i] * view.up[i];
++      }
++
++      for (uint32_t i = 0; i < 3; i++) {
++        x[i] = view.right[i] / rr;
++        y[i] = -view.up[i] / uu;
++        w[i] = view.forward[i];
++      }
++    }
++  };
++
++  static constexpr std::array<uint32_t, UbCityStreamCount> StreamStrides = {
++    sizeof(UbCityNode), sizeof(UbCityTriangle), sizeof(UbCityShade), sizeof(UbCityPlane),
++    sizeof(UbCityGlassVertex), sizeof(uint32_t), 12u, sizeof(uint32_t),
++  };
++
++  static double cityNow() {
++    LARGE_INTEGER t, f;
++    QueryPerformanceCounter(&t);
++    QueryPerformanceFrequency(&f);
++    return double(t.QuadPart) * 1000.0 / double(f.QuadPart);
++  }
++
++
++  ///////////////////////////////////////////////////// command thread
++
++  D3D9CityPass::D3D9CityPass(const Rc<DxvkDevice>& device)
++  : m_device(device) {
++    createPipelines();
++
++    DxvkSamplerKey info;
++    info.setFilter(VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR);
++    info.setLodRange(0.0f, 16.0f, 0.0f);
++    info.setAddressModes(
++      VK_SAMPLER_ADDRESS_MODE_REPEAT,
++      VK_SAMPLER_ADDRESS_MODE_REPEAT,
++      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
++    info.setReduction(VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE);
++    m_repeat = m_device->createSampler(info);
++
++    info.setAddressModes(
++      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
++      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
++    m_clamp = m_device->createSampler(info);
++
++    info.setFilter(VK_FILTER_NEAREST, VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++    m_point = m_device->createSampler(info);
++
++    info.setFilter(VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++    info.setAddressModes(
++      VK_SAMPLER_ADDRESS_MODE_REPEAT,
++      VK_SAMPLER_ADDRESS_MODE_REPEAT,
++      VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
++    m_mask = m_device->createSampler(info);
++
++    auto vk = m_device->vkd();
++    VkQueryPoolCreateInfo queryInfo = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
++    queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
++    queryInfo.queryCount = Slots * Stamps;
++
++    if (vk->vkCreateQueryPool(vk->device(), &queryInfo, nullptr, &m_queries))
++      m_queries = VK_NULL_HANDLE;
++  }
++
++
++  D3D9CityPass::~D3D9CityPass() {
++    auto vk = m_device->vkd();
++
++    for (auto p : { m_glass, m_solid, m_rays, m_calm })
++      vk->vkDestroyPipeline(vk->device(), p, nullptr);
++
++    vk->vkDestroyQueryPool(vk->device(), m_queries, nullptr);
++  }
++
++
++  void D3D9CityPass::createPipelines() {
++    static const std::array<DxvkDescriptorSetLayoutBinding, 1> drawBindings = {{
++      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_FRAGMENT_BIT },
++    }};
++
++    m_drawLayout = m_device->createBuiltInPipelineLayout(DxvkPipelineLayoutFlag::UsesSamplerHeap,
++      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(D3D9CityDrawArgs),
++      drawBindings.size(), drawBindings.data());
++
++    static const std::array<DxvkDescriptorSetLayoutBinding, 4> rayBindings = {{
++      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u,         VK_SHADER_STAGE_COMPUTE_BIT },
++      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,         VK_SHADER_STAGE_COMPUTE_BIT },
++      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u,         VK_SHADER_STAGE_COMPUTE_BIT },
++      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, MaxClasses, VK_SHADER_STAGE_COMPUTE_BIT },
++    }};
++
++    m_rayLayout = m_device->createBuiltInPipelineLayout(DxvkPipelineLayoutFlag::UsesSamplerHeap,
++      VK_SHADER_STAGE_COMPUTE_BIT, sizeof(D3D9CityRayArgs), rayBindings.size(), rayBindings.data());
++
++    static const std::array<DxvkDescriptorSetLayoutBinding, 7> calmBindings = {{
++      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT },
++    }};
++
++    m_calmLayout = m_device->createBuiltInPipelineLayout(DxvkPipelineLayoutFlag::UsesSamplerHeap,
++      VK_SHADER_STAGE_COMPUTE_BIT, sizeof(D3D9CityCalmArgs), calmBindings.size(), calmBindings.data());
++
++    // Far is 0, near is 1
++    VkPipelineDepthStencilStateCreateInfo dsState = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
++    dsState.depthTestEnable = VK_TRUE;
++    dsState.depthWriteEnable = VK_TRUE;
++    dsState.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
++
++    util::DxvkBuiltInGraphicsState state = { };
++    // Everything that is not glass only hides it: no fragment shader, no colour
++    VkPipelineColorBlendAttachmentState noColour = { };
++    state.vs = util::DxvkBuiltInShaderStage(d3d9_city_solid, nullptr);
++    state.colorFormats[0] = VK_FORMAT_R32_UINT;
++    state.cbAttachment = &noColour;
++
++    VkPipelineRasterizationStateCreateInfo sides = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
++    sides.cullMode = VK_CULL_MODE_BACK_BIT;
++    sides.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
++    sides.polygonMode = VK_POLYGON_MODE_FILL;
++    sides.depthClampEnable = VK_TRUE;
++    sides.lineWidth = 1.0f;
++    state.rsState = &sides;
++    state.depthFormat = VK_FORMAT_D32_SFLOAT;
++    state.dsState = &dsState;
++    m_solid = m_device->createBuiltInGraphicsPipeline(m_drawLayout, state);
++
++    state.vs = util::DxvkBuiltInShaderStage(d3d9_city_glass, nullptr);
++    state.fs = util::DxvkBuiltInShaderStage(d3d9_city_plane, nullptr);
++    state.cbAttachment = nullptr;
++    state.rsState = nullptr;
++    m_glass = m_device->createBuiltInGraphicsPipeline(m_drawLayout, state);
++
++    m_rays = m_device->createBuiltInComputePipeline(m_rayLayout, util::DxvkBuiltInShaderStage(d3d9_city_rays, nullptr));
++    m_calm = m_device->createBuiltInComputePipeline(m_calmLayout, util::DxvkBuiltInShaderStage(d3d9_city_calm, nullptr));
++  }
++
++
++  D3D9CityPass::Image D3D9CityPass::createImage(
++          DxvkContext*          ctx,
++          VkFormat              format,
++          VkExtent2D            size,
++          VkImageUsageFlags     usage,
++    const char*                 name) {
++    const bool depth = format == VK_FORMAT_D32_SFLOAT;
++
++    DxvkImageCreateInfo info = { };
++    info.type = VK_IMAGE_TYPE_2D;
++    info.format = format;
++    info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
++    info.extent = { size.width, size.height, 1u };
++    info.numLayers = 1u;
++    info.mipLevels = 1u;
++    // the renderer may move images to another place in memory, that needs both kinds of copies
++    info.usage = usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++    info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
++    info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
++    info.tiling = VK_IMAGE_TILING_OPTIMAL;
++    info.layout = VK_IMAGE_LAYOUT_GENERAL;
++    info.debugName = name;
++
++    if (depth) {
++      info.stages |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
++      info.access |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
++    } else if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
++      info.stages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
++      info.access |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
++    }
++
++    Image result;
++    result.image = m_device->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++    ctx->initImage(result.image, VK_IMAGE_LAYOUT_UNDEFINED);
++
++    DxvkImageViewKey view = { };
++    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    view.format = format;
++    view.aspects = depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
++    view.mipCount = 1u;
++    view.layerCount = 1u;
++    view.layout = VK_IMAGE_LAYOUT_GENERAL;
++
++    auto create = [&] (VkImageUsageFlags bit) -> Rc<DxvkImageView> {
++      if (!(usage & bit))
++        return nullptr;
++      view.usage = bit;
++      return result.image->createView(view);
++    };
++
++    result.sampled = create(VK_IMAGE_USAGE_SAMPLED_BIT);
++    result.storage = create(VK_IMAGE_USAGE_STORAGE_BIT);
++    result.attachment = create(depth
++      ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
++      : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
++
++    m_memory += result.image->getMemoryInfo().size;
++    return result;
++  }
++
++
++  void D3D9CityPass::ensureImages(DxvkContext* ctx, VkExtent2D size, VkExtent2D rays) {
++    auto fits = [] (const Image& i, VkExtent2D e) {
++      return i.image && i.image->info().extent.width == e.width && i.image->info().extent.height == e.height;
++    };
++
++    auto drop = [this] (Image& i) {
++      if (i.image)
++        m_memory -= i.image->getMemoryInfo().size;
++      i = Image();
++    };
++
++    if (!fits(m_depth, size)) {
++      m_hasBefore = false;
++      drop(m_depth);
++      m_depth = createImage(ctx, VK_FORMAT_D32_SFLOAT, size,
++        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, "City depth");
++
++      drop(m_planes);
++      m_planes = createImage(ctx, VK_FORMAT_R32_UINT, size,
++        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "City planes");
++
++      for (uint32_t i = 0; i < 2; i++) {
++        drop(m_marks[i]);
++        drop(m_results[i]);
++        m_marks[i] = createImage(ctx, VK_FORMAT_R32_UINT, size,
++          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "City marks");
++        m_results[i] = createImage(ctx, VK_FORMAT_R16G16B16A16_SFLOAT, size,
++          VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "City result");
++      }
++    }
++
++    if (!fits(m_rayImage, rays)) {
++      drop(m_rayImage);
++      m_rayImage = createImage(ctx, VK_FORMAT_R32G32_UINT, rays,
++        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, "City rays");
++    }
++  }
++
++
++  void D3D9CityPass::barrier(
++    const Rc<DxvkCommandList>&  cmd,
++          VkPipelineStageFlags2 srcStages,
++          VkAccessFlags2        srcAccess,
++          VkPipelineStageFlags2 dstStages,
++          VkAccessFlags2        dstAccess) {
++    VkMemoryBarrier2 memory = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
++    memory.srcStageMask = srcStages;
++    memory.srcAccessMask = srcAccess;
++    memory.dstStageMask = dstStages;
++    memory.dstAccessMask = dstAccess;
++
++    VkDependencyInfo info = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
++    info.memoryBarrierCount = 1u;
++    info.pMemoryBarriers = &memory;
++    cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &info);
++  }
++
++
++  void D3D9CityPass::stamp(const Rc<DxvkCommandList>& cmd, uint32_t index) {
++    if (m_queries && m_measure.load())
++      cmd->cmdWriteTimestamp(DxvkCmdBuffer::ExecBuffer,
++        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, m_queries, m_slot * Stamps + index);
++  }
++
++
++  void D3D9CityPass::readStamps() {
++    // The slot is used again now, its picture is long finished
++    if (!(m_used & (1u << m_slot)))
++      return;
++
++    auto vk = m_device->vkd();
++    std::array<uint64_t, Stamps> t = { };
++
++    if (vk->vkGetQueryPoolResults(vk->device(), m_queries, m_slot * Stamps, Stamps,
++        sizeof(t), t.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT))
++      return;
++
++    double tick = m_device->properties().core.properties.limits.timestampPeriod * 1.0e-6;
++    std::lock_guard lock(m_timesMutex);
++    m_times.draw = float(double(t[1] - t[0]) * tick);
++    m_times.rays = float(double(t[2] - t[1]) * tick);
++    m_times.enlarge = float(double(t[3] - t[2]) * tick);
++    m_times.whole = float(double(t[4] - t[0]) * tick);
++    m_times.pictures += 1u;
++  }
++
++
++  void D3D9CityPass::getTimes(UbCityTimes& times, bool measure) {
++    if (measure)
++      m_measure = true;
++    std::lock_guard lock(m_timesMutex);
++    times = m_times;
++  }
++
++
++  void D3D9CityPass::render(
++          DxvkContext*          ctx,
++    const Rc<D3D9CityState>&    state,
++    const Rc<DxvkImage>&        target,
++    const UbCityView&           view) {
++    double start = cityNow();
++
++    VkExtent2D size = { target->info().extent.width, target->info().extent.height };
++    VkExtent2D rays = { std::clamp(view.raysWidth, 8u, size.width), std::clamp(view.raysHeight, 8u, size.height) };
++    ensureImages(ctx, size, rays);
++
++    // Written here in the general layout, given back in the one the game's shaders read it in
++    DxvkImageUsageInfo usage = { };
++    usage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
++    usage.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++    usage.access = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
++
++    if (!ctx->ensureImageCompatibility(target, usage))
++      return;
++
++    ctx->transformImage(target, target->getAvailableSubresources(),
++      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
++
++    for (const auto& c : state->classes) {
++      ctx->transformImage(c->image(), c->image()->getAvailableSubresources(),
++        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
++    }
++
++    DxvkImageViewKey targetKey = { };
++    targetKey.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    targetKey.usage = VK_IMAGE_USAGE_STORAGE_BIT;
++    targetKey.format = target->info().format;
++    targetKey.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
++    targetKey.mipCount = 1u;
++    targetKey.layerCount = 1u;
++    targetKey.layout = VK_IMAGE_LAYOUT_GENERAL;
++    auto targetView = target->createView(targetKey);
++
++    Rc<DxvkCommandList> cmd = ctx->beginExternalRendering();
++
++    if (m_queries && m_measure.load()) {
++      readStamps();
++      cmd->cmdResetQueryPool(DxvkCmdBuffer::ExecBuffer, m_queries, m_slot * Stamps, Stamps);
++      m_used |= 1u << m_slot;
++    }
++
++    stamp(cmd, 0u);
++
++    // 1. Which flat piece of glass is in which pixel
++    VkRenderingAttachmentInfo colour = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
++    colour.imageView = m_planes.attachment->handle();
++    colour.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++    colour.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++    colour.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++
++    VkRenderingAttachmentInfo depth = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
++    depth.imageView = m_depth.attachment->handle();
++    depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
++    depth.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
++    depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
++
++    VkRenderingInfo rendering = { VK_STRUCTURE_TYPE_RENDERING_INFO };
++    rendering.renderArea.extent = size;
++    rendering.layerCount = 1u;
++    rendering.pDepthAttachment = &depth;
++
++    VkViewport viewport = { 0.0f, 0.0f, float(size.width), float(size.height), 0.0f, 1.0f };
++    VkRect2D scissor = { { 0, 0 }, size };
++
++    D3D9CityRows rows(view);
++    D3D9CityDrawArgs draw = { };
++    float move[3] = { };
++
++    for (uint32_t i = 0; i < 3; i++) {
++      draw.viewProjection[4 * i + 0] = rows.x[i];
++      draw.viewProjection[4 * i + 1] = rows.y[i];
++      draw.viewProjection[4 * i + 3] = rows.w[i];
++      move[0] -= rows.x[i] * view.eye[i];
++      move[1] -= rows.y[i] * view.eye[i];
++      move[2] -= rows.w[i] * view.eye[i];
++    }
++
++    constexpr float Near = 4.0f;
++    draw.viewProjection[12] = move[0];
++    draw.viewProjection[13] = move[1];
++    draw.viewProjection[14] = Near;
++    draw.viewProjection[15] = move[2];
++    draw.corners = state->buffers[UbCityGlassVertices]->getSliceInfo().gpuAddress;
++    draw.points = state->buffers[UbCitySolidVertices]->getSliceInfo().gpuAddress;
++    draw.samplerMask = m_mask->getDescriptor().samplerIndex;
++    draw.flags = view.flags;
++
++    DxvkDescriptorWrite masks = { };
++    masks.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++
++    if (state->masks)
++      masks.descriptor = state->masks->getDescriptor();
++
++    // Leave out what is not in view: whole level parts first, then groups of things.
++    // Planes of the view: left, right, bottom, top, behind the eye
++    float planes[5][4];
++
++    for (uint32_t k = 0; k < 4; k++) {
++      float x = draw.viewProjection[4 * k + 0], y = draw.viewProjection[4 * k + 1], w = draw.viewProjection[4 * k + 3];
++      planes[0][k] = w + x;
++      planes[1][k] = w - x;
++      planes[2][k] = w + y;
++      planes[3][k] = w - y;
++      planes[4][k] = w;
++    }
++
++    auto visible = [&planes] (const float* lo, const float* hi) {
++      for (const auto& p : planes) {
++        float most = p[3]
++          + p[0] * (p[0] > 0.0f ? hi[0] : lo[0])
++          + p[1] * (p[1] > 0.0f ? hi[1] : lo[1])
++          + p[2] * (p[2] > 0.0f ? hi[2] : lo[2]);
++
++        if (most < 0.0f)
++          return false;
++      }
++
++      return true;
++    };
++
++    std::array<std::vector<VkDrawIndexedIndirectCommand>, 2>& draws = m_draws;
++    draws[0].clear();
++    draws[1].clear();
++
++    for (const auto& p : state->parts) {
++      if (!visible(p.lo, p.hi))
++        continue;
++
++      for (const auto& c : p.chunks) {
++        if (!visible(c.lo, c.hi))
++          continue;
++
++        auto& list = draws[c.glass ? 1u : 0u];
++        uint32_t first = (c.glass ? p.glassFirst : p.solidFirst) + c.firstIndex;
++        int32_t base = c.glass ? p.glassBase : p.solidBase;
++
++        // one call for neighbours in the index list
++        if (!list.empty() && list.back().vertexOffset == base && list.back().firstIndex + list.back().indexCount == first)
++          list.back().indexCount += c.indexCount;
++        else
++          list.push_back({ c.indexCount, 1u, first, base, 0u });
++      }
++    }
++
++    auto drawAll = [&] (bool glass) {
++      auto indices = state->buffers[glass ? UbCityGlassIndices : UbCitySolidIndices]->getSliceInfo();
++
++      cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, glass ? m_glass : m_solid);
++      cmd->bindResources(DxvkCmdBuffer::ExecBuffer, m_drawLayout, 1u, &masks, sizeof(draw), &draw);
++      cmd->cmdSetViewport(1u, &viewport);
++      cmd->cmdSetScissor(1u, &scissor);
++      cmd->cmdBindIndexBuffer2(indices.buffer, indices.offset, indices.size, VK_INDEX_TYPE_UINT32);
++
++      for (const auto& d : draws[glass ? 1u : 0u])
++        cmd->cmdDrawIndexed(d.indexCount, 1u, d.firstIndex, d.vertexOffset, 0u);
++    };
++
++    // Everything that can hide glass first, only depth: the card does that much faster
++    rendering.colorAttachmentCount = 1u;
++    rendering.pColorAttachments = &colour;
++    // the images were last used by the rays of the picture before
++    barrier(cmd,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
++        | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
++      VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
++        | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
++
++    cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &rendering);
++    drawAll(false);
++    drawAll(true);
++    cmd->cmdEndRendering(DxvkCmdBuffer::ExecBuffer);
++
++    barrier(cmd,
++      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
++      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
++
++    stamp(cmd, 1u);
++
++    // 2. The rays
++    // Test pictures without history and with a ray for every pixel go straight to the target
++    const bool direct = (view.flags & UbCityNoHistory) && rays.width == size.width && rays.height == size.height
++      && target->info().format == VK_FORMAT_R16G16B16A16_SFLOAT;
++    const bool history = !(view.flags & (UbCityNoHistory | UbCityRawPrimary | UbCityShowWork));
++
++    // Every picture shifts its rays a little (an even spread, sixteen in a row)
++    float shift[2] = { };
++
++    if (history) {
++      uint32_t n = m_picture++ % 16u + 1u;
++      shift[0] = std::fmod(0.5f + float(n) * 0.7548777f, 1.0f) - 0.5f;
++      shift[1] = std::fmod(0.5f + float(n) * 0.5698403f, 1.0f) - 0.5f;
++    }
++
++    D3D9CityRayArgs args = { };
++    args.nodes = state->buffers[UbCityNodes]->getSliceInfo().gpuAddress;
++    args.triangles = state->buffers[UbCityTriangles]->getSliceInfo().gpuAddress;
++    args.shades = state->buffers[UbCityShades]->getSliceInfo().gpuAddress;
++    args.planes = state->buffers[UbCityPlanes]->getSliceInfo().gpuAddress;
++    args.tables = state->tables->getSliceInfo().gpuAddress;
++
++    for (uint32_t i = 0; i < 3; i++) {
++      args.eye[i] = view.eye[i];
++      args.forward[i] = view.forward[i];
++      args.right[i] = view.right[i];
++      args.up[i] = view.up[i];
++    }
++
++    // Width of a ray for each unit of its way: of a pixel of the big picture when many
++    // pictures add up to it, of the distance between two rays otherwise
++    args.cone = 2.0f * std::sqrt(rows.rr) / float(history ? size.width : rays.width);
++    args.flags = view.flags | (direct ? 1u << 31u : 0u);
++    args.shift[0] = shift[0];
++    args.shift[1] = shift[1];
++    args.fadeStart = view.fadeStart;
++    args.fadeEnd = view.fadeEnd;
++    args.rays[0] = rays.width;
++    args.rays[1] = rays.height;
++    args.size[0] = size.width;
++    args.size[1] = size.height;
++    args.nodeCount = uint32_t(state->buffers[UbCityNodes]->info().size / sizeof(UbCityNode));
++    args.triangleCount = uint32_t(state->buffers[UbCityTriangles]->info().size / sizeof(UbCityTriangle));
++    args.samplerRepeat = m_repeat->getDescriptor().samplerIndex;
++    args.samplerClamp = m_clamp->getDescriptor().samplerIndex;
++
++    std::array<DxvkDescriptorWrite, 3u + MaxClasses> descriptors = { };
++    descriptors[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++    descriptors[0].descriptor = m_planes.sampled->getDescriptor();
++    descriptors[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++    descriptors[1].descriptor = direct ? targetView->getDescriptor() : m_results[m_now].storage->getDescriptor();
++    descriptors[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++    descriptors[2].descriptor = m_rayImage.storage->getDescriptor();
++
++    for (uint32_t i = 0; i < MaxClasses; i++) {
++      descriptors[3u + i].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++
++      if (i < state->classes.size())
++        descriptors[3u + i].descriptor = state->classes[i]->getDescriptor();
++    }
++
++    if (direct) {
++      // the shader leaves out everything that is not glass
++      VkClearColorValue zero = { };
++      auto range = target->getAvailableSubresources();
++      cmd->cmdClearColorImage(DxvkCmdBuffer::ExecBuffer, target->handle(), VK_IMAGE_LAYOUT_GENERAL, &zero, 1u, &range);
++      barrier(cmd,
++        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
++        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT);
++    }
++
++    cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_rays);
++    cmd->bindResources(DxvkCmdBuffer::ExecBuffer, m_rayLayout,
++      descriptors.size(), descriptors.data(), sizeof(args), &args);
++    cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, (rays.width + 7u) / 8u, (rays.height + 7u) / 8u, 1u);
++
++    // 3. Up to the size of the screen
++    if (!direct) {
++      barrier(cmd,
++        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
++        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
++      stamp(cmd, 2u);
++
++      const uint32_t before = m_now ^ 1u;
++      const std::array<const DxvkDescriptor*, 7u> images = {
++        m_planes.sampled->getDescriptor(),
++        m_marks[before].sampled->getDescriptor(),
++        m_rayImage.sampled->getDescriptor(),
++        m_results[before].sampled->getDescriptor(),
++        m_results[m_now].storage->getDescriptor(),
++        targetView->getDescriptor(),
++        m_marks[m_now].storage->getDescriptor(),
++      };
++
++      std::array<DxvkDescriptorWrite, 7u> writes = { };
++
++      for (uint32_t i = 0; i < writes.size(); i++) {
++        writes[i].descriptorType = i < 4u ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++        writes[i].descriptor = images[i];
++      }
++
++      D3D9CityRows rowsBefore(m_before);
++      D3D9CityCalmArgs calm = { };
++      calm.planes = args.planes;
++      calm.cone = args.cone;
++      calm.flags = args.flags;
++      calm.fadeStart = args.fadeStart;
++      calm.fadeEnd = args.fadeEnd;
++      calm.history = history && m_hasBefore ? 16.0f : 0.0f;
++      calm.samplerClamp = args.samplerClamp;
++      calm.samplerPoint = m_point->getDescriptor().samplerIndex;
++
++      for (uint32_t i = 0; i < 3; i++) {
++        calm.eye[i] = view.eye[i];
++        calm.forward[i] = view.forward[i];
++        calm.right[i] = view.right[i];
++        calm.up[i] = view.up[i];
++        calm.eyeBefore[i] = m_before.eye[i];
++        calm.rowX[i] = rowsBefore.x[i];
++        calm.rowY[i] = rowsBefore.y[i];
++        calm.rowW[i] = rowsBefore.w[i];
++      }
++
++      for (uint32_t i = 0; i < 2; i++) {
++        calm.rays[i] = args.rays[i];
++        calm.size[i] = args.size[i];
++        calm.shift[i] = shift[i];
++      }
++
++      cmd->cmdBindPipeline(DxvkCmdBuffer::ExecBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, m_calm);
++      cmd->bindResources(DxvkCmdBuffer::ExecBuffer, m_calmLayout,
++        writes.size(), writes.data(), sizeof(calm), &calm);
++      cmd->cmdDispatch(DxvkCmdBuffer::ExecBuffer, (size.width + 7u) / 8u, (size.height + 7u) / 8u, 1u);
++    }
++
++    // The game reads the target in its pixel shaders. New level parts may be
++    // copied into the buffers next, that has to wait for the rays as well.
++    barrier(cmd,
++      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
++      VK_ACCESS_2_SHADER_WRITE_BIT,
++      target->info().stages | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
++      target->info().access | VK_ACCESS_2_TRANSFER_WRITE_BIT);
++
++    if (direct)
++      stamp(cmd, 2u);
++    stamp(cmd, 3u);
++    stamp(cmd, 4u);
++
++    // Keep everything alive and tell the renderer's own bookkeeping about it
++    for (const auto& b : state->buffers)
++      cmd->track(b, DxvkAccess::Read);
++    cmd->track(state->tables, DxvkAccess::Read);
++    for (const auto& c : state->classes)
++      cmd->track(c->image(), DxvkAccess::Read);
++    for (const auto& i : { m_planes.image, m_marks[0].image, m_marks[1].image, m_results[0].image, m_results[1].image, m_depth.image, m_rayImage.image })
++      cmd->track(i, DxvkAccess::Write);
++    cmd->track(target, DxvkAccess::Write);
++    cmd->track(m_repeat);
++    cmd->track(m_clamp);
++    cmd->track(m_point);
++    cmd->track(m_mask);
++    cmd->track(Rc<D3D9CityPass>(this));
++
++    ctx->transformImage(target, target->getAvailableSubresources(),
++      VK_IMAGE_LAYOUT_GENERAL, target->info().layout);
++
++    m_slot = (m_slot + 1u) % Slots;
++
++    if (history) {
++      m_before = view;
++      m_hasBefore = true;
++      m_now ^= 1u;
++    }
++
++    std::lock_guard lock(m_timesMutex);
++    m_times.record = float(cityNow() - start);
++  }
++
++
++  ///////////////////////////////////////////////////// calling thread
++
++  D3D9City::D3D9City(D3D9DeviceEx* device)
++  : m_parent(device) {
++    for (uint32_t i = 0; i < UbCityStreamCount; i++)
++      m_pools[i].stride = StreamStrides[i];
++  }
++
++
++  D3D9City::~D3D9City() {
++    if (m_thread.joinable()) {
++      { std::lock_guard lock(m_mutex);
++        m_stop = true;
++        m_cond.notify_all();
++      }
++      m_thread.join();
++    }
++  }
++
++
++  ULONG STDMETHODCALLTYPE D3D9City::AddRef() {
++    return m_parent->AddRef();
++  }
++
++
++  ULONG STDMETHODCALLTYPE D3D9City::Release() {
++    return m_parent->Release();
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::QueryInterface(REFIID riid, void** ppvObject) {
++    return m_parent->QueryInterface(riid, ppvObject);
++  }
++
++
++  Rc<DxvkBuffer> D3D9City::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const char* name) {
++    DxvkBufferCreateInfo info = { };
++    info.size = size;
++    info.usage = usage | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
++      | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++    info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT
++      | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
++    info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDEX_READ_BIT
++      | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++    info.debugName = name;
++    return m_parent->GetDXVKDevice()->createBuffer(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++  }
++
++
++  void D3D9City::upload(const Rc<DxvkBuffer>& buffer, VkDeviceSize offset, const void* data, VkDeviceSize size) {
++    constexpr VkDeviceSize Piece = 1u << 20u;
++
++    for (VkDeviceSize at = 0u; at < size; at += Piece) {
++      VkDeviceSize bytes = std::min(Piece, size - at);
++      m_parent->ThrottleAllocation();
++      D3D9BufferSlice slice = m_parent->AllocStagingBuffer(bytes);
++      std::memcpy(slice.mapPtr, reinterpret_cast<const char*>(data) + at, size_t(bytes));
++
++      m_parent->EmitCs([
++        cBuffer = buffer,
++        cOffset = offset + at,
++        cSlice  = std::move(slice.slice),
++        cBytes  = bytes
++      ] (DxvkContext* ctx) {
++        ctx->copyBuffer(cBuffer, cOffset, cSlice.buffer(), cSlice.offset(), cBytes);
++      });
++    }
++  }
++
++
++  uint32_t D3D9City::take(uint32_t stream, uint32_t count) {
++    auto& pool = m_pools[stream];
++
++    if (!count)
++      return 0u;
++
++    for (auto i = pool.holes.begin(); i != pool.holes.end(); i++) {
++      if (i->second < count)
++        continue;
++
++      uint32_t first = i->first, left = i->second - count;
++      pool.holes.erase(i);
++
++      if (left)
++        pool.holes.insert({ first + count, left });
++      return first;
++    }
++
++    // No room: a larger buffer with the same content. What is being drawn keeps the old one.
++    uint32_t reserved = stream == UbCityNodes && !pool.capacity ? TopNodes : 0u;
++    uint32_t old = pool.capacity + reserved;
++    uint32_t grow = std::max(count, std::max(old / 4u, 65536u));
++    uint32_t capacity = align(old + grow, 64u);
++
++    bool index = stream == UbCityGlassIndices || stream == UbCitySolidIndices;
++    auto buffer = createBuffer(VkDeviceSize(capacity) * pool.stride,
++      index ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : 0u, "City geometry");
++
++    if (pool.buffer) {
++      m_parent->EmitCs([
++        cSrc = pool.buffer,
++        cDst = buffer,
++        cBytes = VkDeviceSize(pool.capacity) * pool.stride
++      ] (DxvkContext* ctx) {
++        ctx->copyBuffer(cDst, 0u, cSrc, 0u, cBytes);
++      });
++    }
++
++    pool.buffer = std::move(buffer);
++    pool.capacity = capacity;
++    give(stream, old, capacity - old);
++    return take(stream, count);
++  }
++
++
++  void D3D9City::give(uint32_t stream, uint32_t first, uint32_t count) {
++    auto& pool = m_pools[stream];
++
++    if (!count)
++      return;
++
++    auto next = pool.holes.lower_bound(first);
++
++    if (next != pool.holes.end() && next->first == first + count) {
++      count += next->second;
++      next = pool.holes.erase(next);
++    }
++
++    if (next != pool.holes.begin()) {
++      auto prev = std::prev(next);
++
++      if (prev->first + prev->second == first) {
++        prev->second += count;
++        return;
++      }
++    }
++
++    pool.holes.insert({ first, count });
++  }
++
++
++  void D3D9City::freePart(const Part& part) {
++    for (uint32_t i = 0; i < UbCityStreamCount; i++)
++      give(i, part.first[i], part.info.counts[i]);
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::Begin(
++    const UbCityClass*        classes,
++          uint32_t            classCount,
++    const UbCityMaterial*     materials,
++          uint32_t            materialCount,
++    const UbCityEnvironment*  environment) {
++    D3D9DeviceLock lock = m_parent->LockDevice();
++
++    if (!classes || !materials || !environment || !materialCount || classCount > MaxClasses)
++      return D3DERR_INVALIDCALL;
++
++    for (uint32_t i = 0; i < classCount; i++) {
++      if (!classes[i].layers || classes[i].layers > UbCityMaxLayers)
++        return D3DERR_INVALIDCALL;
++    }
++
++    // The pipelines stay when only the chapter changes
++    Rc<D3D9CityPass> pass = std::move(m_pass);
++    Clear();
++
++    try {
++      if (pass) {
++        m_parent->EmitCs([cPass = pass] (DxvkContext* ctx) { cPass->forget(); });
++        m_pass = std::move(pass);
++      } else {
++        m_pass = new D3D9CityPass(m_parent->GetDXVKDevice());
++      }
++
++      for (uint32_t i = 0; i < classCount; i++) {
++        const auto& c = classes[i];
++
++        DxvkImageCreateInfo info = { };
++        info.type = VK_IMAGE_TYPE_2D;
++        info.format = c.format == UbCityBC1 ? VK_FORMAT_BC1_RGBA_SRGB_BLOCK
++                    : c.format == UbCityBC3 ? VK_FORMAT_BC3_SRGB_BLOCK
++                    : c.format == UbCityBC7 ? VK_FORMAT_BC7_SRGB_BLOCK
++                    : c.format == UbCityE5B9G9R9 ? VK_FORMAT_E5B9G9R9_UFLOAT_PACK32
++                    : c.format == UbCityR8 ? VK_FORMAT_R8_UNORM
++                    : VK_FORMAT_R16G16B16A16_SFLOAT;
++        info.sampleCount = VK_SAMPLE_COUNT_1_BIT;
++        info.extent = { c.width, c.height, 1u };
++        info.numLayers = c.layers;
++        info.mipLevels = c.mips;
++        info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++        info.stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
++        info.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
++        info.layout = VK_IMAGE_LAYOUT_GENERAL;
++        info.debugName = "City textures";
++
++        auto image = m_parent->GetDXVKDevice()->createImage(info, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++
++        DxvkImageViewKey view = { };
++        view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
++        view.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++        view.format = info.format;
++        view.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
++        view.mipCount = info.mipLevels;
++        view.layerCount = info.numLayers;
++        view.layout = VK_IMAGE_LAYOUT_GENERAL;
++
++        m_classes.push_back(image);
++        m_classViews.push_back(image->createView(view));
++      }
++
++      D3D9CityTables tables = { };
++      tables.environment = *environment;
++
++      std::vector<char> data(sizeof(tables) + materialCount * sizeof(UbCityMaterial));
++      std::memcpy(data.data(), &tables, sizeof(tables));
++      std::memcpy(data.data() + sizeof(tables), materials, materialCount * sizeof(UbCityMaterial));
++
++      m_tables = createBuffer(data.size(), 0u, "City materials");
++      upload(m_tables, 0u, data.data(), data.size());
++      return D3D_OK;
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      Clear();
++      return D3DERR_OUTOFVIDEOMEMORY;
++    }
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::SetTexture(
++          uint32_t            kind,
++          uint32_t            layer,
++          uint32_t            mip,
++    const void*               data,
++          uint32_t            bytes) {
++    D3D9DeviceLock lock = m_parent->LockDevice();
++
++    if (kind >= m_classes.size() || !data)
++      return D3DERR_INVALIDCALL;
++
++    const auto& image = m_classes[kind];
++
++    if (layer >= image->info().numLayers || mip >= image->info().mipLevels)
++      return D3DERR_INVALIDCALL;
++
++    VkExtent3D extent = image->mipLevelExtent(mip);
++
++    if (bytes != util::computeImageDataSize(image->info().format, extent))
++      return D3DERR_INVALIDCALL;
++
++    m_parent->ThrottleAllocation();
++    D3D9BufferSlice slice = m_parent->AllocStagingBuffer(bytes);
++    std::memcpy(slice.mapPtr, data, bytes);
++
++    m_parent->EmitCs([
++      cImage  = image,
++      cLayers = VkImageSubresourceLayers { VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1u },
++      cExtent = extent,
++      cSlice  = std::move(slice.slice)
++    ] (DxvkContext* ctx) {
++      ctx->copyBufferToImage(cImage, cLayers, VkOffset3D(), cExtent,
++        cSlice.buffer(), cSlice.offset(), 0u, 0u, VK_FORMAT_UNDEFINED);
++    });
++
++    return D3D_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::Reserve(const uint32_t* counts) {
++    D3D9DeviceLock lock = m_parent->LockDevice();
++
++    if (!counts || !m_tables)
++      return D3DERR_INVALIDCALL;
++
++    try {
++      for (uint32_t i = 0; i < UbCityStreamCount; i++) {
++        if (counts[i])
++          give(i, take(i, counts[i]), counts[i]);
++      }
++      return D3D_OK;
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      return D3DERR_OUTOFVIDEOMEMORY;
++    }
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::AddPart(const UbCityPart* part, uint32_t* id) {
++    D3D9DeviceLock lock = m_parent->LockDevice();
++
++    // A triangle and its colour are found with one index
++    if (!part || !id || !m_tables || !part->counts[UbCityNodes] || part->top > part->counts[UbCityNodes]
++     || part->counts[UbCityTriangles] != part->counts[UbCityShades])
++      return D3DERR_INVALIDCALL;
++
++    auto p = std::make_shared<Part>();
++    p->info = *part;
++    p->info.chunks = nullptr;
++    p->chunks.assign(part->chunks, part->chunks + part->chunkCount);
++
++    uint32_t taken = 0u;
++
++    try {
++      for (; taken < UbCityStreamCount; taken++)
++        p->first[taken] = take(taken, part->counts[taken]);
++    } catch (const DxvkError& e) {
++      // All or nothing, or triangles and colours would drift apart
++      while (taken--)
++        give(taken, p->first[taken], part->counts[taken]);
++
++      Logger::err(e.message());
++      return D3DERR_OUTOFVIDEOMEMORY;
++    }
++
++    p->top.resize(part->top);
++    *id = m_nextId++;
++    m_parts.insert({ *id, std::move(p) });
++    return D3D_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::WritePart(
++          uint32_t            id,
++          uint32_t            stream,
++          uint32_t            first,
++          uint32_t            count,
++    const void*               data) {
++    D3D9DeviceLock lock = m_parent->LockDevice();
++    auto entry = m_parts.find(id);
++
++    if (entry == m_parts.end() || entry->second->finished || !data || stream >= UbCityStreamCount
++     || first > entry->second->info.counts[stream] || count > entry->second->info.counts[stream] - first)
++      return D3DERR_INVALIDCALL;
++
++    auto& part = *entry->second;
++    const auto& pool = m_pools[stream];
++    constexpr uint32_t Piece = 16384u;
++
++    for (uint32_t at = 0u; at < count; at += Piece) {
++      uint32_t n = std::min(Piece, count - at);
++      auto src = reinterpret_cast<const char*>(data) + size_t(at) * pool.stride;
++
++      m_parent->ThrottleAllocation();
++      D3D9BufferSlice slice = m_parent->AllocStagingBuffer(VkDeviceSize(n) * pool.stride);
++
++      // Places inside a part become places in the pool
++      if (stream == UbCityNodes) {
++        auto dst = reinterpret_cast<UbCityNode*>(slice.mapPtr);
++        UbCityNode node;
++
++        for (uint32_t i = 0; i < n; i++) {
++          std::memcpy(&node, src + i * sizeof(node), sizeof(node));
++
++          for (uint32_t k = 0; k < 4; k++) {
++            if (node.lo[0][k] <= node.hi[0][k])
++              node.child[k] += part.first[node.child[k] >> UbCityPlaceBits ? UbCityTriangles : UbCityNodes];
++          }
++
++          std::memcpy(&dst[i], &node, sizeof(node));
++
++          if (first + at + i < part.top.size())
++            part.top[first + at + i] = node;
++        }
++      } else if (stream == UbCityGlassVertices) {
++        auto dst = reinterpret_cast<UbCityGlassVertex*>(slice.mapPtr);
++        UbCityGlassVertex vertex;
++
++        for (uint32_t i = 0; i < n; i++) {
++          std::memcpy(&vertex, src + i * sizeof(vertex), sizeof(vertex));
++          vertex.plane += part.first[UbCityPlanes];
++          std::memcpy(&dst[i], &vertex, sizeof(vertex));
++        }
++      } else {
++        std::memcpy(slice.mapPtr, src, size_t(n) * pool.stride);
++      }
++
++      m_parent->EmitCs([
++        cBuffer = pool.buffer,
++        cOffset = VkDeviceSize(part.first[stream] + first + at) * pool.stride,
++        cSlice  = std::move(slice.slice),
++        cBytes  = VkDeviceSize(n) * pool.stride
++      ] (DxvkContext* ctx) {
++        ctx->copyBuffer(cBuffer, cOffset, cSlice.buffer(), cSlice.offset(), cBytes);
++      });
++    }
++
++    return D3D_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::FinishPart(uint32_t id) {
++    D3D9DeviceLock lock = m_parent->LockDevice();
++    auto entry = m_parts.find(id);
++
++    if (entry == m_parts.end() || entry->second->finished)
++      return D3DERR_INVALIDCALL;
++
++    entry->second->finished = true;
++    m_changed = true;
++    startJoin();
++    return D3D_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::RemovePart(uint32_t id) {
++    D3D9DeviceLock lock = m_parent->LockDevice();
++    auto entry = m_parts.find(id);
++
++    if (entry == m_parts.end() || entry->second->removed)
++      return D3DERR_INVALIDCALL;
++
++    if (!entry->second->finished) {
++      // never drawn, but the copies already ordered come first anyway
++      freePart(*entry->second);
++      m_parts.erase(entry);
++      return D3D_OK;
++    }
++
++    // It stays until the first picture with a top that does not contain it
++    entry->second->removed = true;
++    m_changed = true;
++    startJoin();
++    return D3D_OK;
++  }
++
++
++  void D3D9City::startJoin() {
++    if (!m_changed)
++      return;
++
++    std::lock_guard lock(m_mutex);
++
++    if (m_busy)
++      return;
++
++    auto job = std::make_shared<Join>();
++
++    for (const auto& p : m_parts) {
++      if (p.second->finished && !p.second->removed)
++        job->parts.push_back({ p.first, p.second });
++    }
++
++    if (!m_thread.joinable()) {
++      m_thread = dxvk::thread([this] { run(); });
++      m_thread.set_priority(ThreadPriority::Lowest);
++    }
++
++    m_changed = false;
++    m_busy = true;
++    m_job = std::move(job);
++    m_cond.notify_all();
++  }
++
++
++  void D3D9City::finishJoin() {
++    std::shared_ptr<Join> job;
++
++    { std::lock_guard lock(m_mutex);
++      job = std::move(m_done);
++      m_done = nullptr;
++      if (job)
++        m_busy = false;
++    }
++
++    if (job) {
++      m_joinMs = job->ms;
++      m_cuts = job->cuts;
++
++      if (job->parts.empty() || job->nodes.size() > TopNodes) {
++        m_state = nullptr;
++      } else {
++        upload(m_pools[UbCityNodes].buffer, 0u, job->nodes.data(), job->nodes.size() * sizeof(UbCityNode));
++
++        Rc<D3D9CityState> state = new D3D9CityState();
++        state->tables = m_tables;
++        state->classes = m_classViews;
++
++        for (const auto& c : m_classViews) {
++          if (c->info().format == VK_FORMAT_R8_UNORM)
++            state->masks = c;
++        }
++
++        for (uint32_t i = 0; i < UbCityStreamCount; i++) {
++          // a level without any glass or without anything else
++          if (!m_pools[i].buffer)
++            give(i, take(i, 1u), 1u);
++          state->buffers[i] = m_pools[i].buffer;
++        }
++
++        for (const auto& e : job->parts) {
++          const auto& p = *e.second;
++          auto& s = state->parts.emplace_back();
++          s.glassFirst = p.first[UbCityGlassIndices];
++          s.glassCount = p.info.counts[UbCityGlassIndices];
++          s.glassBase = p.first[UbCityGlassVertices];
++          s.solidFirst = p.first[UbCitySolidIndices];
++          s.solidCount = p.info.counts[UbCitySolidIndices];
++          s.solidBase = p.first[UbCitySolidVertices];
++          s.chunks = p.chunks;
++          std::copy(p.info.lo, p.info.lo + 3, s.lo);
++          std::copy(p.info.hi, p.info.hi + 3, s.hi);
++        }
++
++        m_state = std::move(state);
++      }
++
++      // Now nothing drawn from here on uses the removed parts
++      for (auto i = m_parts.begin(); i != m_parts.end(); ) {
++        bool used = std::any_of(job->parts.begin(), job->parts.end(),
++          [&] (const auto& e) { return e.first == i->first; });
++
++        if (i->second->removed && !used) {
++          freePart(*i->second);
++          i = m_parts.erase(i);
++        } else {
++          i++;
++        }
++      }
++    }
++
++    startJoin();
++  }
++
++
++  void D3D9City::run() {
++    env::setThreadName("ub-city");
++    std::unique_lock lock(m_mutex);
++
++    while (true) {
++      m_cond.wait(lock, [this] { return m_stop || m_job; });
++
++      if (m_stop)
++        return;
++
++      auto job = std::move(m_job);
++      m_job = nullptr;
++      lock.unlock();
++
++      double start = cityNow();
++      join(*job);
++      job->ms = float(cityNow() - start);
++
++      lock.lock();
++      m_done = std::move(job);
++    }
++  }
++
++
++  // The trees of the level parts stay as they are. Their upper ends are cut open
++  // and one new top is laid over the cuts, so a ray does not walk through the
++  // tree of every part whose box it touches.
++  void D3D9City::join(Join& job) {
++    // One box of a node with what is in it
++    struct Cut {
++      float lo[3], hi[3];
++      uint32_t child;
++      const Part* part;
++      float area;
++      bool operator < (const Cut& other) const { return area < other.area; }
++    };
++
++    auto areaOf = [] (const float* lo, const float* hi) {
++      float x = hi[0] - lo[0], y = hi[1] - lo[1], z = hi[2] - lo[2];
++      return x < 0.0f ? 0.0f : x * y + y * z + z * x;
++    };
++
++    std::vector<Cut> cuts;
++    std::priority_queue<Cut> open;
++
++    auto openNode = [&] (const Part* part, uint32_t index) {
++      const auto& n = part->top[index];
++
++      for (uint32_t i = 0; i < 4; i++) {
++        if (n.lo[0][i] > n.hi[0][i])
++          continue;
++
++        Cut c = { };
++        for (uint32_t k = 0; k < 3; k++) {
++          c.lo[k] = n.lo[k][i];
++          c.hi[k] = n.hi[k][i];
++        }
++        c.child = n.child[i];
++        c.part = part;
++        c.area = areaOf(c.lo, c.hi);
++        open.push(c);
++      }
++    };
++
++    for (const auto& p : job.parts) {
++      if (!p.second->top.empty())
++        openNode(p.second.get(), 0u);
++    }
++
++    // Every node is opened once at most, also in a damaged tree that leads back to itself
++    size_t budget = 0u;
++
++    for (const auto& p : job.parts)
++      budget += p.second->top.size();
++
++    while (budget-- && !open.empty() && open.size() + cuts.size() + 3u < Cuts) {
++      Cut c = open.top();
++      open.pop();
++
++      uint32_t place = c.child - c.part->first[UbCityNodes];
++
++      if (c.child >> UbCityPlaceBits || place >= c.part->top.size())
++        cuts.push_back(c);
++      else
++        openNode(c.part, place);
++    }
++
++    while (!open.empty()) {
++      cuts.push_back(open.top());
++      open.pop();
++    }
++
++    struct Box {
++      float lo[3] = { 1e30f, 1e30f, 1e30f };
++      float hi[3] = { -1e30f, -1e30f, -1e30f };
++
++      void add(const float* l, const float* h) {
++        for (uint32_t k = 0; k < 3; k++) {
++          lo[k] = std::min(lo[k], l[k]);
++          hi[k] = std::max(hi[k], h[k]);
++        }
++      }
++    };
++
++    constexpr int Bins = 32;
++    struct Work { uint32_t node, a, b; };
++    std::vector<Work> work;
++    job.cuts = uint32_t(cuts.size());
++
++    // first two boxes a node: sisters side by side, count 0: inner node, otherwise a cut
++    struct Pair {
++      float lo[3]; uint32_t left;
++      float hi[3]; uint32_t count;
++    };
++
++    std::vector<Pair> pairs;
++    pairs.reserve(2u * cuts.size() + 2u);
++    pairs.resize(1u);
++
++    if (!cuts.empty())
++      work.push_back({ 0u, 0u, uint32_t(cuts.size()) });
++
++    while (!work.empty()) {
++      Work w = work.back();
++      work.pop_back();
++
++      if (w.b - w.a == 1u) {
++        Pair leaf = { };
++        std::copy(cuts[w.a].lo, cuts[w.a].lo + 3, leaf.lo);
++        std::copy(cuts[w.a].hi, cuts[w.a].hi + 3, leaf.hi);
++        leaf.left = cuts[w.a].child;
++        leaf.count = 1u;
++        pairs[w.node] = leaf;
++        continue;
++      }
++
++      Box box, centres;
++
++      for (uint32_t i = w.a; i < w.b; i++) {
++        const auto& n = cuts[i];
++        float c[3] = { n.lo[0] + n.hi[0], n.lo[1] + n.hi[1], n.lo[2] + n.hi[2] };
++        box.add(n.lo, n.hi);
++        centres.add(c, c);
++      }
++
++      float best = 1e38f;
++      int axis = -1, cut = 0;
++
++      auto binOf = [&] (const Cut& n, int k) {
++        float scale = (Bins - 0.01f) / (centres.hi[k] - centres.lo[k]);
++        return std::clamp(int((n.lo[k] + n.hi[k] - centres.lo[k]) * scale), 0, Bins - 1);
++      };
++
++      for (int k = 0; k < 3; k++) {
++        if (centres.hi[k] - centres.lo[k] < 1e-3f)
++          continue;
++
++        std::array<Box, Bins> bins;
++        std::array<uint32_t, Bins> counts = { };
++        std::array<float, Bins> right = { };
++
++        for (uint32_t i = w.a; i < w.b; i++) {
++          int b = binOf(cuts[i], k);
++          bins[b].add(cuts[i].lo, cuts[i].hi);
++          counts[b]++;
++        }
++
++        Box side;
++        uint32_t n = 0u;
++
++        for (int i = Bins - 1; i > 0; i--) {
++          side.add(bins[i].lo, bins[i].hi);
++          n += counts[i];
++          right[i] = areaOf(side.lo, side.hi) * float(n);
++        }
++
++        side = Box();
++        n = 0u;
++
++        for (int i = 0; i < Bins - 1; i++) {
++          side.add(bins[i].lo, bins[i].hi);
++          n += counts[i];
++
++          if (!n || n == w.b - w.a)
++            continue;
++
++          float cost = areaOf(side.lo, side.hi) * float(n) + right[i + 1];
++
++          if (cost < best) {
++            best = cost;
++            axis = k;
++            cut = i;
++          }
++        }
++      }
++
++      uint32_t mid = w.a;
++
++      if (axis >= 0) {
++        mid = uint32_t(std::partition(cuts.begin() + w.a, cuts.begin() + w.b,
++          [&] (const Cut& n) { return binOf(n, axis) <= cut; }) - cuts.begin());
++      }
++
++      if (mid == w.a || mid == w.b)
++        mid = (w.a + w.b) / 2u;
++
++      Pair node = { };
++      std::copy(box.lo, box.lo + 3, node.lo);
++      std::copy(box.hi, box.hi + 3, node.hi);
++      node.left = uint32_t(pairs.size());
++      pairs[w.node] = node;
++      pairs.resize(pairs.size() + 2u);
++      work.push_back({ node.left, w.a, mid });
++      work.push_back({ node.left + 1u, mid, w.b });
++    }
++
++    // Then four: the largest boxes are opened until there are four
++    struct Wide { uint32_t pair, node; };
++    std::vector<Wide> todo;
++    job.nodes.reserve(cuts.size() / 2u + 1u);
++    job.nodes.resize(1u);
++
++    if (!cuts.empty())
++      todo.push_back({ 0u, 0u });
++
++    while (!todo.empty()) {
++      Wide w = todo.back();
++      todo.pop_back();
++
++      std::array<uint32_t, 4> list = { w.pair };
++      uint32_t count = 1u;
++
++      while (count < 4u) {
++        int best = -1;
++
++        for (uint32_t i = 0; i < count; i++) {
++          if (!pairs[list[i]].count && (best < 0 || areaOf(pairs[list[i]].lo, pairs[list[i]].hi)
++              > areaOf(pairs[list[best]].lo, pairs[list[best]].hi)))
++            best = int(i);
++        }
++
++        if (best < 0)
++          break;
++
++        uint32_t left = pairs[list[best]].left;
++        list[best] = left;
++        list[count++] = left + 1u;
++      }
++
++      UbCityNode node = { };
++
++      for (uint32_t i = 0; i < 4; i++) {
++        for (uint32_t k = 0; k < 3; k++) {
++          node.lo[k][i] = i < count ? pairs[list[i]].lo[k] : 1.0e30f;
++          node.hi[k][i] = i < count ? pairs[list[i]].hi[k] : -1.0e30f;
++        }
++
++        if (i >= count)
++          continue;
++
++        if (pairs[list[i]].count) {
++          node.child[i] = pairs[list[i]].left;
++        } else {
++          node.child[i] = uint32_t(job.nodes.size());
++          job.nodes.emplace_back();
++          todo.push_back({ list[i], node.child[i] });
++        }
++      }
++
++      job.nodes[w.node] = node;
++    }
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::Render(const UbCityView* view, IDirect3DTexture9* target) {
++    double start = cityNow();
++    D3D9DeviceLock lock = m_parent->LockDevice();
++
++    if (!view || !target)
++      return D3DERR_INVALIDCALL;
++
++    try {
++      finishJoin();
++    } catch (const DxvkError& e) {
++      Logger::err(e.message());
++      return D3DERR_OUTOFVIDEOMEMORY;
++    }
++
++    if (!m_state)
++      return S_FALSE;
++
++    auto image = static_cast<D3D9Texture2D*>(target)->GetCommonTexture()->GetImage();
++
++    if (!image || image->info().sampleCount != VK_SAMPLE_COUNT_1_BIT)
++      return D3DERR_INVALIDCALL;
++
++    m_parent->EmitCs([
++      cPass   = m_pass,
++      cState  = m_state,
++      cTarget = std::move(image),
++      cView   = *view
++    ] (DxvkContext* ctx) {
++      cPass->render(ctx, cState, cTarget, cView);
++    });
++
++    m_callMs = float(cityNow() - start);
++    return D3D_OK;
++  }
++
++
++  HRESULT STDMETHODCALLTYPE D3D9City::GetTimes(UbCityTimes* times, BOOL measure) {
++    D3D9DeviceLock lock = m_parent->LockDevice();
++
++    if (!times)
++      return D3DERR_INVALIDCALL;
++
++    *times = UbCityTimes();
++
++    if (m_pass)
++      m_pass->getTimes(*times, measure);
++
++    times->call = m_callMs;
++    times->joinMs = m_joinMs;
++    times->cuts = m_cuts;
++    times->parts = m_state ? uint32_t(m_state->parts.size()) : 0u;
++    { std::lock_guard guard(m_mutex);
++      times->joining = m_busy || m_changed;
++    }
++
++    uint64_t memory = m_pass ? m_pass->memory() : 0u;
++
++    for (const auto& p : m_pools)
++      memory += uint64_t(p.capacity) * p.stride;
++    for (const auto& c : m_classes)
++      memory += c->getMemoryInfo().size;
++    if (m_tables)
++      memory += m_tables->info().size;
++
++    times->videoMemory = memory;
++    return D3D_OK;
++  }
++
++
++  void STDMETHODCALLTYPE D3D9City::Clear() {
++    D3D9DeviceLock lock = m_parent->LockDevice();
++
++    // Let a join that is under way run out, it only reads its own parts
++    { std::lock_guard guard(m_mutex);
++      m_job = nullptr;
++      m_done = nullptr;
++      m_busy = false;
++    }
++
++    if (m_thread.joinable()) {
++      { std::lock_guard guard(m_mutex);
++        m_stop = true;
++        m_cond.notify_all();
++      }
++      m_thread.join();
++      m_stop = false;
++      m_done = nullptr;
++    }
++
++    m_state = nullptr;
++    m_pass = nullptr;
++    m_parts.clear();
++    m_classes.clear();
++    m_classViews.clear();
++    m_tables = nullptr;
++    m_changed = false;
++
++    for (uint32_t i = 0; i < UbCityStreamCount; i++) {
++      m_pools[i] = D3D9CityPool();
++      m_pools[i].stride = StreamStrides[i];
++    }
++  }
++
++}
+diff --git a/src/d3d9/d3d9_city.h b/src/d3d9/d3d9_city.h
+new file mode 100644
+index 0000000..8c9138c
+--- /dev/null
++++ b/src/d3d9/d3d9_city.h
+@@ -0,0 +1,217 @@
++#pragma once
++
++#include <condition_variable>
++#include <list>
++#include <map>
++
++#include "d3d9_include.h"
++#include "d3d9_city_api.h"
++
++#include "../dxvk/dxvk_context.h"
++#include "../dxvk/dxvk_device.h"
++
++#include "../util/thread.h"
++
++namespace dxvk {
++
++  class D3D9DeviceEx;
++
++  /**
++   * \brief Pool of equal elements in one buffer of video memory
++   *
++   * Level parts take and return ranges. When there is no room,
++   * the buffer is replaced by a larger one.
++   */
++  struct D3D9CityPool {
++    Rc<DxvkBuffer> buffer;
++    uint32_t stride = 0u;
++    uint32_t capacity = 0u;
++    std::map<uint32_t, uint32_t> holes; // first, count
++  };
++
++
++  /**
++   * \brief Everything the command thread needs for one picture
++   *
++   * Never changed after it was made, a new state gets a new object.
++   */
++  struct D3D9CityState : public RcObject {
++    struct Part {
++      uint32_t glassFirst, glassCount, glassBase;
++      uint32_t solidFirst, solidCount, solidBase;
++      std::vector<UbCityChunk> chunks;
++      float lo[3], hi[3];
++    };
++
++    std::vector<Part> parts;
++    std::array<Rc<DxvkBuffer>, UbCityStreamCount> buffers;
++    Rc<DxvkBuffer> tables;
++    std::vector<Rc<DxvkImageView>> classes;
++    Rc<DxvkImageView> masks; // one of the classes or none
++  };
++
++
++  /**
++   * \brief Work of the command thread
++   */
++  class D3D9CityPass : public RcObject {
++  public:
++
++    D3D9CityPass(const Rc<DxvkDevice>& device);
++    ~D3D9CityPass();
++
++    void render(
++            DxvkContext*          ctx,
++      const Rc<D3D9CityState>&    state,
++      const Rc<DxvkImage>&        target,
++      const UbCityView&           view);
++
++    // Another chapter: nothing of the last picture counts any more
++    void forget() { m_hasBefore = false; }
++
++    void getTimes(UbCityTimes& times, bool measure);
++
++    uint64_t memory() const { return m_memory.load(); }
++
++  private:
++
++    static constexpr uint32_t Slots = 8u;
++    static constexpr uint32_t Stamps = 5u;
++
++    struct Image {
++      Rc<DxvkImage> image;
++      Rc<DxvkImageView> sampled, storage, attachment;
++    };
++
++    Rc<DxvkDevice>            m_device;
++
++    const DxvkPipelineLayout* m_drawLayout    = nullptr;
++    const DxvkPipelineLayout* m_rayLayout     = nullptr;
++    const DxvkPipelineLayout* m_calmLayout    = nullptr;
++
++    VkPipeline                m_glass         = VK_NULL_HANDLE;
++    VkPipeline                m_solid         = VK_NULL_HANDLE;
++    VkPipeline                m_rays          = VK_NULL_HANDLE;
++    VkPipeline                m_calm          = VK_NULL_HANDLE;
++
++    Rc<DxvkSampler>           m_repeat, m_clamp, m_point, m_mask;
++
++    // Two of what the next picture needs: glass and way of the light, and the result
++    std::array<Image, 2>      m_marks, m_results;
++    Image                     m_planes, m_depth, m_rayImage;
++    std::array<std::vector<VkDrawIndexedIndirectCommand>, 2> m_draws;
++    uint32_t                  m_now           = 0u;
++    uint32_t                  m_picture       = 0u;
++    bool                      m_hasBefore     = false;
++    UbCityView                m_before        = { };
++
++    VkQueryPool               m_queries       = VK_NULL_HANDLE;
++    uint32_t                  m_slot          = 0u;
++    uint32_t                  m_used          = 0u;
++
++    std::atomic<bool>         m_measure       = { false };
++    std::atomic<uint64_t>     m_memory        = { 0u };
++    dxvk::mutex               m_timesMutex;
++    UbCityTimes               m_times         = { };
++
++    void createPipelines();
++    void ensureImages(DxvkContext* ctx, VkExtent2D size, VkExtent2D rays);
++    Image createImage(DxvkContext* ctx, VkFormat format, VkExtent2D size, VkImageUsageFlags usage, const char* name);
++    void barrier(const Rc<DxvkCommandList>& cmd,
++      VkPipelineStageFlags2 srcStages, VkAccessFlags2 srcAccess,
++      VkPipelineStageFlags2 dstStages, VkAccessFlags2 dstAccess);
++    void stamp(const Rc<DxvkCommandList>& cmd, uint32_t index);
++    void readStamps();
++
++  };
++
++
++  /**
++   * \brief Reflections of the static city for the mod
++   */
++  class D3D9City final : public IUbCity {
++  public:
++
++    D3D9City(D3D9DeviceEx* device);
++    ~D3D9City();
++
++    ULONG STDMETHODCALLTYPE AddRef() final;
++    ULONG STDMETHODCALLTYPE Release() final;
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) final;
++
++    uint32_t STDMETHODCALLTYPE GetVersion() final { return UbCityVersion; }
++
++    HRESULT STDMETHODCALLTYPE Begin(
++      const UbCityClass* classes, uint32_t classCount,
++      const UbCityMaterial* materials, uint32_t materialCount,
++      const UbCityEnvironment* environment) final;
++    HRESULT STDMETHODCALLTYPE SetTexture(
++      uint32_t kind, uint32_t layer, uint32_t mip, const void* data, uint32_t bytes) final;
++    HRESULT STDMETHODCALLTYPE Reserve(const uint32_t* counts) final;
++    HRESULT STDMETHODCALLTYPE AddPart(const UbCityPart* part, uint32_t* id) final;
++    HRESULT STDMETHODCALLTYPE WritePart(
++      uint32_t id, uint32_t stream, uint32_t first, uint32_t count, const void* data) final;
++    HRESULT STDMETHODCALLTYPE FinishPart(uint32_t id) final;
++    HRESULT STDMETHODCALLTYPE RemovePart(uint32_t id) final;
++    HRESULT STDMETHODCALLTYPE Render(const UbCityView* view, IDirect3DTexture9* target) final;
++    HRESULT STDMETHODCALLTYPE GetTimes(UbCityTimes* times, BOOL measure) final;
++    void STDMETHODCALLTYPE Clear() final;
++
++  private:
++
++    // The joined top: so many nodes at the start of the node pool belong to it.
++    static constexpr uint32_t Cuts = 32768u;
++    static constexpr uint32_t TopNodes = Cuts;
++
++    struct Part {
++      UbCityPart info = { };
++      std::vector<UbCityChunk> chunks;
++      std::array<uint32_t, UbCityStreamCount> first = { };
++      std::vector<UbCityNode> top; // for joining, places already those of the pool
++      bool finished = false;
++      bool removed = false;
++    };
++
++    // One new top over all finished parts, made by the spare thread
++    struct Join {
++      std::vector<std::pair<uint32_t, std::shared_ptr<Part>>> parts;
++      std::vector<UbCityNode> nodes;
++      uint32_t cuts = 0u;
++      float ms = 0.0f;
++    };
++
++    D3D9DeviceEx*                             m_parent;
++    Rc<D3D9CityPass>                          m_pass;
++    Rc<D3D9CityState>                         m_state; // what is drawn now, null: nothing
++    std::array<D3D9CityPool, UbCityStreamCount> m_pools;
++    Rc<DxvkBuffer>                            m_tables;
++    std::vector<Rc<DxvkImage>>                m_classes;
++    std::vector<Rc<DxvkImageView>>            m_classViews;
++    std::map<uint32_t, std::shared_ptr<Part>> m_parts;
++    uint32_t                                  m_nextId = 1u;
++    bool                                      m_changed = false;
++    float                                     m_callMs = 0.0f;
++    float                                     m_joinMs = 0.0f;
++    uint32_t                                  m_cuts = 0u;
++
++    dxvk::mutex                               m_mutex;
++    dxvk::condition_variable                  m_cond;
++    dxvk::thread                              m_thread;
++    std::shared_ptr<Join>                     m_job;  // for the thread
++    std::shared_ptr<Join>                     m_done; // from the thread
++    bool                                      m_busy = false;
++    bool                                      m_stop = false;
++
++    Rc<DxvkBuffer> createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, const char* name);
++    void upload(const Rc<DxvkBuffer>& buffer, VkDeviceSize offset, const void* data, VkDeviceSize size);
++    uint32_t take(uint32_t stream, uint32_t count);
++    void give(uint32_t stream, uint32_t first, uint32_t count);
++    void freePart(const Part& part);
++    void startJoin();
++    void finishJoin();
++    void run();
++    static void join(Join& job);
++
++  };
++
++}
+diff --git a/src/d3d9/d3d9_city_api.h b/src/d3d9/d3d9_city_api.h
+new file mode 100644
+index 0000000..9328bcc
+--- /dev/null
++++ b/src/d3d9/d3d9_city_api.h
+@@ -0,0 +1,215 @@
++#pragma once
++
++// Reflections of the static city: interface between the mod and the renderer.
++// Plain types only, the mod uses a copy of this file. Everything is made on
++// the player's PC out of the installed game, the renderer only gets arrays.
++//
++// ORDER OF THE CALLS (all from the thread that draws; every call but GetVersion takes the device's lock)
++//
++//   Once a device
++//     device->QueryInterface(__uuidof(IUbCity), &city)   E_NOINTERFACE: another renderer, setting off
++//     city->GetVersion() == UbCityVersion                 otherwise the same
++//     device->CreateTexture(width, height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A16B16G16R16F,
++//                           D3DPOOL_DEFAULT, ...)         size of the picture the glass is drawn in
++//   Once a chapter, while it loads
++//     Begin                   removes the chapter before
++//     SetTexture              every class, layer and size, the masks of the glass too
++//     Reserve                 the most that can be there at the same time
++//     All data is copied before a call returns.
++//   When a level part comes
++//     AddPart, WritePart (any stream, any order, pieces of about 256 KiB, spread over pictures), FinishPart
++//   When a level part goes
++//     RemovePart
++//     Both show up some pictures later, when the spare thread has laid a new top over all parts
++//     (0.05 s, on a crowded PC more than a second). Until then the old state is drawn, nothing waits.
++//   Once a picture, when the camera is known and before the first glass of the main view is drawn
++//     Render(view, target)
++//       D3D_OK    ub::city::Begin(device, target, rectangle of the view), ub::city::End after the lights
++//       S_FALSE   nothing there yet, target untouched: no ub::city::Begin, the glass keeps its cube
++//       an error  the same, and turn the setting off
++//     Not for the nested views of mirrors. No state of the device changes.
++//     Pictures without this call (menu, pause) do no harm.
++//   Before IDirect3DDevice9::Reset
++//     Release the target, make it again after. The city stays.
++//   Setting off, main menu
++//     Clear                   gives all video memory back (waits for the spare thread). Next: Begin
++//   End
++//     city->Release() before the last Release of the device: it counts for the device.
++
++#include <cstdint>
++#include <d3d9.h>
++
++constexpr uint32_t UbCityVersion = 3u;
++
++enum UbCityFormat : uint32_t {
++  UbCityBC1      = 1u, // sRGB, one bit of alpha
++  UbCityBC3      = 2u, // sRGB
++  UbCityE5B9G9R9 = 3u, // linear
++  UbCityRGBA16F  = 4u, // linear
++  UbCityBC7      = 5u, // sRGB
++  UbCityR8       = 6u, // linear. Only for the masks of the glass, at most one size of them
++};
++
++// Textures of the same size and format are layers of one array, a "class". Materials name
++// a texture by class << 10 | layer, 0xffff: none.
++constexpr uint32_t UbCityMaxClasses = 63u;
++constexpr uint32_t UbCityMaxLayers  = 1024u;
++constexpr uint32_t UbCityNoTexture  = 0xffffu;
++constexpr uint32_t UbCityPlace(uint32_t kind, uint32_t layer) { return kind << 10u | layer; }
++
++struct UbCityClass {
++  uint32_t width, height, mips, layers;
++  uint32_t format;
++};
++
++struct UbCityMaterial {
++  uint32_t textures;     // low half colour, high half glow: UbCityPlace or UbCityNoTexture
++  uint32_t flags;        // as in the prepared file, 16 holes, 128 unlit
++  uint32_t tint[3];      // six half floats: tint of the colour, tint of the glow
++  uint32_t widths;       // two half floats: log2 of the widths of both textures
++  // Glass seen in glass takes its part from a picture of all directions (cubeTexture below):
++  // low half texture, 1 << 16: it does, 1 << 17: belongs to the glow, from bit 20: log2 of the width
++  uint32_t mirror;
++  // ten half floats: tint, strength from the front, at the edge, power, share of the sixth power, what the colour holds already
++  uint32_t mirrorValues[5];
++};
++
++// A step through the tree looks at four boxes at once. child: 26 bits place, 6 bits number of
++// triangles from there, 0: the place is another node. No fourth, third or second child: a box
++// turned inside out (lo greater than hi). Node 0 of a part is its root.
++struct UbCityNode {
++  float lo[3][4]; // x of all four, y, z
++  float hi[3][4];
++  uint32_t child[4];
++  uint32_t pad[4];
++};
++
++constexpr uint32_t UbCityPlaceBits = 26u;
++constexpr uint32_t UbCityPlaceMask = (1u << UbCityPlaceBits) - 1u;
++
++struct UbCityTriangle {
++  float a[3];  uint32_t flags; // 1: has holes
++  float e1[3]; uint32_t pad0;
++  float e2[3]; uint32_t pad1;
++};
++
++// What colours a hit, same order as the triangles.
++struct UbCityShade {
++  float    uv[3][2];
++  uint32_t light[3];     // place in the light texture (2 x 16 bit) or the light itself (E5B9G9R9)
++  uint32_t lightScale;   // E5B9G9R9, factor for the light texture
++  uint32_t material;     // low half material, high half light texture as above or 0xffff
++  uint32_t densities;    // two half floats: log2 of texture units per world unit, light: of texels
++};
++
++struct UbCityPlane {
++  float n[3], d;         // dot(n, p) = d
++};
++
++// Which places of a facade reflect is read from a mask that repeats like the colour
++// texture: 0 no ray. mask: layer of the texture size with the format UbCityR8, UbCityNoMask: all of it.
++constexpr uint32_t UbCityNoMask = 0xffffffffu;
++
++struct UbCityGlassVertex {
++  float p[3]; uint32_t plane;
++  float uv[2]; uint32_t mask;
++};
++
++struct UbCityChunk {
++  float lo[3], hi[3];
++  uint32_t firstIndex, indexCount, glass;
++};
++
++enum UbCityStream : uint32_t {
++  UbCityNodes, UbCityTriangles, UbCityShades, UbCityPlanes,
++  UbCityGlassVertices, UbCityGlassIndices, UbCitySolidVertices, UbCitySolidIndices,
++  UbCityStreamCount
++};
++
++struct UbCityPart {
++  uint32_t counts[UbCityStreamCount]; // solid vertices: number of points
++  uint32_t top;                       // so many nodes at the start are ordered by size
++  uint32_t chunkCount;
++  const UbCityChunk* chunks;
++  float lo[3], hi[3];
++};
++
++struct UbCityEnvironment {
++  float fogColour[3], fogStart, fogEnd, fogDensity;
++  float cubeScale[3];
++  float skyScale[3];
++  uint32_t skyTexture;                // UbCityPlace, UbCityNoTexture: gradient
++  float skyLow[3], skyHigh[3];
++  // the game's sun haze, added by distance and direction to the sun. Multiplier 0: none
++  float hazeSun[3], hazeColour[3];
++  float hazeAngleStart, hazeAngleClamp, hazeAngleCurve;
++  float hazeDivider, hazeDistanceCurve;
++  float hazeMultiplier, hazeLow, hazeNear, hazeFar, hazeFarDistance;
++  uint32_t cubeTexture;               // latitude and longitude in the directions of a wall, or UbCityNoTexture
++};
++
++enum UbCityViewFlag : uint32_t {
++  UbCityCheapTextures = 1u, // mip level from the distance only, as in the first study
++  UbCityRawPrimary    = 2u, // test: the city as the camera sees it, no reflection
++  UbCityNoFade        = 4u, // test: alpha 1 wherever there is an answer
++  UbCityNoHistory     = 8u,
++  UbCityShowWork      = 16u, // test: red steps through the tree, alpha width of the ray at its end
++  UbCityWholeGlass    = 32u, // test: no masks, a ray for the whole facade
++};
++
++struct UbCityView {
++  float eye[3];
++  float forward[3];      // length 1
++  float right[3], up[3]; // times the tangent of half the opening angle
++  uint32_t raysWidth, raysHeight; // 1280 x 720 as a rule, never more than the target
++  uint32_t flags;        // 0
++  float fadeStart, fadeEnd; // width of a pixel at the reflected thing, world units: 40 and 80
++  float reserved[4];     // 0
++};
++
++struct UbCityTimes {
++  uint32_t pictures;     // how many have been evaluated so far
++  float draw, rays, enlarge, whole; // card, ms
++  float record;          // command thread, ms
++  float call;            // calling thread, ms
++  float joinMs;          // last new top, spare core
++  uint32_t parts, joining, cuts;
++  uint64_t videoMemory;  // bytes held by the city
++};
++
++MIDL_INTERFACE("9b1f2c64-6f0e-4d0a-9c1c-5a5bd1c17c17")
++IUbCity : public IUnknown {
++  virtual uint32_t STDMETHODCALLTYPE GetVersion() = 0;
++
++  // Textures and materials of a chapter. Removes everything of the one before.
++  virtual HRESULT STDMETHODCALLTYPE Begin(
++    const UbCityClass* classes, uint32_t classCount,
++    const UbCityMaterial* materials, uint32_t materialCount,
++    const UbCityEnvironment* environment) = 0;
++  // From the largest size to the smallest, whole blocks for the packed formats.
++  virtual HRESULT STDMETHODCALLTYPE SetTexture(
++    uint32_t kind, uint32_t layer, uint32_t mip, const void* data, uint32_t bytes) = 0;
++
++  // Room for so many elements of every stream at once, before the first part: all parts that can
++  // be there together. Without it the buffers grow (and are copied) while parts arrive.
++  virtual HRESULT STDMETHODCALLTYPE Reserve(const uint32_t* counts) = 0;
++
++  // A level part may be written in small pieces over many pictures.
++  virtual HRESULT STDMETHODCALLTYPE AddPart(const UbCityPart* part, uint32_t* id) = 0;
++  virtual HRESULT STDMETHODCALLTYPE WritePart(
++    uint32_t id, uint32_t stream, uint32_t first, uint32_t count, const void* data) = 0;
++  virtual HRESULT STDMETHODCALLTYPE FinishPart(uint32_t id) = 0;
++  virtual HRESULT STDMETHODCALLTYPE RemovePart(uint32_t id) = 0;
++
++  // Fills the texture for this camera. S_FALSE: nothing there yet, target untouched.
++  virtual HRESULT STDMETHODCALLTYPE Render(const UbCityView* view, IDirect3DTexture9* target) = 0;
++  // measure: take the card's times from now on (four time stamps a picture). parts, joining, videoMemory are there without.
++  virtual HRESULT STDMETHODCALLTYPE GetTimes(UbCityTimes* times, BOOL measure = TRUE) = 0;
++
++  // Gives everything back.
++  virtual void STDMETHODCALLTYPE Clear() = 0;
++};
++
++#ifndef _MSC_VER
++__CRT_UUID_DECL(IUbCity, 0x9b1f2c64, 0x6f0e, 0x4d0a, 0x9c, 0x1c, 0x5a, 0x5b, 0xd1, 0xc1, 0x7c, 0x17);
++#endif
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 379efbf..b4abc37 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -175,6 +175,7 @@ namespace dxvk {
+     delete m_converter;
+ 
+     m_dxvkDevice->waitForIdle(); // Sync Device
++    delete m_city;
+   }
+ 
+ 
+@@ -202,6 +203,16 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    if (riid == __uuidof(IUbCity)) {
++      D3D9DeviceLock lock = LockDevice();
++
++      if (!m_city)
++        m_city = new D3D9City(this);
++
++      *ppvObject = ref(m_city);
++      return S_OK;
++    }
++
+     if (riid == __uuidof(IDirect3DDevice9On12)) {
+       if (m_d3d9On12Args.Enable9On12) {
+         *ppvObject = ref(&m_d3d9On12);
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index 4d6dabf..c1b52fd 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -20,6 +20,7 @@
+ #include "d3d9_swvp_emu.h"
+ 
+ #include "d3d9_interop.h"
++#include "d3d9_city.h"
+ #include "d3d9_on_12.h"
+ 
+ #include <cstdint>
+@@ -231,6 +232,7 @@ namespace dxvk {
+     friend class D3D9UserDefinedAnnotation;
+     friend class DxvkLegacyD3DDeviceBridge;
+     friend D3D9VkInteropDevice;
++    friend class D3D9City;
+ 
+     using CbvIndex = D3D9ShaderResourceMapping::CbvIndex;
+   public:
+@@ -1750,6 +1752,9 @@ namespace dxvk {
+     std::atomic<uint64_t>           m_lastSamplerStats = { 0u };
+ 
+     bool m_unlockAdditionalFormats = false;
++
++    // Reflections of the static city. Last, so that no other member moves
++    D3D9City*                       m_city = nullptr;
+   };
+ 
+ }
+diff --git a/src/d3d9/meson.build b/src/d3d9/meson.build
+index 53d23a6..8626c81 100644
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -1,6 +1,11 @@
+ d3d9_res = wrc_generator.process('version.rc')
+ 
+ d3d9_shaders = files([
++  'shaders/d3d9_city_glass.vert',
++  'shaders/d3d9_city_plane.frag',
++  'shaders/d3d9_city_solid.vert',
++  'shaders/d3d9_city_rays.comp',
++  'shaders/d3d9_city_calm.comp',
+   'shaders/d3d9_convert_yuy2_uyvy.comp',
+   'shaders/d3d9_convert_l6v5u5.comp',
+   'shaders/d3d9_convert_x8l8v8u8.comp',
+@@ -49,6 +54,7 @@ d3d9_src = [
+   'd3d9_interop.cpp',
+   'd3d9_on_12.cpp',
+   'd3d9_bridge.cpp',
++  'd3d9_city.cpp',
+   'd3d9_shader_analysis.cpp',
+ ]
+ 
+diff --git a/src/d3d9/shaders/d3d9_city_calm.comp b/src/d3d9/shaders/d3d9_city_calm.comp
+new file mode 100644
+index 0000000..ba8d7e6
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_city_calm.comp
+@@ -0,0 +1,388 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#extension GL_KHR_memory_scope_semantics : require
++#include "d3d9_city_common.glsl"
++
++// From the rays of this picture and the result of the last one to the picture
++// for the glass, in the size of the screen.
++//
++// What a flat mirror shows stands still in the world behind it. So the place of
++// every reflected thing in the last picture is known exactly, and the rays of
++// many pictures, each a little shifted, add up to one calm and sharp picture.
++// Only rays that met the same flat piece of glass are mixed: nothing bleeds
++// over corners and edges.
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(set = 0, binding = 0) uniform sampler s_samplers[];
++
++layout(set = 1, binding = 0) uniform utexture2D t_planes;
++layout(set = 1, binding = 1) uniform utexture2D t_marks_before;
++layout(set = 1, binding = 2) uniform utexture2D t_rays;
++layout(set = 1, binding = 3) uniform texture2D t_before;
++layout(set = 1, binding = 4, rgba16f) uniform writeonly image2D i_after;
++layout(set = 1, binding = 5) uniform writeonly image2D i_target;
++layout(set = 1, binding = 6, r32ui) uniform writeonly uimage2D i_marks;
++
++layout(push_constant, scalar) uniform push_data_t {
++  Planes planes;
++  vec3 eye; float cone;
++  vec3 forward; uint flags;
++  vec3 right; float fade_start;
++  vec3 up; float fade_end;
++  vec3 eye_before; float history; // most pictures that are added up
++  vec3 row_x, row_y, row_w;       // of the last camera
++  uvec2 rays;
++  uvec2 size;
++  vec2 shift;
++  uint sampler_clamp, sampler_point;
++};
++
++// What the 64 pixels of a group need is read once for all of them:
++// the glass of 14 x 14 pixels and 10 x 10 rays
++shared uint g_glass[196];
++shared uvec2 g_rays[100];
++shared uint g_any;
++
++ivec2 tile() { return ivec2(gl_WorkGroupID.xy) * 8; }
++
++uint glassAt(ivec2 p) { // at most three pixels outside the group
++  p += 3 - tile();
++  return g_glass[p.y * 14 + p.x];
++}
++
++// So many pixels in this direction belong to the same piece of glass, 3: or more
++int run(ivec2 x, ivec2 step, uint plane) {
++  int n = 0;
++  while (n < 3 && glassAt(x + step * (n + 1)) == plane)
++    n++;
++  return n;
++}
++
++// No answer here
++void leave(ivec2 x) {
++  imageStore(i_target, x, vec4(0.0f));
++  imageStore(i_marks, x, uvec4(0u));
++}
++
++// Sharp reading between pixels (Catmull-Rom) with five taps
++vec3 readBefore(vec2 at) {
++  vec2 c = floor(at - 0.5f) + 0.5f;
++  vec2 f = at - c;
++  vec2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));
++  vec2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);
++  vec2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));
++  vec2 w3 = f * f * (-0.5f + 0.5f * f);
++  vec2 w12 = w1 + w2;
++  vec2 texel = 1.0f / vec2(size);
++  vec2 p0 = (c - 1.0f) * texel, p3 = (c + 2.0f) * texel, p12 = (c + w2 / w12) * texel;
++
++  #define READ(p) textureLod(sampler2D(t_before, s_samplers[sampler_clamp]), p, 0.0f).rgb
++  vec3 s = READ(p12) * (w12.x * w12.y);
++  float w = w12.x * w12.y;
++  s += READ(vec2(p12.x, p0.y)) * (w12.x * w0.y); w += w12.x * w0.y;
++  s += READ(vec2(p12.x, p3.y)) * (w12.x * w3.y); w += w12.x * w3.y;
++  s += READ(vec2(p0.x, p12.y)) * (w0.x * w12.y); w += w0.x * w12.y;
++  s += READ(vec2(p3.x, p12.y)) * (w3.x * w12.y); w += w3.x * w12.y;
++  #undef READ
++  return s / w;
++}
++
++// Where a point was in the last picture, in pixels. Negative: behind the eye
++vec2 placeBefore(vec3 fromEyeBefore) {
++  float w = dot(row_w, fromEyeBefore);
++  if (w <= 0.0f)
++    return vec2(-1.0f);
++  return (vec2(dot(row_x, fromEyeBefore), dot(row_y, fromEyeBefore)) / w * 0.5f + 0.5f) * vec2(size);
++}
++
++uint keyBefore(ivec2 p) {
++  return rayPlane(uvec2(0u, texelFetch(t_marks_before, clamp(p, ivec2(0), ivec2(size) - 1), 0).x));
++}
++
++// The last result at this place, only from the same piece of glass
++vec3 readSame(vec2 at, uint key) {
++  ivec2 c = ivec2(floor(at - 0.5f));
++
++  // The corners of the sixteen pixels that count for the sharp reading
++  if (keyBefore(c - 1) == key && keyBefore(c + 2) == key
++   && keyBefore(c + ivec2(2, -1)) == key && keyBefore(c + ivec2(-1, 2)) == key)
++    return max(readBefore(at), vec3(0.0f));
++
++  vec2 f = at - 0.5f - vec2(c);
++  vec4 sum = vec4(0.0f);
++
++  for (int i = 0; i < 4; i++) {
++    ivec2 o = ivec2(i & 1, i >> 1);
++    if (keyBefore(c + o) != key)
++      continue;
++    float w = (o.x == 1 ? f.x : 1.0f - f.x) * (o.y == 1 ? f.y : 1.0f - f.y) + 1e-4f;
++    sum += vec4(texelFetch(t_before, clamp(c + o, ivec2(0), ivec2(size) - 1), 0).rgb, 1.0f) * w;
++  }
++
++  return sum.rgb / max(sum.a, 1e-6f);
++}
++
++// The last result at this place, no matter from which piece of glass. a = 0: there was none
++vec4 readAny(vec2 at) {
++  ivec2 c = ivec2(floor(at - 0.5f));
++  vec2 f = at - 0.5f - vec2(c);
++  vec4 sum = vec4(0.0f);
++
++  for (int i = 0; i < 4; i++) {
++    ivec2 p = c + ivec2(i & 1, i >> 1);
++    if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, ivec2(size))) || keyBefore(p) == 0u)
++      continue;
++    float w = ((i & 1) == 1 ? f.x : 1.0f - f.x) * ((i >> 1) == 1 ? f.y : 1.0f - f.y) + 1e-4f;
++    sum += vec4(texelFetch(t_before, p, 0).rgb, 1.0f) * w;
++  }
++
++  return sum.a > 0.0f ? vec4(sum.rgb / sum.a, 1.0f) : vec4(0.0f);
++}
++
++vec3 rayTo(ivec2 p) { // way of 1 along the middle of the view
++  vec2 s = (vec2(p) + 0.5f) / vec2(size) * 2.0f - 1.0f;
++  return forward + right * s.x - up * s.y;
++}
++
++// Two flat pieces of glass meet in this pixel: how much of it is the other one, and what
++// is seen there. So the corners of round towers have no steps.
++vec4 beyondCorner(ivec2 x, ivec2 step, Plane g, uint other) {
++  Plane h = planes.p[other - 1u];
++  vec3 a = g.n / (g.d - dot(g.n, eye)), b = h.n / (h.d - dot(h.n, eye));
++  vec3 e = a - b; // dot(e, ray) = 0 where they meet
++  vec2 slope = vec2(dot(e, right) * 2.0f / float(size.x), dot(e, up) * 2.0f / float(size.y));
++  float share = 0.5f - abs(dot(e, rayTo(x))) / max(length(slope), 1e-20f);
++
++  if (share <= 0.0f)
++    return vec4(0.0f);
++
++  vec3 r = rayTo(x + step);
++  float z = dot(b, r);
++  if (z <= 0.0f)
++    return vec4(0.0f);
++
++  vec2 at = placeBefore(r / z + (eye - eye_before));
++  if (any(lessThan(at, vec2(0.0f))) || any(greaterThanEqual(at, vec2(size))) || keyBefore(ivec2(at)) != planeKey(other))
++    return vec4(0.0f);
++
++  return vec4(texelFetch(t_before, ivec2(at), 0).rgb, share);
++}
++
++void main() {
++  uvec2 q = gl_GlobalInvocationID.xy;
++  ivec2 x = ivec2(q);
++  int index = int(gl_LocalInvocationIndex);
++
++  if (index == 0)
++    g_any = 0u;
++  barrier();
++
++  if (index < 49) {
++    ivec2 o = 2 * ivec2(index % 7, index / 7);
++    uvec4 v = textureGather(usampler2D(t_planes, s_samplers[sampler_point]), vec2(tile() + o - 2) / vec2(size));
++    int k = o.y * 14 + o.x;
++    g_glass[k] = v.w;
++    g_glass[k + 1] = v.z;
++    g_glass[k + 14] = v.x;
++    g_glass[k + 15] = v.y;
++    if ((v.x | v.y | v.z | v.w) != 0u)
++      atomicOr(g_any, 1u, gl_ScopeWorkgroup, 0, gl_SemanticsRelaxed);
++  }
++  barrier();
++
++  if (g_any == 0u) {
++    leave(x);
++    return;
++  }
++
++  const vec2 ratio = vec2(size) / vec2(rays);
++  const ivec2 end = ivec2(rays) - 1;
++  const ivec2 first = ivec2(floor((vec2(tile()) + 0.5f) / ratio - shift)) - 1;
++
++  for (int k = index; k < 100; k += 64) {
++    ivec2 p = first + ivec2(k % 10, k / 10);
++    bool inside = all(greaterThanEqual(p, ivec2(0))) && all(lessThanEqual(p, end));
++    g_rays[k] = inside ? texelFetch(t_rays, p, 0).xy : uvec2(0u);
++  }
++  barrier();
++
++  uint plane = glassAt(x);
++
++  // the glass at the four pixels around
++  const ivec2 steps[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
++  uvec4 around;
++  for (int i = 0; i < 4; i++)
++    around[i] = glassAt(x + steps[i]);
++
++  int narrow; // pixels from one side of this piece of glass to the other, from 4 on it is wide
++
++  if (plane == 0u) {
++    // One pixel more all around: edges smoothed by the game touch pixels whose middle is not glass.
++    int side = around.x != 0u ? 0 : around.y != 0u ? 1 : around.z != 0u ? 2 : 3;
++    plane = around[side];
++    if (plane == 0u) {
++      leave(x);
++      return;
++    }
++    around = uvec4(plane);
++    narrow = run(x, steps[side], plane);
++    narrow = narrow == 3 ? 4 : narrow;
++  } else {
++    ivec4 n = ivec4(run(x, steps[0], plane), run(x, steps[1], plane), run(x, steps[2], plane), run(x, steps[3], plane));
++    narrow = min(max(n.x, n.y) == 3 ? 4 : n.x + n.y + 1, max(n.z, n.w) == 3 ? 4 : n.z + n.w + 1);
++  }
++
++  // One to three pixels wide: the frames of big windows, the far sides of round towers, windows
++  // far away. A mirror of their own would only glitter there.
++  const float own = float(min(narrow, 4) - 1) / 3.0f;
++
++  uint other = 0u;
++  ivec2 step = ivec2(0);
++  for (int i = 0; i < 4; i++) {
++    if (other == 0u && around[i] != plane) {
++      other = around[i];
++      step = steps[i];
++    }
++  }
++
++  vec2 s = (vec2(q) + 0.5f) / vec2(size) * 2.0f - 1.0f;
++  vec3 d = normalize(forward + right * s.x - up * s.y);
++  Plane g = planes.p[plane - 1u];
++  float t0 = (g.d - dot(g.n, eye)) / dot(g.n, d);
++  float alpha = (flags & ViewNoFade) != 0u ? 1.0f : 1.0f - smoothstep(fade_start, fade_end, t0 * cone);
++
++  if (alpha <= 0.0f) {
++    leave(x);
++    return;
++  }
++
++  // the rays around this pixel
++  uint key = planeKey(plane);
++  vec2 u = (vec2(q) + 0.5f) / ratio - 0.5f - shift;
++  ivec2 near = ivec2(floor(u + 0.5f));
++
++  vec3 sum = vec3(0.0f), mean = vec3(0.0f), square = vec3(0.0f);
++  vec3 lo = vec3(1e9f), hi = vec3(-1e9f);
++  float weight = 0.0f, count = 0.0f, way = 0.0f, best = 1e9f;
++  float ways[9];
++  uint mark = 0u;
++  // the same for the rays of all glass around
++  vec3 sumAll = vec3(0.0f), loAll = vec3(1e9f), hiAll = vec3(-1e9f);
++  float countAll = 0.0f;
++  uint markAll = 0u;
++
++  for (int i = 0; i < 9; i++) {
++    ivec2 p = near + ivec2(i % 3, i / 3) - 1;
++    ways[i] = -1e9f;
++    ivec2 o = p - first;
++    uvec2 v = g_rays[o.y * 10 + o.x];
++    if (rayPlane(v) == 0u)
++      continue;
++    vec3 c = rayColour(v);
++    sumAll += c;
++    countAll += 1.0f;
++    loAll = min(loAll, c);
++    hiAll = max(hiAll, c);
++    if (markAll == 0u || i == 4)
++      markAll = key | (v.y & 0xffff0000u);
++    if (rayPlane(v) != key)
++      continue;
++    vec2 l = abs(vec2(p) - u);
++    float w = max(0.0f, 1.0f - l.x) * max(0.0f, 1.0f - l.y);
++    sum += c * w;
++    weight += w;
++    float r = dot(l, l);
++    ways[i] = rayWay(v);
++    if (r < best) {
++      best = r;
++      way = ways[i];
++      mark = v.y; // glass and way in one
++    }
++    // for judging the old picture
++    mean += c;
++    square += c * c;
++    count += 1.0f;
++    lo = min(lo, c);
++    hi = max(hi, c);
++  }
++
++  // What a narrow piece shows: the rays of all glass around it and what was here in the last
++  // pictures, at the place of the glass itself
++  vec3 soft = countAll > 0.0f ? sumAll / countAll : vec3(0.0f);
++  bool any_soft = countAll > 0.0f;
++
++  if (history > 0.0f && (own < 1.0f || count == 0.0f)) {
++    vec4 b = readAny(placeBefore(d * t0 + (eye - eye_before)));
++    if (b.a > 0.0f) {
++      soft = any_soft ? mix(clamp(b.rgb, loAll, hiAll), soft, 0.125f) : b.rgb;
++      any_soft = true;
++    }
++  }
++
++  if (count == 0.0f) {
++    // a piece of glass so small that no ray met it
++    if (!any_soft) {
++      leave(x);
++      return;
++    }
++    imageStore(i_marks, x, uvec4(markAll != 0u ? markAll : key));
++    imageStore(i_after, x, vec4(soft, 0.0f));
++    imageStore(i_target, x, vec4(soft, alpha));
++    return;
++  }
++
++  mean /= count;
++  vec3 colour = weight > 1e-3f ? sum / weight : mean;
++  // how much this picture knows about this very pixel
++  vec2 off = (vec2(near) - u) * ratio;
++  float known = max(exp(-2.0f * dot(off, off)) * min(1.0f, weight * 4.0f), 0.02f);
++  float pictures = known;
++
++  if (history > 0.0f) {
++    // where the reflected thing was in the last picture
++    vec3 seen = d * (way < 0.0f ? 4.0e5f : max(way, t0)) + (eye - eye_before);
++    vec2 at = placeBefore(seen);
++
++    if (all(greaterThan(at, vec2(0.0f))) && all(lessThan(at, vec2(size)))) {
++      ivec2 n = ivec2(at);
++      float old = texelFetch(t_before, n, 0).a;
++      uvec2 was = uvec2(0u, texelFetch(t_marks_before, n, 0).x);
++
++      if (old > 0.0f && rayPlane(was) == key) {
++        vec3 b = readSame(at, key);
++
++        // Was it one of the things that are here now? The city stands still, so the way tells.
++        float before = rayWay(was);
++        float closer = dot(d, eye - eye_before);
++        bool same = false;
++
++        for (int i = 0; i < 9; i++) {
++          same = same || (before < 0.0f ? ways[i] < 0.0f && ways[i] > -1e8f
++            : ways[i] > 0.0f && abs(before - closer - ways[i]) < 0.02f * ways[i] + 4.0f);
++        }
++
++        if (!same) {
++          // something else came out from behind an edge: only what is possible with the rays around
++          vec3 spread = sqrt(max(square / count - mean * mean, vec3(0.0f)));
++          b = clamp(b, max(min(lo, mean - spread), vec3(0.0f)), max(hi, mean + spread));
++          old = min(old, 2.0f);
++        }
++
++        colour = mix(b, colour, known / (old + known));
++        pictures = min(old + known, history);
++      }
++    }
++  }
++
++  colour = mix(soft, colour, own);
++  imageStore(i_marks, x, uvec4(mark));
++  imageStore(i_after, x, vec4(colour, pictures));
++
++  if (history > 0.0f && other != 0u) {
++    vec4 more = beyondCorner(x, step, g, other);
++    colour = mix(colour, more.rgb, more.a * own);
++  }
++
++  imageStore(i_target, x, vec4(colour, alpha));
++}
+diff --git a/src/d3d9/shaders/d3d9_city_common.glsl b/src/d3d9/shaders/d3d9_city_common.glsl
+new file mode 100644
+index 0000000..aadd61f
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_city_common.glsl
+@@ -0,0 +1,63 @@
++// Shared by the passes that let the glass of all buildings reflect the static city.
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++#extension GL_EXT_scalar_block_layout : require
++#extension GL_EXT_nonuniform_qualifier : require
++#extension GL_EXT_samplerless_texture_functions : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_control_flow_attributes : require
++
++const uint ViewCheapTextures = 1u;
++const uint ViewRawPrimary    = 2u;
++const uint ViewNoFade        = 4u;
++const uint ViewNoHistory     = 8u;
++const uint ViewShowWork      = 16u;
++const uint ViewWholeGlass    = 32u;
++const uint ViewDirect        = 1u << 31u; // set by the renderer: one ray for each pixel of the target
++
++// One ray in 64 bits: colour 11 11 10 bits, nearly even steps for the eye; low half the
++// number of the flat piece of glass, high half the way of the light from the eye to
++// what is seen in it, in units of 4, negative: sky.
++uint planeKey(uint plane) { return plane == 0u ? 0u : (plane - 1u) % 65535u + 1u; }
++
++uvec2 packRay(vec3 c, float way, uint plane) {
++  uvec3 q = uvec3(sqrt(clamp(c, 0.0f, 1.0f)) * vec3(2047.0f, 2047.0f, 1023.0f) + 0.5f);
++  return uvec2(q.x | (q.y << 11u) | (q.z << 22u), planeKey(plane) | (packHalf2x16(vec2(way * 0.25f, 0.0f)) << 16u));
++}
++
++vec3 rayColour(uvec2 v) {
++  vec3 c = vec3(v.x & 2047u, (v.x >> 11u) & 2047u, v.x >> 22u) / vec3(2047.0f, 2047.0f, 1023.0f);
++  return c * c;
++}
++
++uint rayPlane(uvec2 v) { return v.y & 0xffffu; }
++float rayWay(uvec2 v) { return unpackHalf2x16(v.y >> 16u).x * 4.0f; }
++
++struct Node     { vec4 lox, loy, loz, hix, hiy, hiz; uvec4 child; uvec4 pad; };
++struct Triangle { vec3 a; uint flags; vec3 e1; uint pad0; vec3 e2; uint pad1; };
++struct Shade    { vec2 uv0, uv1, uv2; uint light0, light1, light2; uint lightScale; uint material; uint densities; };
++struct Plane    { vec3 n; float d; };
++struct Material { uint textures; uint flags; uint tint0, tint1, tint2; uint widths; uint mirror; uint values[5]; };
++struct Corner   { vec3 p; uint plane; vec2 uv; uint mask; };
++
++layout(buffer_reference, scalar, buffer_reference_align = 64) readonly buffer Nodes     { Node     n[]; };
++layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Triangles { Triangle t[]; };
++layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Shades    { Shade    s[]; };
++layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Planes    { Plane    p[]; };
++layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer Corners   { Corner   c[]; };
++layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer Points    { vec3     p[]; };
++
++layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer Tables {
++  vec3 fogColour; float fogStart; float fogEnd; float fogDensity;
++  vec3 cubeScale;
++  vec3 skyScale;
++  uint skyTexture;
++  vec3 skyLow; vec3 skyHigh;
++  vec3 hazeSun; vec3 hazeColour;
++  float hazeAngleStart; float hazeAngleClamp; float hazeAngleCurve;
++  float hazeDivider; float hazeDistanceCurve;
++  float hazeMultiplier; float hazeLow; float hazeNear; float hazeFar; float hazeFarDistance;
++  uint cubeTexture;
++  uint pad[12];
++  Material m[];
++};
+diff --git a/src/d3d9/shaders/d3d9_city_glass.vert b/src/d3d9/shaders/d3d9_city_glass.vert
+new file mode 100644
+index 0000000..aace405
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_city_glass.vert
+@@ -0,0 +1,15 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#include "d3d9_city_vertex.glsl"
++
++layout(location = 0) flat out uint o_plane;
++layout(location = 1) out vec2 o_uv;
++layout(location = 2) flat out uint o_mask;
++
++void main() {
++  Corner c = corners.c[gl_VertexIndex];
++  o_plane = c.plane;
++  o_uv = c.uv;
++  o_mask = c.mask;
++  gl_Position = view_projection * vec4(c.p, 1.0f);
++}
+diff --git a/src/d3d9/shaders/d3d9_city_plane.frag b/src/d3d9/shaders/d3d9_city_plane.frag
+new file mode 100644
+index 0000000..eca44c3
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_city_plane.frag
+@@ -0,0 +1,21 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#include "d3d9_city_vertex.glsl"
++
++// The number of the flat piece of glass, 0 where the material lets nothing of its surroundings
++// through (walls and frames painted on the same texture). Every smaller size of a mask holds
++// the greatest value of what it stands for, so no pane gets lost far away.
++
++layout(set = 0, binding = 0) uniform sampler s_samplers[];
++layout(set = 1, binding = 0) uniform texture2DArray t_masks;
++
++layout(location = 0) flat in uint i_plane;
++layout(location = 1) in vec2 i_uv;
++layout(location = 2) flat in uint i_mask;
++layout(location = 0) out uint o_plane;
++
++void main() {
++  // linear, nearest size: four texels are read, a pixel is never wider than one and a half of them
++  float open = texture(sampler2DArray(t_masks, s_samplers[sampler_mask]), vec3(i_uv, float(i_mask & 0xffffu))).x;
++  o_plane = open > 0.0f || i_mask == 0xffffffffu || (flags & ViewWholeGlass) != 0u ? i_plane + 1u : 0u;
++}
+diff --git a/src/d3d9/shaders/d3d9_city_rays.comp b/src/d3d9/shaders/d3d9_city_rays.comp
+new file mode 100644
+index 0000000..28e7e2c
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_city_rays.comp
+@@ -0,0 +1,361 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#include "d3d9_city_common.glsl"
++
++// One mirrored ray per sample of building glass through a tree of the static city.
++
++layout(local_size_x = 8, local_size_y = 8) in;
++
++layout(set = 0, binding = 0) uniform sampler s_samplers[];
++
++layout(set = 1, binding = 0) uniform utexture2D t_planes;
++layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D i_direct;
++layout(set = 1, binding = 2, rg32ui) uniform writeonly uimage2D i_rays;
++layout(set = 1, binding = 3) uniform texture2DArray t_classes[63];
++
++layout(push_constant, scalar) uniform push_data_t {
++  Nodes nodes; Triangles triangles; Shades shades; Planes planes; Tables tables;
++  vec3 eye; float cone;
++  vec3 forward; uint flags;
++  vec3 right; float fade_start;
++  vec3 up; float fade_end;
++  uvec2 rays;
++  uvec2 size;
++  uint sampler_repeat, sampler_clamp;
++  vec2 shift; // of all rays, parts of the way from one to the next
++  uint node_count, triangle_count; // that the buffers hold
++};
++
++uint g_stack[48];
++
++struct Hit { float t; uint triangle; vec2 bc; };
++
++// A tree that is whole ends every ray after some hundred steps (the most seen: see NOTES of the
++// project). One that is damaged could lead in a circle, which would hang the card for good: then
++// the ray gives up and its pixel has no answer, as with a place outside of the buffers.
++const uint MaxSteps = 4096u;
++
++uint g_steps = 0u;
++bool g_lost = false;
++
++void leaf(uint cur, vec3 o, vec3 d, float t_min, inout Hit hit) {
++  uint left = cur & 0x3ffffffu;
++  uint count = cur >> 26u;
++
++  if (left + count > triangle_count) {
++    g_lost = true;
++    return;
++  }
++
++  for (uint k = 0u; k < count; k++) {
++    Triangle q = triangles.t[left + k];
++    vec3 p = cross(d, q.e2);
++    float det = dot(q.e1, p);
++    if (abs(det) < 1e-9f) continue;
++    float f = 1.0f / det;
++    vec3 s = o - q.a;
++    float u = f * dot(s, p);
++    if (u < 0.0f || u > 1.0f) continue;
++    vec3 r = cross(s, q.e1);
++    float v = f * dot(d, r);
++    if (v < 0.0f || u + v > 1.0f) continue;
++    float x = f * dot(q.e2, r);
++    if (x > t_min && x < hit.t)
++      hit = Hit(x, left + k, vec2(u, v));
++  }
++}
++
++// The nearer of two boxes to the front
++#define ORDER(a, b) if (t.a > t.b) { float s = t.a; t.a = t.b; t.b = s; uint w = c.a; c.a = c.b; c.b = w; }
++
++// One step down, or back to what was put aside. False: nothing left.
++bool inner(inout uint cur, vec3 inv, vec3 oi, float t_max, inout int top) {
++  if (cur >= node_count) {
++    g_lost = true;
++    return false;
++  }
++
++  Node n = nodes.n[cur];
++
++  // where the ray goes into and out of the four boxes
++  bvec3 up = greaterThanEqual(inv, vec3(0.0f));
++  vec4 x0 = (up.x ? n.lox : n.hix) * inv.x - oi.x, x1 = (up.x ? n.hix : n.lox) * inv.x - oi.x;
++  vec4 y0 = (up.y ? n.loy : n.hiy) * inv.y - oi.y, y1 = (up.y ? n.hiy : n.loy) * inv.y - oi.y;
++  vec4 z0 = (up.z ? n.loz : n.hiz) * inv.z - oi.z, z1 = (up.z ? n.hiz : n.loz) * inv.z - oi.z;
++  vec4 from = max(max(x0, y0), max(z0, vec4(0.0f)));
++  vec4 to = min(min(x1, y1), min(z1, vec4(t_max)));
++
++  vec4 t = mix(vec4(1e30f), from, lessThanEqual(from, to));
++  uvec4 c = n.child;
++  ORDER(x, y) ORDER(z, w) ORDER(x, z) ORDER(y, w) ORDER(y, z)
++
++  if (t.y < 1e30f && top < 45) {
++    if (t.z < 1e30f) {
++      if (t.w < 1e30f)
++        g_stack[top++] = c.w;
++      g_stack[top++] = c.z;
++    }
++    g_stack[top++] = c.y;
++  }
++
++  if (t.x < 1e30f) {
++    cur = c.x;
++    return true;
++  }
++
++  if (top == 0)
++    return false;
++
++  cur = g_stack[--top];
++  return true;
++}
++
++// Four boxes are read at once, and what the stack needs is packed into 32 bits:
++// 26 bits place, 6 bits count.
++bool trace(vec3 o, vec3 d, float t_min, float t_max, out Hit hit) {
++  vec3 inv = 1.0f / mix(d, vec3(1e-9f), lessThan(abs(d), vec3(1e-9f)));
++  vec3 oi = o * inv;
++  hit = Hit(t_max, ~0u, vec2(0.0f));
++
++  int top = 0;
++  uint cur = 0u;
++
++  while (!g_lost) {
++    if (++g_steps > MaxSteps) {
++      g_lost = true;
++      break;
++    }
++
++    if ((cur >> 26u) != 0u) {
++      leaf(cur, o, d, t_min, hit);
++      if (top == 0) break;
++      cur = g_stack[--top];
++    } else if (!inner(cur, inv, oi, hit.t, top)) {
++      break;
++    }
++  }
++
++  return hit.triangle != ~0u && !g_lost;
++}
++
++vec3 unpackE5(uint v) {
++  return vec3(v & 511u, (v >> 9u) & 511u, (v >> 18u) & 511u) * exp2(float(v >> 27u) - 24.0f);
++}
++
++vec4 sampleClass(uint place, vec2 uv, uint smp, float lod) {
++  return textureLod(sampler2DArray(t_classes[nonuniformEXT(place >> 10u)], s_samplers[smp]),
++    vec3(uv, float(place & 1023u)), lod);
++}
++
++vec3 around(uint place, vec3 d) { // a picture of all directions
++  vec2 uv = vec2(atan(d.y, d.x) * 0.15915494f + 0.5f, acos(clamp(d.z, -1.0f, 1.0f)) * 0.31830989f);
++  uv.y = clamp(uv.y, 0.002f, 0.998f);
++  return sampleClass(place, uv, sampler_repeat, 0.0f).rgb;
++}
++
++vec3 sky(vec3 d) {
++  if (tables.skyTexture == 0xffffu)
++    return mix(tables.skyLow, tables.skyHigh, clamp(d.z * 1.6f, 0.0f, 1.0f));
++  return around(tables.skyTexture, d) * tables.skyScale;
++}
++
++vec3 fog(vec3 c, float t) {
++  float f = 1.0f - exp(-max(0.0f, min(t, tables.fogEnd) - tables.fogStart) * tables.fogDensity);
++  return mix(c, tables.fogColour, f);
++}
++
++vec3 haze(vec3 o, vec3 d, float t) {
++  if (tables.hazeMultiplier <= 0.0f)
++    return vec3(0.0f);
++  vec3 sun = normalize(tables.hazeSun - o);
++  float angle = pow(clamp((dot(sun, d) + tables.hazeAngleStart) / (1.0f + tables.hazeAngleStart), 0.0f, tables.hazeAngleClamp), tables.hazeAngleCurve);
++  float k = angle * clamp(pow(t / tables.hazeDivider, tables.hazeDistanceCurve), 0.0f, 500.0f);
++  float top = t > tables.hazeFarDistance ? tables.hazeFar : tables.hazeNear;
++  return tables.hazeMultiplier * clamp(k * tables.hazeColour, vec3(tables.hazeLow), vec3(top));
++}
++
++// What glass seen in the glass shows of the city: read from the chapter's own cube, as the
++// game does, in the directions of the wall.
++vec3 glassInGlass(Material m, uint triangle, vec3 d, vec2 uv, float lod) {
++  Triangle q = triangles.t[triangle];
++  vec3 n = normalize(cross(q.e1, q.e2));
++  float facing = dot(n, d);
++  n = facing > 0.0f ? -n : n;
++  facing = min(abs(facing), 1.0f);
++
++  vec3 back = d + n * (2.0f * facing);
++  vec3 side = cross(n, vec3(0.0f, 0.0f, 1.0f));
++  side = dot(side, side) > 1e-4f ? normalize(side) : vec3(1.0f, 0.0f, 0.0f);
++  vec3 seen = around(tables.cubeTexture, vec3(dot(back, side), dot(back, cross(n, side)), dot(back, n)));
++
++  vec2 v[5];
++  for (int i = 0; i < 5; i++)
++    v[i] = unpackHalf2x16(m.values[i]);
++
++  float strength = v[1].y + (v[2].x - v[1].y) * pow(1.0f - facing, v[2].y);
++  vec3 bright = seen * seen * seen;
++  vec3 c = vec3(v[0], v[1].x) * (strength * mix(seen, bright * bright, v[3].x) - vec3(v[3].y, v[4]));
++
++  uint place = m.mirror & 0xffffu;
++  if (place != 0xffffu)
++    c *= sampleClass(place, uv, sampler_repeat, max(0.0f, lod + float(m.mirror >> 20u))).rgb;
++  return c;
++}
++
++// width: of the ray at the hit, world units. False: there is a hole.
++bool shade(Hit hit, vec3 d, float width, bool holes, out vec3 colour) {
++  Shade s = shades.s[hit.triangle];
++  Material m = tables.m[s.material & 0xffffu];
++  float a = 1.0f - hit.bc.x - hit.bc.y;
++  vec2 densities = unpackHalf2x16(s.densities);
++  vec2 widths = unpackHalf2x16(m.widths);
++
++  if ((flags & ViewCheapTextures) == 0u) {
++    // seen at a flat angle the ray covers more of the surface
++    Triangle q = triangles.t[hit.triangle];
++    float facing = abs(dot(normalize(cross(q.e1, q.e2)), d));
++    width /= sqrt(max(facing, 0.04f));
++  }
++
++  float foot = log2(width);
++  vec2 uv = s.uv0 * a + s.uv1 * hit.bc.x + s.uv2 * hit.bc.y;
++
++  vec2 t0 = unpackHalf2x16(m.tint0), t1 = unpackHalf2x16(m.tint1), t2 = unpackHalf2x16(m.tint2);
++  vec3 c = vec3(t0, t1.x);
++  vec3 glow = vec3(t1.y, t2);
++
++  uint place = m.textures & 0xffffu;
++  if (place != 0xffffu) {
++    vec4 t = sampleClass(place, uv, sampler_repeat, max(0.0f, foot + densities.x + widths.x));
++    if (holes && t.a < 0.5f)
++      return false;
++    c *= t.rgb;
++  }
++
++  place = m.textures >> 16u;
++  if (place != 0xffffu)
++    glow *= sampleClass(place, uv, sampler_repeat, max(0.0f, foot + densities.x + widths.y)).rgb;
++
++  if ((m.mirror & 0x10000u) != 0u && tables.cubeTexture != 0xffffu) {
++    vec3 more = glassInGlass(m, hit.triangle, d, uv, foot + densities.x);
++    if ((m.mirror & 0x20000u) != 0u)
++      glow = max(glow + more, vec3(0.0f));
++    else
++      c = max(c + more, vec3(0.0f));
++  }
++
++  if ((m.flags & 128u) == 0u) {
++    vec3 light;
++    place = s.material >> 16u;
++    if (place != 0xffffu) {
++      vec2 at = unpackUnorm2x16(s.light0) * a + unpackUnorm2x16(s.light1) * hit.bc.x + unpackUnorm2x16(s.light2) * hit.bc.y;
++      light = unpackE5(s.lightScale) * sampleClass(place, at, sampler_clamp, max(0.0f, foot + densities.y)).rgb;
++    } else {
++      light = unpackE5(s.light0) * a + unpackE5(s.light1) * hit.bc.x + unpackE5(s.light2) * hit.bc.y;
++    }
++    colour = c * light + glow;
++  } else {
++    colour = glow;
++  }
++  return true;
++}
++
++vec3 camera(vec2 p) {
++  vec2 s = p / vec2(size) * 2.0f - 1.0f;
++  return normalize(forward + right * s.x - up * s.y);
++}
++
++// Colour along a ray. before: way to its start, for the width of the ray. way: to what is seen, -1 sky
++vec3 look(vec3 o, vec3 d, float before, out float way) {
++  float from = 0.01f;
++  for (uint i = 0u; i < 4u; i++) {
++    Hit hit;
++    if (!trace(o, d, from, 200000.0f, hit))
++      break;
++    way = before + hit.t;
++    bool holes = (triangles.t[hit.triangle].flags & 1u) != 0u;
++    vec3 c;
++    if (shade(hit, d, way * cone, holes && i < 3u, c))
++      return fog(c, hit.t) + haze(o, d, hit.t);
++    from = hit.t + 0.5f;
++  }
++  way = -1.0f;
++  return sky(d) + haze(o, d, 65535.0f);
++}
++
++void store(uvec2 p, vec3 c, float way, uint plane) {
++  if ((flags & ViewDirect) != 0u)
++    imageStore(i_direct, ivec2(p), vec4(c, 1.0f));
++  else
++    imageStore(i_rays, ivec2(p), uvec4(packRay(c, way, plane), 0u, 0u));
++}
++
++void main() {
++  uvec2 p = gl_GlobalInvocationID.xy;
++  if (any(greaterThanEqual(p, rays)))
++    return;
++
++  // the place in the big picture, and the pixel there
++  vec2 ratio = vec2(size) / vec2(rays);
++  vec2 place = (vec2(p) + 0.5f + shift) * ratio;
++  ivec2 at = clamp(ivec2(place), ivec2(0), ivec2(size) - 1);
++  uint plane = texelFetch(t_planes, at, 0).x;
++  float way;
++
++  if ((flags & ViewRawPrimary) != 0u) {
++    vec3 c = look(eye, camera(place), 0.0f, way);
++    if ((flags & ViewShowWork) != 0u) {
++      imageStore(i_direct, ivec2(p), vec4(0.0f, 0.0f, 0.0f, max(way, 0.0f) * cone * 0.001f));
++      return;
++    }
++    store(p, c * tables.cubeScale, way, plane);
++    return;
++  }
++
++  if (plane == 0u && (flags & ViewDirect) == 0u) {
++    // the other pixels this ray stands for
++    ivec2 lo = ivec2(p * size / rays);
++    ivec2 hi = ivec2((p + 1u) * size / rays) - 1;
++    for (int y = lo.y; y <= hi.y && plane == 0u; y++) {
++      for (int x = lo.x; x <= hi.x && plane == 0u; x++) {
++        plane = texelFetch(t_planes, ivec2(x, y), 0).x;
++        if (plane != 0u)
++          place = vec2(x, y) + 0.5f;
++      }
++    }
++  }
++
++  if (plane == 0u) {
++    if ((flags & ViewDirect) == 0u)
++      imageStore(i_rays, ivec2(p), uvec4(0u));
++    return;
++  }
++
++  Plane g = planes.p[plane - 1u];
++  vec3 d = camera(place);
++  float facing = dot(g.n, d);
++  vec3 n = facing > 0.0f ? -g.n : g.n;
++  float t0 = (g.d - dot(g.n, eye)) / facing;
++
++  // too far away for a calm picture, the glass keeps its still one
++  if ((flags & ViewNoFade) == 0u && t0 * cone >= fade_end) {
++    imageStore(i_rays, ivec2(p), uvec4(0u));
++    return;
++  }
++
++  vec3 c = look(eye + d * t0 + n * 0.5f, reflect(d, n), t0, way);
++
++  if (g_lost) {
++    if ((flags & ViewDirect) == 0u)
++      imageStore(i_rays, ivec2(p), uvec4(0u));
++    return;
++  }
++
++  if ((flags & ViewShowWork) != 0u) {
++    c = vec3(float(g_steps) * 0.001f, t0 * 1e-5f, 0.0f);
++    imageStore(i_direct, ivec2(p), vec4(c, max(way, 0.0f) * cone * 0.001f));
++    return;
++  }
++
++  store(p, c * tables.cubeScale, way, plane);
++}
+diff --git a/src/d3d9/shaders/d3d9_city_solid.vert b/src/d3d9/shaders/d3d9_city_solid.vert
+new file mode 100644
+index 0000000..4793bd9
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_city_solid.vert
+@@ -0,0 +1,7 @@
++#version 460
++#extension GL_GOOGLE_include_directive : require
++#include "d3d9_city_vertex.glsl"
++
++void main() {
++  gl_Position = view_projection * vec4(points.p[gl_VertexIndex], 1.0f);
++}
+diff --git a/src/d3d9/shaders/d3d9_city_vertex.glsl b/src/d3d9/shaders/d3d9_city_vertex.glsl
+new file mode 100644
+index 0000000..1aacad8
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_city_vertex.glsl
+@@ -0,0 +1,8 @@
++#include "d3d9_city_common.glsl"
++
++layout(push_constant, scalar) uniform push_data_t {
++  mat4 view_projection;
++  Corners corners;
++  Points points;
++  uint sampler_mask, flags;
++};
+-- 
+2.54.0.windows.1
+

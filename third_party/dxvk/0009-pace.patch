@@ -1,0 +1,327 @@
+From aa2d6fd2e16fcdb80d8fb31b1dd3198d97d3fff5 Mon Sep 17 00:00:00 2001
+Date: Mon, 28 Dec 2026 08:47:52 -0700
+Subject: [PATCH] [dxvk] Count where the time of every picture goes
+
+Fifteen growing numbers: the calls that hand over, show and get back a picture, the driver's Anti-Lag, and the card.
+Always on, about 20 clock reads per picture. DxvkPaceTimes gives them to the game module, which says in its log what
+held the pictures up when the pace gets stuck at 10 ms.
+
+---
+ src/d3d9/d3d9.def           |  1 +
+ src/d3d9/d3d9.sym           |  1 +
+ src/d3d9/d3d9_main.cpp      |  7 ++++
+ src/d3d9/d3d9_swapchain.cpp | 10 ++++--
+ src/dxvk/dxvk_antilag.cpp   | 11 ++++++-
+ src/dxvk/dxvk_presenter.cpp | 26 +++++++++++++--
+ src/dxvk/dxvk_queue.cpp     |  8 ++++-
+ src/util/util_pace.h        | 66 +++++++++++++++++++++++++++++++++++++
+ 8 files changed, 124 insertions(+), 6 deletions(-)
+ create mode 100644 src/util/util_pace.h
+
+diff --git a/src/d3d9/d3d9.def b/src/d3d9/d3d9.def
+index d3c0684..a0fb59e 100644
+--- a/src/d3d9/d3d9.def
++++ b/src/d3d9/d3d9.def
+@@ -31,5 +31,6 @@ EXPORTS
+ 
+   DxvkAntiLagInput
+   DxvkAntiLagStatus
++  DxvkPaceTimes
+   DxvkOutputSetConfig
+   DxvkOutputGetStatus
+diff --git a/src/d3d9/d3d9.sym b/src/d3d9/d3d9.sym
+index 4179292..b4d3d3e 100644
+--- a/src/d3d9/d3d9.sym
++++ b/src/d3d9/d3d9.sym
+@@ -22,6 +22,7 @@
+     Direct3DCreate9On12Ex;
+     DxvkAntiLagInput;
+     DxvkAntiLagStatus;
++    DxvkPaceTimes;
+     DxvkOutputSetConfig;
+     DxvkOutputGetStatus;
+ 
+diff --git a/src/d3d9/d3d9_main.cpp b/src/d3d9/d3d9_main.cpp
+index b941cfb..fcce056 100644
+--- a/src/d3d9/d3d9_main.cpp
++++ b/src/d3d9/d3d9_main.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "d3d9_annotation.h"
+ 
++#include "../util/util_pace.h"
++
+ class D3DFE_PROCESSVERTICES;
+ using PSGPERRORID = UINT;
+ 
+@@ -39,6 +41,11 @@ extern "C" {
+     return antiLag ? antiLag->status() : 0;
+   }
+ 
++  // Where the time of the pictures goes, see util_pace.h. Valid as long as the module is loaded.
++  DLLEXPORT const void* __stdcall DxvkPaceTimes(void) {
++    return &dxvk::pace::g_times;
++  }
++
+   DLLEXPORT void __stdcall DxvkOutputSetConfig(float paperWhiteNits, int encodeMode, float ditherStrength) {
+     dxvk::D3D9SwapChainEx::SetOutputConfig(paperWhiteNits, encodeMode, ditherStrength);
+   }
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index 2100b83..63fcdec 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -1,4 +1,5 @@
+ #include "../util/util_frametimes.h"
++#include "../util/util_pace.h"
+ #include "d3d9_swapchain.h"
+ #include "d3d9_surface.h"
+ #include "d3d9_monitor.h"
+@@ -920,7 +921,9 @@ namespace dxvk {
+ 
+   void D3D9SwapChainEx::PresentImage(UINT SyncInterval) {
+     const double enter = frametimes::now();
+-    m_parent->Flush();
++    { pace::Scope time(pace::Flush);
++      m_parent->Flush();
++    }
+ 
+     // Retrieve the image and image view to present
+     VkResult status = VK_SUCCESS;
+@@ -933,7 +936,9 @@ namespace dxvk {
+     Rc<DxvkImage> backBuffer;
+ 
+     double flushed = frametimes::now();
+-    status = m_wctx->presenter->acquireNextImage(sync, backBuffer);
++    { pace::Scope time(pace::AcquireFront);
++      status = m_wctx->presenter->acquireNextImage(sync, backBuffer);
++    }
+     double acquired = frametimes::now();
+ 
+     if (status >= 0 && status != VK_NOT_READY) {
+@@ -1210,6 +1215,7 @@ namespace dxvk {
+ 
+   void D3D9SwapChainEx::SyncFrameLatency() {
+     // Wait for the sync event so that we respect the maximum frame latency
++    pace::Scope time(pace::Latency);
+     m_wctx->frameLatencySignal->wait(m_wctx->frameId - GetActualFrameLatency());
+   }
+ 
+diff --git a/src/dxvk/dxvk_antilag.cpp b/src/dxvk/dxvk_antilag.cpp
+index b359c6b..0448688 100644
+--- a/src/dxvk/dxvk_antilag.cpp
++++ b/src/dxvk/dxvk_antilag.cpp
+@@ -1,5 +1,8 @@
+ #include "dxvk_antilag.h"
+ 
++#include "../util/util_frametimes.h"
++#include "../util/util_pace.h"
++
+ #include "../wsi/wsi_window.h"
+ 
+ namespace dxvk {
+@@ -40,7 +43,13 @@ namespace dxvk {
+     // The driver may sleep here. It needs no queue access or external
+     // device lock, and submission must be able to make progress.
+     lock.unlock();
+-    update(VK_ANTI_LAG_STAGE_INPUT_AMD, frameId);
++
++    const double traceStart = frametimes::now();
++    { pace::Scope time(pace::Input);
++      update(VK_ANTI_LAG_STAGE_INPUT_AMD, frameId);
++    }
++    pace::add(pace::Inputs, 1u);
++    frametimes::event("input", frameId, traceStart);
+     m_completedInput = frameId;
+   }
+ 
+diff --git a/src/dxvk/dxvk_presenter.cpp b/src/dxvk/dxvk_presenter.cpp
+index 7eb46d4..1000e67 100644
+--- a/src/dxvk/dxvk_presenter.cpp
++++ b/src/dxvk/dxvk_presenter.cpp
+@@ -3,6 +3,8 @@
+ #include "dxvk_device.h"
+ #include "dxvk_presenter.h"
+ 
++#include "../util/util_frametimes.h"
++#include "../util/util_pace.h"
+ #include "../util/util_sleep.h"
+ 
+ #include "../wsi/wsi_window.h"
+@@ -286,15 +288,30 @@ namespace dxvk {
+     if (m_hasIncrementalPresent && !m_presentRepaint && m_acquireStatus == VK_SUCCESS && rectCount)
+       regionInfo.pNext = const_cast<void*>(std::exchange(info.pNext, &regionInfo));
+ 
++    const double traceStart = frametimes::now();
++
+     if (latencyFrameId) {
++      pace::Scope time(pace::Marker);
++
+       if (m_antiLag)
+         m_antiLag->present(latencyFrameId);
+       else
+         setLatencyMarker(latencyFrameId, VK_LATENCY_MARKER_PRESENT_START_NV);
++    } else if (m_antiLag && m_antiLag->enabled()) {
++      pace::add(pace::Skipped, 1u);
+     }
+ 
+-    VkResult status = m_vkd->vkQueuePresentKHR(
+-      m_device->queues().graphics.queueHandle, &info);
++    const double traceMarked = frametimes::now();
++    VkResult status;
++
++    { pace::Scope time(pace::Present);
++      status = m_vkd->vkQueuePresentKHR(
++        m_device->queues().graphics.queueHandle, &info);
++    }
++
++    pace::add(pace::Pictures, 1u);
++    const double tracePresented = frametimes::now();
++    double traceReleased = tracePresented;
+ 
+     if (m_antiLag)
+       m_antiLag->endFrame(this, latencyFrameId, status);
+@@ -345,12 +362,16 @@ namespace dxvk {
+     if (status == VK_SUCCESS) {
+       PresenterSync& nextSync = m_semaphores.at(m_frameIndex);
+       waitForSwapchainFence(nextSync);
++      traceReleased = frametimes::now();
+ 
++      pace::Scope time(pace::Acquire);
+       m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+         m_swapchain, std::numeric_limits<uint64_t>::max(),
+         nextSync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+     }
+ 
++    frametimes::event("show", frameId, traceStart, traceMarked, tracePresented, traceReleased, double(latencyFrameId));
++
+     // Recreate the swapchain on the next acquire, even if we get suboptimal.
+     // There is no guarantee that suboptimal state is returned by both functions.
+     std::lock_guard lock(m_surfaceMutex);
+@@ -2118,6 +2139,7 @@ namespace dxvk {
+     if (!sync.fenceSignaled)
+       return;
+ 
++    pace::Scope time(pace::Release);
+     VkResult vr = m_vkd->vkWaitForFences(m_vkd->device(),
+       1, &sync.fence, VK_TRUE, ~0ull);
+ 
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index 2470cad..64c9740 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -1,4 +1,5 @@
+ #include "../util/util_frametimes.h"
++#include "../util/util_pace.h"
+ #include "dxvk_device.h"
+ #include "dxvk_queue.h"
+ 
+@@ -133,6 +134,7 @@ namespace dxvk {
+       DxvkSubmitEntry entry;
+ 
+       { std::unique_lock<dxvk::mutex> lock(m_mutex);
++        pace::Scope time(pace::SubmitIdle);
+ 
+         m_appendCond.wait(lock, [this] {
+           return m_stopped.load() || !m_submitQueue.empty();
+@@ -155,6 +157,7 @@ namespace dxvk {
+           m_callback(true);
+ 
+         if (entry.submit.cmdList != nullptr) {
++          pace::Scope time(pace::Submit);
+           status = entry.submit.cmdList->submit(
+             m_semaphores, m_timelines);
+           entry.timelines = m_timelines;
+@@ -214,6 +217,7 @@ namespace dxvk {
+ 
+       if (m_finishQueue.empty()) {
+         auto t0 = dxvk::high_resolution_clock::now();
++        pace::Scope time(pace::CardIdle);
+ 
+         m_submitCond.wait(lock, [this] {
+           return m_stopped.load() || !m_finishQueue.empty();
+@@ -243,7 +247,9 @@ namespace dxvk {
+ 
+           // Treat a timeout here as DEVICE_LOST. Sometimes we just don't get
+           // DEVICE_LOST from the driver for some reason.
+-          status = vk->vkWaitSemaphores(vk->device(), &waitInfo, submissionTimeout);
++          { pace::Scope time(pace::Card);
++            status = vk->vkWaitSemaphores(vk->device(), &waitInfo, submissionTimeout);
++          }
+ 
+           if (status == VK_TIMEOUT) {
+             Logger::err("DxvkSubmissionQueue: Timeout occured, GPU likely hung.");
+diff --git a/src/util/util_pace.h b/src/util/util_pace.h
+new file mode 100644
+index 0000000..172de9f
+--- /dev/null
++++ b/src/util/util_pace.h
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++
++#include "util_time.h"
++
++namespace dxvk::pace {
++
++  // Where the time between two pictures goes. Always counted: a clock read
++  // costs 20 ns and there are about 20 per picture. Every number only grows
++  // and wraps around, so that readers on any thread take differences and
++  // nobody ever has to reset or lock anything. Order is known to the game
++  // module (src/rate/pace.h of Unbound), so only add at the end.
++  enum Id : uint32_t {
++    // Counted in ticks of the performance counter
++    Flush,          // render thread, handing over the rest of the picture
++    AcquireFront,   // render thread, until the present before is through
++    Latency,        // render thread, until the picture before is complete
++    Input,          // game thread, inside the driver's Anti-Lag INPUT
++    Marker,         // submit thread, inside the driver's Anti-Lag PRESENT
++    Present,        // submit thread, vkQueuePresentKHR
++    Release,        // submit thread, until the screen gives the image back
++    Acquire,        // submit thread, vkAcquireNextImageKHR
++    Submit,         // submit thread, vkQueueSubmit
++    SubmitIdle,     // submit thread, nothing to do
++    Card,           // queue thread, until the card is done
++    CardIdle,       // queue thread, nothing on the card
++    // Counted in calls
++    Pictures,
++    Inputs,
++    Skipped,        // pictures without a marker while Anti-Lag is on
++    Count
++  };
++
++  struct Times {
++    uint32_t size = sizeof(Times);
++    uint32_t count = Count;
++    std::atomic<uint32_t> value[Count] = { };
++  };
++
++  inline Times g_times;
++
++  inline uint32_t now() {
++    return uint32_t(high_resolution_clock::get_counter());
++  }
++
++  inline void add(Id id, uint32_t amount) {
++    // Every number has one writer at a time
++    auto& v = g_times.value[id];
++    v.store(v.load(std::memory_order_relaxed) + amount, std::memory_order_relaxed);
++  }
++
++  /** Adds the time until the end of the block. */
++  class Scope {
++  public:
++    explicit Scope(Id id) : m_id(id), m_start(now()) { }
++    ~Scope() { add(m_id, now() - m_start); }
++    Scope(const Scope&) = delete;
++    Scope& operator = (const Scope&) = delete;
++  private:
++    Id       m_id;
++    uint32_t m_start;
++  };
++
++}
+-- 
+2.54.0.windows.1
+
