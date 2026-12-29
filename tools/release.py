@@ -191,7 +191,7 @@ def package(work, out, renderer, licences):
         (stage/setup.name).write_bytes(installer)
         archive(stage/f'Unbound-{VERSION}-manual.zip', manual)
         archive(stage/f'Unbound-{VERSION}-symbols.zip', pdbs)
-        sums = ''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\r\n'
+        sums = ''.join(f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n'
                        for p in sorted(stage.iterdir())).encode('ascii')
         inspect('SHA256SUMS.txt', sums)
         (stage/'SHA256SUMS.txt').write_bytes(sums)
