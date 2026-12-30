@@ -19,7 +19,7 @@ The side jump speeds are at 0.2, 0.5 and 1 s. “Repaired” applies to the name
 | Side step or slide out of a kick | At the same moment hold sideways and jump, or crouch | Slide ends, speed 328 | Both work at +842 ms, slide ends, 328 | Both repaired at +842 ms, slide ends, 331 |
 | Weapon switch after a kick | Reach for a weapon just as the kick ends | Missed disarm then jump works | Three polls for the jump | Repaired at +842 ms, eight polls for the jump |
 | Roll off a ledge | Roll on landing at a drop, jump as the roll ends | At +9 ms, 4/4 at 333 | Repaired, 0/5 → 4/4 | Repaired, 0/3 → 4/4 |
-| Damage over a gap | Hit wire, jump as the stumble ends | Backward 368, up 630 | Repaired jump, backward 0 | Repaired jump, backward 0 |
+| Damage over a gap | Hit wire, jump as the stumble ends | Backward 368, up 630 | Backward 280, up 630 | Backward 262, up 630 |
 | Bullet | Jump when the hit animation ends | Landed before it ended | Untested, no airborne exit | Untested, no airborne exit |
 | Pickup or drop | Switch weapon in a jump and jump again | No extra jump in 9 | Same in 10 | Same in 10 |
 | Use glitch | Burst use on a valve while crouching (also right after a slide or coil) | 9/9 skipped | Repaired, 0/9 → 9/9 | Repaired, 0/9 → 9/9 |
@@ -27,7 +27,7 @@ The side jump speeds are at 0.2, 0.5 and 1 s. “Repaired” applies to the name
 | Climb, turn and jump | Jump head-on at a wall, quick turn and jump | Rise 366 | Same, 366 | Same, 365 |
 | Climb and side jump | Strafe, jump out of a climb and catch a wall run | Rise 250 | Differs by +2.1% | Differs by +3.3% |
 | Infinite climb | Alternate wall climb, side jump, wall run and turn | No full loop verified | Untested | Untested |
-| Springboard | Jump from a low step onto a higher one | 20 attempts missed the second step | Untested | Untested |
+| Springboard | Jump from a low step onto a higher one | Office race: 6/6, rise 429 | 6/6, rise 429 | 6/6, rise 429 |
 | Swing turn | Quick turn as the swing starts | Turns 3/3 in 1.33 s | 3/3 in 1.31 s | 3/3 in 1.29 s |
 | Vault with turn | Turn near the far edge of a vault | Exit 522, rise 45 | Same, 522 and 45 | Same, 525 and 45 |
 | Coil | Crouch during a running jump | Rise 150 | Rise 152 | Rise 151 |
@@ -199,6 +199,8 @@ and on 76, 176–177 and 609–616 with it on. Z was 630 throughout. At
 62 Hz the sweep bounced back from the obstacle. On shorter steps it
 stopped at Y 1816 before the animation ended. The rule restores the
 speed at that exit. It cannot recover momentum already lost to collision.
+With StockWindows and MoveTiming on, 0.9.0 leaves it at 368 / 280 / 262
+backward, 6/6 jumps each. The gap exists before the stumble ends.
 The split persisted at seven starting heights from 8030 to 8100 and
 at X −22415 with five jump taps 9 ms apart. At 8050 the fall origin moved down by 927 / 943 / 948 units.
 
@@ -266,6 +268,8 @@ movement samples including standing use matched with the setting off and on.
 
 ## Other routes
 
+In the Office race (TT_CranesD01_p) springboard, vault and upper roof
+worked 6/6 at 62, 144 and 500 Hz with a rise of 429 each.
 The springboard needs a low step near 64, a second ledge 80–148 high
 and spacing within 20 of 112. TdMove_SpringBoard.CanDoMove checks
 time to the first step from recent speed, then traces for the second.

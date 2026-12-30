@@ -427,6 +427,20 @@ void Reports() {
     assert(waves.Align(f, 10.045).voices[Frame::Step].at == 10.050); // a report that begins before the step
     f.voices[Frame::Step].at = 10.1;
     assert(waves.Align(f, 11).voices[Frame::Step].at == 10.1); // long over
+
+    // A step starts the stream even when the worker wakes after its 20 ms.
+    Frame g{};
+    g.slot = 0;
+    g.feel = Full;
+    g.updated = 20.03;
+    assert(!WaveDue(g, 20.03)); // nothing to feel
+    g.voices[Frame::Step] = { Event::Foot, 20, .1f, .1f, HapticKind::LedgeTick };
+    assert(g.voices[Frame::Step].Age(20.03) < 0 && WaveDue(g, 20) && WaveDue(g, 20.03) && !WaveDue(g, 20.051) && !WaveDue(g, 19.99));
+    g.feel = Off;
+    assert(!WaveDue(g, 20.03));
+    g.feel = Full;
+    g.slot = -1;
+    assert(!WaveDue(g, 20.03));
 }
 
 int main() {

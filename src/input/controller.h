@@ -195,6 +195,17 @@ inline StereoSample Audio(const Frame& frame, double now, uint32_t base) {
     return { std::clamp(l, -.95f, .95f), std::clamp(r, -.95f, .95f) };
 }
 
+constexpr double kWaveLate = .05; // a wave that begins this late still plays from its start
+
+// A footstep is over after 20 ms, sooner than the worker may wake after silence. It counts as due for longer,
+// or the first step would start no stream and never be felt.
+inline bool WaveDue(const Frame& f, double now) {
+    if (f.feel != Full || !f.Live(now)) return false;
+    for (const auto& pulse : f.voices)
+        if (pulse.event != Event::None && now >= pulse.at && now - pulse.at < kWaveLate) return true;
+    return false;
+}
+
 // A wireless report is fixed once it is sent, and a footstep is shorter than one. A new wave therefore begins
 // with the next report and keeps that shift, or part of it would fall into the past.
 class ReportWaves {
@@ -206,7 +217,7 @@ public:
             auto& k = known[i];
             if (pulse.at != k.at) {
                 const double age = start - pulse.at;
-                k = { pulse.at, age > 0 && age < .05 ? age : 0 };
+                k = { pulse.at, age > 0 && age < kWaveLate ? age : 0 };
             }
             pulse.at += k.shift;
         }

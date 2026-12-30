@@ -277,7 +277,7 @@ DWORD WINAPI Output(void*) {
         }
         // Publish readiness only once the writer has the desired audio route.
         if (!usb) accepting = speakerNow;
-        if (!usb && ((speakerNow && !radio.Empty()) || (waves && (mix.playing || base)))) {
+        if (!usb && ((speakerNow && !radio.Empty()) || (waves && (mix.playing || base || WaveDue(frame, now))))) {
             if (!wireless.Play(*device, FillWireless)) {
                 static bool warned;
                 if (!warned) ub::Log("DualSense: wireless sound worker unavailable");

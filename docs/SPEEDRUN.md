@@ -95,12 +95,19 @@ Measured on Steam PC `1.0.1.0`, `2560×1440`, in fully loaded `TT_EdgeA01_p` (pl
 
 ### Remaining differences and unverified tricks
 
-These tests in **Every frame** mode fell outside the 1% goal or gave different outcomes from 62 Hz.
+Measured again for 0.9.0 in **Every frame** mode, six to twelve scripted tries per rate. These still differ from 62 Hz by more than 1%. In **Original (62 Hz)** mode they behave like the original.
 
-- At 500 Hz, the early-strafe alternating side jump differed by −18% and the forward hop by −1.9%.
-- At 500 Hz, the second and third wall boosts differed by −1.5% and −2.5%. With 740 ms between boosts, the triple worked 4/6 times at 62 Hz, 3/6 at 144 Hz and 0/6 at 500 Hz.
-- At 144 and 500 Hz, the barbed-wire stumble jump lost its backward bounce. The backward speed fell from 368 to 0.
-- The climb and side jump gained 2.1% in height at 144 Hz and 3.3% at 500 Hz. Zip-line crouch exit speed rose by 1.4% and 1.6% respectively.
-- At 144 Hz, the jump window after a weapon switch lasted 20.83 ms instead of 16.13 ms.
+| Move | 62 Hz | 144 Hz | 500 Hz |
+|---|---:|---:|---:|
+| Alternating side jump with early strafe, last jump | 748 | 727 | 611 |
+| Forward hop, second jump | 558 | 559 | 548 |
+| Second wall boost | 936 | 926 | 921 |
+| Third wall boost, 890 ms apart | 766, 8/12 | 773, 12/12 | 746, 12/12 |
+| Third wall boost, 740 ms apart | 8/12 | 6/12 | 0/12 |
+| Barbed-wire stumble jump, backward speed | 368 | 280 | 262 |
+| Climb and side jump, height gained | 250 | 256 | 259 |
+| Crouch off a zip line, exit speed | 533 | 540 | 541 |
+| Jump window after a weapon switch | 16.1 ms | 20.8 ms | 16.0 ms |
 
-- **Unverified:** pole kick, bullet-hit airborne exit, weapon pickup/drop over a long drop, infinite climb loop, springboard, door barge opening, stall-induced beamers, physical scroll-wheel binds, other buttons/lifts and longer unobstructed slides.
+- **Works:** the springboard reached the same height at 62, 144 and 500 Hz, 6/6 each.
+- **Unverified:** pole kick, bullet-hit airborne exit, weapon pickup/drop over a long drop, infinite climb loop, door barge opening, stall-induced beamers, a physical scroll wheel (scripted wheel jumps work), lift rides and longer unobstructed slides.

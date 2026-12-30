@@ -277,12 +277,42 @@ static void Clock() {
 // The worker from controller.cpp with a stand-in pad and a published player.
 static io::Latest<Pulse> g_step;
 
+static bool Felt(const fake::Report& r) {
+    if (r.Sound())
+        for (int i = 0; i < 128; ++i)
+            if (std::abs(int8_t(r.bytes[12 + i])) > 2) return true;
+    return false;
+}
+
+// After silence the worker can wake when a 20 ms step is already over. The step still has to be felt.
+// Many tries, because a stalled computer may add the other 28 ms. Without the longer limit none can work.
+static bool FirstStep(int quiet) {
+    for (int n = 0; n < 20; ++n) {
+        if (!fake::Until([&] { return Threads() == quiet; })) return false;
+        fake::Take();
+        g_step.Store({ Event::Foot, io::SteadyNowSec() - .022, .5f, .25f, HapticKind::LedgeTick });
+        const bool felt = fake::Until([] {
+            for (const auto& r : fake::Take())
+                if (Felt(r)) return true;
+            return false;
+        }, 300);
+        g_step.Store({});
+        if (felt) return true;
+    }
+    return false;
+}
+
 // Every footstep arrives whole, from the first sample of a report on, wherever it falls between two reports.
 static void Steps() {
     const Pulse still{};
     double worst = 0, sum = 0;
-    int found = 0;
+    int found = 0, repeats = 0;
     constexpr int count = 40;
+    // The end of an earlier wave can still be on its way.
+    for (double last = io::SteadyNowSec(); io::SteadyNowSec() - last < .08; Sleep(2))
+        for (const auto& r : fake::Take())
+            if (Felt(r)) last = io::SteadyNowSec();
+    pad->TakeSoundStats();
     for (int n = 0; n < count; ++n) {
         fake::Take();
         const Pulse step{ Event::Foot, io::SteadyNowSec(), .5f, .25f, HapticKind::LedgeTick };
@@ -290,29 +320,43 @@ static void Steps() {
         Sleep(75 + n * 7 % 23);
         std::vector<int8_t> left, right;
         std::vector<double> at;
-        for (const auto& r : fake::Take()) {
-            if (!r.Sound()) continue;
-            at.push_back(r.at);
-            for (int i = 0; i < 64; ++i) left.push_back(int8_t(r.bytes[12 + 2 * i])), right.push_back(int8_t(r.bytes[13 + 2 * i]));
-        }
         size_t first = 0;
-        while (first < left.size() && std::abs(left[first]) < 2) ++first;
+        // A slow computer sends the rest later. How late a step may start is checked below.
+        bool whole = fake::Until([&] {
+            for (const auto& r : fake::Take()) {
+                if (!r.Sound()) continue;
+                at.push_back(r.at);
+                for (int i = 0; i < 64; ++i) left.push_back(int8_t(r.bytes[12 + 2 * i])), right.push_back(int8_t(r.bytes[13 + 2 * i]));
+            }
+            while (first < left.size() && std::abs(left[first]) < 2) ++first;
+            return first / 32 * 32 + 60 <= left.size();
+        }, 1000);
         first = first / 32 * 32;
-        bool whole = first + 60 <= left.size();
         for (int i = 0; whole && i < 60; ++i) {
             const auto v = SampleHaptic(HapticKind::LedgeTick, double(i) / kBtHapticsRate, 1);
             whole = std::abs(left[first + i] - .5 * 127 * v.left) < 1.6 && std::abs(right[first + i] - .25 * 127 * v.right) < 1.6;
         }
+        const double late = first / 64 < at.size() ? at[first / 64] - step.at : 1;
+        // Reports follow every 21 ms. After a stall of 50 ms the program sends only the rest of a step (ReportWaves),
+        // and a full queue gives up its oldest report. Then this step again, a few times at most.
+        double gap = 0, before = step.at;
+        for (const double t : at) gap = std::max(gap, t - before), before = t;
+        if ((gap >= .05 || pad->TakeSoundStats().dropped) && repeats < 5) {
+            ++repeats, --n;
+            continue;
+        }
         CHECK(whole);
-        if (!whole) continue;
-        const double late = at[first / 64] - step.at;
+        if (!whole) {
+            std::printf("step %d: %.1f ms late, %zu samples from %zu, longest gap %.1f ms\n", n, 1e3 * late, left.size(), first, 1e3 * gap);
+            continue;
+        }
         worst = std::max(worst, late);
         sum += late;
         ++found;
     }
     g_step.Store(still);
-    std::printf("footstep to report: %.1f ms on average, %.1f ms at most\n", 1e3 * sum / std::max(found, 1), 1e3 * worst);
-    CHECK(found == count && worst < .06);
+    std::printf("footstep to report: %.1f ms on average, %.1f ms at most, %d repeated\n", 1e3 * sum / std::max(found, 1), 1e3 * worst, repeats);
+    CHECK(found == count && worst < .05);
 }
 
 static void Game() {
@@ -354,6 +398,7 @@ static void Game() {
     };
     std::vector<short> voice(4000);
     for (int i = 0; i < 4000; ++i) voice[i] = short(20000 * std::sin(i * .3));
+    const std::vector<short> twoSeconds(16000, 9000); // to be cut short: half that time is enough on a slow computer too
     auto sounds = [] {
         int n = 0;
         for (const auto& r : fake::Take()) n += r.Sound();
@@ -382,17 +427,18 @@ static void Game() {
 
         // The source pauses with audio still queued, then resumes during
         // the stream's silent tail. The pad needs the same route again.
-        CHECK(RadioBlock(voice.data(), 4000, 1, 8000, 1, 11));
+        CHECK(RadioBlock(twoSeconds.data(), 16000, 1, 8000, 1, 11));
         CHECK(fake::Until([&] { return sounds() > 0; }));
         RadioBlock(nullptr, 0, 0, 0, 0, 11);
-        CHECK(fake::Until([] { return radio.Empty(); }, 150));
+        CHECK(fake::Until([] { return radio.Empty(); }, 1000));
         fake::Take();
         CHECK(RadioBlock(voice.data(), 800, 1, 8000, 1, 11));
         CHECK(fake::Until([] {
             for (const auto& r : fake::Take())
                 if (!r.Sound() && r.bytes[3 + kOffAudioFlags] == 0x30) return true;
             return false;
-        }, 150));
+        }, 1000));
+        CHECK(FirstStep(quiet));
         CHECK(fake::Until([&] { return Threads() == quiet; }));
         Steps();
         const std::vector<short> speech(40000, 9000); // the same while a voice plays: one stream, no extra wait
@@ -428,17 +474,17 @@ static void Game() {
         CHECK(fake::Until([&] { return (back += sounds()) > 3; }));
         g_step.Store({});
         CHECK(fake::Until([&] { return Threads() == quiet; }));
-        CHECK(RadioBlock(voice.data(), 4000, 1, 8000, 1));
+        CHECK(RadioBlock(twoSeconds.data(), 16000, 1, 8000, 1));
         CHECK(fake::Until([&] { return Threads() == quiet + 1; }));
         const HWND foreground = g_window.exchange(nullptr);
-        CHECK(fake::Until([&] { return Threads() == quiet && radio.Empty() && !accepting; }, 200));
+        CHECK(fake::Until([&] { return Threads() == quiet && radio.Empty() && !accepting; }, 1000));
         CHECK(RadioRoute() == SpeakerOff); // another program in front: the main mix keeps every voice
         g_window = foreground;
         CHECK(fake::Until([] { return accepting.load(); }));
-        CHECK(RadioBlock(voice.data(), 4000, 1, 8000, 1, 3));
+        CHECK(RadioBlock(twoSeconds.data(), 16000, 1, 8000, 1, 3));
         CHECK(fake::Until([&] { return Threads() == quiet + 1; }));
         playing = false; // No more frames from the game. Park everything.
-        CHECK(fake::Until([&] { return Threads() == quiet && radio.Empty() && !accepting; }, 200));
+        CHECK(fake::Until([&] { return Threads() == quiet && radio.Empty() && !accepting; }, 1000));
         playing = true;
     });
     run(fake::device, false, [&] {
