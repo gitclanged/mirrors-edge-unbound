@@ -12,7 +12,7 @@ Graphics and Engine
 • Multithreaded PhysX
 • Faster startup and respawns
 • HDR
-• FSR 3.1, FSR 4, DLSS, XeSS
+• FSR 3.1 (FSR 4, DLSS and XeSS are planned)
 • SMAA and supersampling
 • Ambient occlusion, contact shadows
 • Building, window and floor reflections
