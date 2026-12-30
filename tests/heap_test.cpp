@@ -297,7 +297,8 @@ static void Exits(const char* self) {
         STARTUPINFOA si{ sizeof si }; PROCESS_INFORMATION pi;
         if (!CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { Expect(false, "start child"); return; }
         DWORD code = 0;
-        if (WaitForSingleObject(pi.hProcess, 5000) != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 9); ++bad; printf("child %d hangs\n", i); }
+        // Two cores and the long time slices of Windows Server need up to 4.4 s for this. A real hang never ends.
+        if (WaitForSingleObject(pi.hProcess, 60000) != WAIT_OBJECT_0) { TerminateProcess(pi.hProcess, 9); ++bad; printf("child %d hangs\n", i); }
         else { GetExitCodeProcess(pi.hProcess, &code); if (code == 3 || (code & 0xF0000000u) == 0xC0000000u) { ++bad; printf("child %d: exit code %08lX\n", i, code); } }
         CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
     }
