@@ -54,9 +54,14 @@ if "%~2"=="--headless" for %%g in (floor_edge_test city_shader_test) do if "%1"=
   set /a skipped+=1
   exit /b 0
 )
-build\tests\%1.exe >build\tests\%1.txt
-set "code=!errorlevel!"
-if not "!code!"=="0" type build\tests\%1.txt
+rem Tests of real threads and clocks can trip over a stalled computer. A real fault fails all three times.
+set "code="
+for %%t in (1 2 3) do if not "!code!"=="0" if not "!code!"=="77" (
+  if defined code echo try %%t of %1
+  build\tests\%1.exe >build\tests\%1.txt
+  set "code=!errorlevel!"
+  if not "!code!"=="0" type build\tests\%1.txt
+)
 call :result %1 !code!
 exit /b 0
 

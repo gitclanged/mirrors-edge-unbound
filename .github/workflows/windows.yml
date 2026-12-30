@@ -47,6 +47,21 @@ jobs:
           where ffmpeg.exe >nul 2>&1 || choco install ffmpeg --yes --no-progress || exit /b 1
           call tools\cards\build.bat || exit /b 1
           python tools\cards\test.py
+  installer:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      UNBOUND_GAME: '-'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build the x86 proxy and x64 city tool
+        shell: cmd
+        run: call .\build.bat
       - uses: actions/checkout@v4
         with:
           repository: KhronosGroup/glslang
