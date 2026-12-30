@@ -2,6 +2,51 @@
 
 Unbound is a mod for Mirror's Edge (2008) on PC that aims to modernize and optimize the game. Updated controller support, unlocked framerates, improved physx detail and performance, and more.
 
+Full feature list: 
+
+Graphics and Engine
+
+• Uncapped FPS
+• Unlocked or 62 Hz engine toggle (for speedrunning accuracy)
+• Custom Vulkan renderer
+• Multithreaded PhysX
+• Faster startup and respawns
+• HDR
+• FSR 3.1, FSR 4, DLSS, XeSS
+• SMAA and supersampling
+• Ambient occlusion, contact shadows
+• Building, window and floor reflections
+• Improved character models and lighting
+• Longer draw distance
+• FOV slider, ultrawide support
+• Bloom, motion blur, DoF, speed line and camera shake controls
+
+Input
+
+• AMD Anti-Lag 2
+• Raw mouse input
+• Full DualSense support: haptics, adaptive triggers, touchpad, light bar, speaker
+• Xbox trigger rumble
+• Wooting analog movement
+• Multiple controllers with auto-switching
+• Automatic button prompts
+• Stick tuning
+
+Interface and sound
+
+• Sharp, scaled HUD and text
+• Photo mode
+• Intro skip
+• Save backups
+• 3D sound with Dolby Atmos
+
+Speedrunning
+
+• Practice mode: saved spots, slow motion, speedometer, key display, trick timing
+• Splits and LiveSplit
+• Offline races, all courses unlocked
+• Shorter countdown
+
 > **0.9 is a test version.** It has run on one PC so far. Setup backs up what it replaces and can remove everything again. If something breaks, please [report it](docs/TROUBLESHOOTING.md#how-to-report-a-problem). What still has to happen before 1.0 is in the [roadmap](docs/ROADMAP.md#before-10).
 
 ![Original and Unbound side by side](docs/images/overview.jpg)
