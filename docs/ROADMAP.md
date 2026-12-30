@@ -6,11 +6,12 @@ These plans have no release dates.
 
 0.9 is the first version other people can play. Until now it ran on one PC. 1.0 follows when the crashes and wrong behaviour reported for 0.9 are solved. The most useful reports come from:
 
-- storm drain chapter: the fog on the ground moves only near Faith, and frame times can jump there
 - NVIDIA and Intel graphics cards, slower processors, laptops and Windows 10
 - a whole playthrough of the story, and speedrunners on **Original (62 Hz)**
 - real controllers: DualSense by cable and wireless, Xbox, two at once
 - spatial sound, headphones and speaker sets
+
+Known and being worked on: in the storm drain chapter the fog on the ground moves only near Faith, and frame times can jump there.
 
 [How to report a problem](TROUBLESHOOTING.md#how-to-report-a-problem)
 
