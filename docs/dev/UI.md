@@ -18,6 +18,16 @@ Reference look: `1280x720` and `1920x1080` in `16:9`. Every fix in `src/ui/hud.c
 | **UI-09** | `FUIDockingSet::ResolveFacePosition` (`0xC241A0`) & `GetDockPadding` (`0xC21740`) | UI scenes (`TdUI*.upk`) use `UISafeRegionPanel` (`bForce16x9AspectRatio=True`) for percentage layout, **except** hundreds of elements docked with `UIPADDINGEVAL_Pixels` authored for 720p: all `TdUIButtonBar` buttons (`-20`/`-50px`), all `UIScrollbar` widths/buttons (`16px`), `TdUITabButton` heights (`39-45px`), option arrow buttons (`23-30px`), `TdTinyMessageBox` margins (`10px`), `TdStartRace` stars (`-10px`). | Scales `UIPADDINGEVAL_Pixels` values by `Effective16x9Height/720` during face resolution and padding queries (with a re-entrancy guard stack so self-docked widgets never double-scale). Identity at `1280x720`. |
 | **UI-12** | `TdHudHitIndicator::Render_Widget` (`0x12638A0`) | Default `Position=(0.375, 0.25, 0.125, 0.16666)` (`EVALPOS_PercentageScene`) is square at 4:3 and stretches horizontally on 16:9/21:9/32:9. (Note: not instantiated in stock CookedPC UI UPKs; retail hit feedback uses post-process shaders in `TdHudEffectManager`.) | Hook `0x12638A0` keeps `RenderBounds` square centered on its horizontal midpoint if ever instantiated. |
 
+### Subtitle layout with custom settings
+
+At 100% without a box, the game still wraps and draws the text. For a [different size or a background](../SUBTITLES.md), `HookSubDisplayOne` probes the active font and line spacing without drawing. It copies the outline colour during the probe. It then measures each candidate line with the same font and scaling that `FCanvas::DrawStringCentered` uses. The width of the widest displayed span determines the box width.
+
+Before hooking the existing centered-text entry point, `ResolveStringSize` checks the bytes through its first relative call and verifies the target's prologue. A mismatch logs a warning and leaves subtitle layout to the game. No second fixed game address is needed. The wrap limit includes the terminating zero in the 512-character draw buffer. A second speaker gets the space left by the first. Once the vertical space is full, additional lines cannot appear.
+
+At 2560×1440 the old estimate wrapped a 283-character English cue into 4, 6 and 8 lines at 100%, 150% and 200% with a box. At 150% one line measured 1,656 pixels in the game and 2,044 in the estimate. The last word sat alone.
+
+A diagnostic build replayed the same cue from the installed English, German and Russian files in the game. The lab menus stayed in English, so the Russian replay selected the shipped Cyrillic subtitle font in the test profile. The revised layout used 3, 5 and 6 lines in all three languages with the box on or off. All 18 captures showed complete text. The measured lines stayed inside the box with at least 24 pixels of horizontal and 11 pixels of vertical padding before the outline. This checks the layout of one long cue per language. It does not cover audio timing or overlapping dialogue in a complete playthrough.
+
 ## Audited and intentionally skipped / left as-is
 
 - **`TdTimeTrialHUD.DrawStarRating` (`TdTimeTrialHUD.uc:223-263`)**: Already scales `Star` from `Canvas.TextSize("0")` and positions via `ComputeHUDPosition`. Automatically fixed once **UI-01** and **UI-07** are active.

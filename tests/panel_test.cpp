@@ -22,7 +22,39 @@ static bool Good(const char* self) {
     return lost <= .5;
 }
 
+static bool TestHookGameWithoutOriginalFirstThunk() {
+    alignas(16) char fakePe[512]{};
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(fakePe);
+    dos->e_magic = IMAGE_DOS_SIGNATURE;
+    dos->e_lfanew = 0x40;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(fakePe + dos->e_lfanew);
+    nt->Signature = IMAGE_NT_SIGNATURE;
+    nt->OptionalHeader.SizeOfImage = sizeof(fakePe);
+    nt->OptionalHeader.DataDirectory[1].VirtualAddress = 0x160;
+
+    strcpy_s(fakePe + 0x190, 16, "d3d9.dll");
+    auto* impByName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(fakePe + 0x1A0);
+    impByName->Hint = 0;
+    strcpy_s(impByName->Name, 32, "Direct3DCreate9");
+
+    auto* thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(fakePe + 0x1D0);
+    thunk[0].u1.AddressOfData = 0x1A0; // RVA to IMAGE_IMPORT_BY_NAME
+    thunk[1].u1.AddressOfData = 0;
+
+    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(fakePe + 0x160);
+    desc[0].OriginalFirstThunk = 0; // stripped INT -> must fall back to FirstThunk instead of reading b + 0
+    desc[0].Name = 0x190;
+    desc[0].FirstThunk = 0x1D0;
+
+    Create9_t saved = oCreate9;
+    const bool ok = HookGame(fakePe) && thunk[0].u1.Function == reinterpret_cast<uintptr_t>(Create9) &&
+                    reinterpret_cast<uintptr_t>(oCreate9) == 0x1A0;
+    oCreate9 = saved;
+    return ok;
+}
+
 int main(int argc, char** argv) {
+    if (argc != 2 && !TestHookGameWithoutOriginalFirstThunk()) return 1;
     if (argc == 2) {
         SetEnvironmentVariableA("UNBOUND_Overlay_FrameRate", "0");
         SetEnvironmentVariableA("UNBOUND_Overlay_Detail", "0");

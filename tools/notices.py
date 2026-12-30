@@ -1,6 +1,9 @@
 """Prepare the same checked credits and licence texts for Setup and the ZIP."""
 from pathlib import Path
 import sys
+import os
+import hashlib
+import struct
 
 if __package__:
     from .public_check import NOTICES
@@ -39,8 +42,42 @@ def licence_text(files):
     return b'\n\n'.join(sections)
 
 
+def sound_payload(files):
+    """Stage the fixed x86 build and its corresponding source notices."""
+    root = Path(__file__).resolve().parents[1]
+    path = Path(os.environ.get('UNBOUND_OPENAL') or root / 'build/openal-win32/OpenAL32.dll')
+    source = Path(os.environ.get('UNBOUND_OPENAL_SOURCE') or root / 'build/openal-soft')
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    # Local MSVC builds vary. Accept the verified reference or the exact
+    # output recorded by build_win32.bat. Never ship the crashing stock build.
+    reference = '7af7cd4f5446b1487851ecdaedbefd042a4cc293760107a55f75dbde27189296'
+    upstream = '606cf8b4c22c7ae00813585279ac045115907bc66d1483eb26355907021ea4b0'
+    stamp = path.with_suffix('.sha256')
+    pe = struct.unpack_from('<I', data, 60)[0] if len(data) >= 64 else 0
+    if (data[:2] != b'MZ' or data[pe:pe+6] != b'PE\0\0\x4c\x01' or b'alcOpenDevice\0' not in data
+            or digest == upstream or (digest != reference and
+                (not stamp.is_file() or stamp.read_text().strip().lower() != digest))):
+        raise ValueError('Build the corrected Win32 OpenAL Soft with tools/openal/build_win32.bat')
+    for name, expected in (
+        ('COPYING', 'd808ce217e5b611854da622b57ec29fe545584c48bc5352fae72a4b6e5074a15'),
+        ('LICENSE-pffft', '64056328b3e7bc104e24ef96accc1a7abead156f0c02d1b87c97e3f3a28030de'),
+    ):
+        notice = (source / name).read_bytes()
+        if hashlib.sha256(notice.replace(b'\r\n', b'\n')).hexdigest() != expected:
+            raise ValueError(f'Check OpenAL Soft notice {name}')
+        files['LICENSES/OpenAL-Soft/' + name] = notice
+    for name in ('README.md', 'openal-soft-1.25.2-spatial-crash.patch', 'build_win32.bat'):
+        files['LICENSES/OpenAL-Soft/' + name] = (root / 'tools/openal' / name).read_bytes()
+    return data
+
+
 if __name__ == '__main__':
     try:
-        Path(sys.argv[1]).write_bytes(licence_text(licence_files()))
+        target = Path(sys.argv[1])
+        files = licence_files()
+        dll = b'test audio' if sys.argv[2:] == ['test'] else sound_payload(files)
+        target.with_name('OpenAL32.dll').write_bytes(dll)
+        target.write_bytes(licence_text(files))
     except (ValueError, OSError) as error:
         sys.exit(f'Cannot build notices: {error}')

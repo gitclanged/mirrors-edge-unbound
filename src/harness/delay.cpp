@@ -19,7 +19,7 @@ ub::paths::Path g_path; double g_from, g_to;
 Trip g_trips[kTrips]; volatile LONG g_n;                                              // written by the game thread up to `world`, then by the render thread, then by Watch
 volatile LONG64 g_sent;                                                               // when the count that is on its way was sent, 0 = none
 double g_taken, g_takenSent; float g_clock; bool g_run, g_done;
-struct Pending { IDirect3DQuery9* q; volatile LONG trip; } g_q[kQueries]; int g_qAt; int g_drawing = -1; int g_offset = -1;
+struct Pending { IDirect3DQuery9* q; volatile LONG trip; } g_q[kQueries]; int g_qAt; int g_drawing = -1;
 
 char* Info() { char* w = ub::Global<char*>(0x1FFBCA4); char* l = w ? ub::At<char*>(w, 0x50) : nullptr; char** a = l ? ub::At<char**>(l, 0x3C) : nullptr; return a ? a[0] : nullptr; }
 LONG64 Bits(double d) { LONG64 b; memcpy(&b, &d, 8); return b; }
@@ -94,8 +94,10 @@ void __fastcall Scene(void* self, void* edx) {                                  
     if (onScene) onScene();
     if (int n = g_n; n && g_drawing < 0) for (int k = n - 1; k >= 0 && k > n - 6; --k) {
         if (g_trips[k].scene) break;
-        if (g_offset < 0) for (int o = 0; o < 0x400; o += 4) if (ub::At<float>(self, o) == g_trips[k].clock) { g_offset = o; ub::Log("delay: the picture's clock is at +%X", o); break; }
-        if (g_offset >= 0 && ub::At<float>(self, g_offset) == g_trips[k].clock) { g_trips[k].scene = ub::Now(); g_drawing = k; break; }
+        // Record() receives WorldInfo.RealTimeSeconds. Scene +20 is world
+        // time, which can diverge on a flight or a pause. Match real time
+        // directly rather than searching the renderer for any equal float.
+        if (ub::At<float>(self,0x28) == g_trips[k].clock) { g_trips[k].scene = ub::Now(); g_drawing = k; break; }
     }
     oScene(self, edx);
 }
@@ -140,11 +142,16 @@ void Write() {
     try { all.reserve(count); wait.reserve(count); rest.reserve(count); }
     catch (const std::exception&) { static ub::MemoryWarning low; low("delay report"); return; }
     FILE* f = _wfopen(g_path, L"w"); if (!f) return;
-    fprintf(f, "sent,taken,world,scene,present,back,done\n");
+    // Optional absolute QPC seconds to correlate a trip with a cleanup or other
+    // engine event. The original seven columns remain relative milliseconds.
+    bool clock = ub::CfgBool("Harness", "DelayQpc", false);
+    fprintf(f, "sent,taken,world,scene,present,back,done%s\n", clock ? ",qpc" : "");
     for (int i = 0; i < count; ++i) {
         const Trip& t = g_trips[i]; if (!t.done || !t.scene) continue;
         auto ms = [&](double v) { return (v - t.sent) * 1000; };
-        fprintf(f, "0,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n", ms(t.taken), ms(t.world), ms(t.scene), ms(t.present), ms(t.back), ms(t.done));
+        fprintf(f, "0,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f", ms(t.taken), ms(t.world), ms(t.scene), ms(t.present), ms(t.back), ms(t.done));
+        if (clock) fprintf(f, ",%.9f", t.sent);
+        fputc('\n', f);
         all.push_back(ms(t.done)); wait.push_back(ms(t.taken)); rest.push_back(ms(t.done) - ms(t.taken));
     }
     fclose(f); if (all.empty()) { ub::Log("delay: nothing measured, %ld sent on", g_n); return; }
@@ -164,6 +171,7 @@ bool Early() {
     if (!g_path[0]) return true;
     g_from = ub::CfgFloat("Harness", "DelayFrom", 11); g_to = ub::CfgFloat("Harness", "DelayTo", 20); for (Pending& p : g_q) p.trip = -1;
     if (!ub::HookFn(0xB5B830, (void*)World, (void**)&oWorld, "\x83\xEC\x48\x53\x55\x56", 6, "delay: world tick") || !ub::ObserveHarnessScenes(nullptr)) return false;
+    ub::Log("delay: the picture's clock is at +28");
     keys = ub::CfgBool("Harness","DelayKey",false);
     if (!keys) ub::Shared().mouseTaken = Taken;
     else { delay_module.preTick = Key; ub::Log("delay: synthetic strafe keys"); }

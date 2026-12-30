@@ -37,6 +37,12 @@ int main() {
     Remember(0x404DA7,nullptr,0,false);
     Remember(0xB5BA20,nullptr,0,false);
     assert(!incomplete && count==0);
+    Installing("FastTick"); assert(Recording());
+    Remember(0xB2E670,nullptr,0,true);
+    Remember(0x114A7E0,nullptr,0,true);
+    Remember(0x1148D50,nullptr,0,true);
+    Remember(0xD24DA2,nullptr,0,false);
+    assert(!incomplete && count==0);
     Installing("Mouse"); assert(!Recording());
     Installing("PawnPhysics"); assert(Recording());
     uint8_t inlineSite[]={9,8,7};

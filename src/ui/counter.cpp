@@ -1,8 +1,10 @@
-// The compact counter still draws straight into the finished picture. Detail copies one cached panel per frame.
+// Cache each readout until it changes. Only the detailed counter needs a second upload surface.
 #include "../core/core.h"
+#include "../input/shortcuts.h"
 #include "../render/present.h"
 #include "counter_panel.h"
 #include "counter_run.h"
+#include "overlay_draw.h"
 #pragma comment(lib, "gdi32.lib")
 
 
@@ -13,32 +15,109 @@ int (*g_countPieces)();
 std::atomic<bool> g_detailsReady{};
 char g_title[256], g_note[256], g_recordPath[3 * ub::paths::capacity];
 float g_ms[4096], g_sorted[4096]; unsigned g_n; double g_last, g_since; int g_frames, g_fps, g_low;
+bool g_compactReady;
 
-void Digit(IDirect3DDevice9* d, IDirect3DSurface9* s, int n, int x, int y, int h, D3DCOLOR c) {
-    static const uint8_t on[10] = { 0x77, 0x24, 0x5D, 0x6D, 0x2E, 0x6B, 0x7B, 0x25, 0x7F, 0x6F };       // top, upper left, upper right, middle, lower left, lower right, bottom
-    int w = h * 5 / 9, t = std::max(2, h / 8), m = (h - t) / 2;
-    const RECT r[7] = { { x, y, x + w, y + t }, { x, y, x + t, y + m + t }, { x + w - t, y, x + w, y + m + t }, { x, y + m, x + w, y + m + t },
-                        { x, y + m, x + t, y + h }, { x + w - t, y + m, x + w, y + h }, { x, y + h - t, x + w, y + h } };
-    for (int i = 0; i < 7; ++i) if (on[n] >> i & 1) d->ColorFill(s, &r[i], c);
-}
-void Number(IDirect3DDevice9* d, IDirect3DSurface9* s, int v, int right, int y, int h, D3DCOLOR c) {
-    int step = h * 5 / 9 + std::max(2, h / 6), x = right - h * 5 / 9;
-    do { Digit(d, s, v % 10, x, y, h, c); v /= 10; x -= step; } while (v);
-}
-void Compact(IDirect3DDevice9* d, IDirect3DSurface9* s) {
-    double now = ub::Now(); if (g_last > 0) g_ms[g_n++ % 4096] = (float)((now - g_last) * 1000);
+bool WatchReset(IDirect3DDevice9* d);
+struct CompactCache {
+    IDirect3DDevice9* device{};
+    IDirect3DSurface9 *system{}, *surface{};
+    panel::game::Layer layer;
+    panel::game::Font large, lowFont;
+    int width{}, height{}, fps{}, low{};
+    std::unique_ptr<BYTE[]> mask;
+
+    void Release() {
+        if (surface) surface->Release();
+        if (system) system->Release();
+        layer.Release();
+        system = surface = nullptr;
+        device = nullptr;
+    }
+    bool Create(IDirect3DDevice9* d, int w, int h, int cap) {
+        Release();
+        device = d; width = w; height = h; fps = low = -1;
+        mask.reset(new(std::nothrow) BYTE[w*h*2]);
+        const auto& book = panel::game::Typeface();
+        const char* digits = "0123456789";
+        return mask && WatchReset(d) &&
+            large.Make(MulDiv(cap,100,61),book,panel::game::Regular,digits) &&
+            lowFont.Make(MulDiv(cap*6/10,100,61),book,panel::game::Bold,digits) &&
+            SUCCEEDED(d->CreateOffscreenPlainSurface(w,h,D3DFMT_A8R8G8B8,D3DPOOL_SYSTEMMEM,&system,nullptr)) &&
+            layer.Create(d,w,h,&surface);
+    }
+    void Compose(unsigned* dst, int pitch, int cap, int rate, int one) const {
+        auto alpha = mask.get(), blur = alpha+width*height;
+        memset(alpha,0,width*height);
+        int pad = cap/2;
+        auto line = [&](const panel::game::Font& font, int value, int y, int h) {
+            char text[8];
+            sprintf_s(text,"%d",std::clamp(value,0,9999));
+            int left = width-pad/2-font.Width(text);
+            font.Print(std::max(left,1),y-(font.height-h)/2,text,[&](int x,int j,BYTE a) {
+                if (unsigned(x) < unsigned(width) && unsigned(j) < unsigned(height)) alpha[j*width+x] = a;
+            });
+        };
+        line(large,rate,pad-pad/2,cap);
+        line(lowFont,one,pad+cap,cap*6/10);
+        // Soft navy surround plus the trial timer's lower-right shadow. Only
+        // recompute when the reading changes, including on very bright roofs.
+        int radius = std::max(1,cap/14);
+        auto soften = [&](int x, int n, const BYTE* a, int step) {
+            int sum = 0;
+            for (int k = std::max(-x,-radius); k <= std::min(n-x-1,radius); ++k) sum += a[k*step];
+            return sum/(2*radius+1);
+        };
+        for (int j = 0; j < height; ++j) for (int x = 0; x < width; ++x) {
+            int i = j*width+x;
+            blur[i] = BYTE(soften(x,width,alpha+i,1));
+        }
+        for (int j = 0; j < height; ++j) for (int x = 0; x < width; ++x) {
+            int i = j*width+x;
+            int shadow = soften(j,height,blur+i,width)*3;
+            if (x >= radius && j >= radius)
+                shadow += soften(j-radius,height,blur+i-radius*(width+1),width);
+            unsigned bg = (unsigned(std::min(230,shadow))<<24) | panel::game::Shadow;
+            dst[j*pitch+x] = panel::game::Blend(bg,0xFFFFFFFF,alpha[i]);
+        }
+    }
+    bool Draw(IDirect3DDevice9* d, IDirect3DSurface9* s, RECT box, int h) {
+        int w = box.right-box.left, rows = box.bottom-box.top;
+        if ((device != d || width != w || height != rows) && !Create(d,w,rows,h)) return false;
+        if (!surface) return false;
+        if (fps != g_fps || low != g_low) {
+            D3DLOCKED_RECT lock{};
+            if (FAILED(system->LockRect(&lock,nullptr,0))) return false;
+            Compose((unsigned*)lock.pBits,lock.Pitch/4,h,g_fps,g_low);
+            if (FAILED(system->UnlockRect()) || FAILED(d->UpdateSurface(system,nullptr,surface,nullptr))) return false;
+            fps = g_fps; low = g_low;
+        }
+        return layer.Draw(d,s,box);
+    }
+} g_compact;
+
+bool SampleCompact(double now) {
+    if (g_last > 0 && now > g_last) g_ms[g_n++ % 4096] = (float)((now - g_last) * 1000);
     g_last = now; ++g_frames;
     if (now - g_since > .25) {
-        if (g_since > 0) g_fps = (int)(g_frames / (now - g_since) + .5);
+        if (g_since > 0) { g_fps = (int)(g_frames / (now - g_since) + .5); g_compactReady = true; }
         g_frames = 0; g_since = now;
         unsigned n = 0; float sum = 0; for (; n < std::min(g_n, 4096u) && sum < 2000; ++n) sum += g_sorted[n] = g_ms[(g_n - 1 - n) % 4096];
         if (n > 20) { unsigned worst = std::max(1u, n / 100); std::nth_element(g_sorted, g_sorted + worst, g_sorted + n, std::greater<float>()); float t = 0; for (unsigned i = 0; i < worst; ++i) t += g_sorted[i]; g_low = t > 0 ? (int)(1000 * worst / t + .5) : 0; }
     }
+    return g_compactReady;
+}
+
+void Compact(IDirect3DDevice9* d, IDirect3DSurface9* s) {
+    if (!SampleCompact(ub::Now())) return;
     D3DSURFACE_DESC q; if (FAILED(s->GetDesc(&q))) return;
     int h = std::max(14, (int)q.Height / 40), pad = h / 2, right = (int)q.Width - pad, w = 4 * (h * 5 / 9 + h / 6);
     if (g_center) right = ((int)q.Width + w) / 2;
-    RECT box{ right - w - pad / 2, pad / 2, right + pad / 2, pad + h + h * 7 / 10 + pad }; d->ColorFill(s, &box, 0xFF101010);
-    Number(d, s, std::min(g_fps, 9999), right, pad, h, 0xFFFFFFFF); Number(d, s, std::min(g_low, 9999), right, pad + h + pad / 2, h * 6 / 10, 0xFFFFB040);
+    RECT box{ right - w - pad / 2, pad / 2, right + pad / 2, pad + h + h * 7 / 10 + pad };
+    if (!g_compact.Draw(d,s,box,h)) {
+        static bool warned;
+        if (!warned) ub::Log("counter: compact panel unavailable for format %d",q.Format);
+        warned = true;
+    }
 }
 
 ub::Counter g_steps;
@@ -68,7 +147,7 @@ panel::Recorder* g_recorder;
 decltype(ub::Shared().onPresent) g_previous;
 void Record(IDirect3DDevice9* device, bool after) {
     if (g_previous) g_previous(device, after);
-    if (!after) g_recorder->Put({ub::Now(), g_game.load(), g_steps.n.load(), g_pieces.load()});
+    if (!after && !ub::inPhoto) g_recorder->Put({ub::Now(), g_game.load(), g_steps.n.load(), g_pieces.load()});
 }
 
 // Same extension probe as precision.cpp, including the case where the requested backend failed.
@@ -110,7 +189,7 @@ struct SurfaceCache {
     bool Create(IDirect3DDevice9* d, D3DSURFACE_DESC q) {
         Release();
         device = d; desc = q;
-        if (!atlas.Make(q.Width, q.Height, g_center, g_title, Vulkan(d), q.Format, g_countsPieces, g_note)) return false;
+        if (!atlas.MakeGame(q.Width,q.Height,g_center,g_title,Vulkan(d),g_countsPieces,g_note,panel::game::Typeface(),q.Format)) return false;
         auto& l = atlas.l;
         if (FAILED(d->CreateOffscreenPlainSurface(l.w, l.h, q.Format, D3DPOOL_SYSTEMMEM, &system, nullptr))) return false;
         for (auto p : {&front, &back})
@@ -125,7 +204,10 @@ struct SurfaceCache {
         if (device != d || desc.Width != q.Width || desc.Height != q.Height || desc.Format != q.Format) {
             if (!Create(d, q)) return false;
         }
-        if (!system) return true; // unavailable until Reset or a different picture
+        if (!system) {
+            if (atlas.bytes && atlas.l.w < panel::MinWidth) Compact(d, picture);
+            return true; // unavailable until Reset or a different picture
+        }
         if (g_game.load(std::memory_order_relaxed) < kLevelStart) { Restart(); return true; }
         const auto& l = atlas.l;
         double now = ub::Now();
@@ -157,7 +239,10 @@ struct SurfaceCache {
             POINT at{0, nextRow};
             if (FAILED(d->UpdateSurface(system, &r, back, &at))) return false;
             nextRow = r.bottom;
-            if (nextRow == l.h) { std::swap(front, back); visible = true; }
+            if (nextRow == l.h) {
+                std::swap(front, back);
+                visible = true;
+            }
         }
         RECT dest{l.x, l.y, l.x + l.w, l.y + l.h};
         return !visible || SUCCEEDED(d->StretchRect(front, nullptr, picture, &dest, D3DTEXF_NONE));
@@ -170,6 +255,7 @@ struct Chain { uintptr_t vt; ResetFn previous; };
 Chain g_chains[4];
 HRESULT WINAPI Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp) {
     if (g_cache.device == d) g_cache.Release();
+    if (g_compact.device == d) g_compact.Release();
     for (auto& c : g_chains) if (c.vt == *(uintptr_t*)d) return c.previous(d, pp);
     return D3DERR_INVALIDCALL;
 }
@@ -184,6 +270,13 @@ bool WatchReset(IDirect3DDevice9* d) {
     }
     return false;
 }
+void RestartClock() {
+    g_last = g_since = 0;
+    g_n = 0;
+    g_frames = g_fps = g_low = 0;
+    g_compactReady = false;
+    if (g_detail && g_cache.device) g_cache.Restart();
+}
 } // namespace
 
 bool ub::WantsCounter() { return (g_switch.load(std::memory_order_relaxed) & 1) != 0; }
@@ -193,23 +286,30 @@ void ub::DrawCounter(IDirect3DDevice9* d, IDirect3DSurface9* s) {
     if (!(state & 1)) return;
     if (state != applied) {
         applied = state;
-        g_last = g_since = 0;
-        if (g_detail && g_cache.device) g_cache.Restart();
+        RestartClock();
     }
-    if (!g_detail) return Compact(d, s);
-    // A loading picture may precede the first tick. Wait to build the detailed
-    // atlas until the optional pieces line is known.
+    // A loading picture may precede the first tick and font handoff.
     if (!g_detailsReady.load(std::memory_order_acquire)) return;
+    if (!g_detail) return Compact(d,s);
     if (g_cache.device != d && !WatchReset(d)) return;
     if (!g_cache.Draw(d, s)) {
-        ub::Log("counter: panel unavailable for format %d until display change", g_cache.desc.Format);
+        const bool tiny = g_cache.atlas.bytes && g_cache.atlas.l.w < panel::MinWidth;
+        if (tiny) {
+            ub::Log("counter: detailed panel too small for %ux%u, using compact until display change",
+                    g_cache.desc.Width, g_cache.desc.Height);
+        } else {
+            ub::Log("counter: panel unavailable for %ux%u format %d until display change",
+                    g_cache.desc.Width, g_cache.desc.Height, g_cache.desc.Format);
+        }
         g_cache.Release();
         g_cache.device = d;
+        if (tiny) Compact(d, s);
     }
 }
 
 static bool Early();
 static void Ready() {
+    if (ub::WantsCounter()) panel::game::Enable();
     g_countPieces = (int(*)())ub::Want("DebrisPieces");
     g_countsPieces = g_countPieces != nullptr;
     g_detailsReady.store(true, std::memory_order_release);
@@ -218,6 +318,7 @@ static void Ready() {
         ub::Shared().onPresent = Record;
     }
     ub::RegisterMenuSetting("Overlay", "FrameRate", [](const char* v) {
+        if (*v != '0') panel::game::Enable();
         unsigned revision = (g_switch.load(std::memory_order_relaxed) & ~1u) + 2;
         g_switch.store(revision | (*v != '0'), std::memory_order_relaxed);
     });
@@ -226,6 +327,7 @@ UB_MODULE(counter, "FrameRateCounter", Early, Ready, nullptr, nullptr);
 static bool Early() {
     ub::Shared().wantsCounter = ub::WantsCounter;
     ub::Shared().drawCounter = ub::DrawCounter;
+    ub::resumeCounter = RestartClock; // A pause is not one exceptionally long frame.
     g_switch.store(ub::CfgBool("Overlay", "FrameRate", false), std::memory_order_relaxed);
     char position[16];
     ub::CfgStr("Overlay", "Position", "right", position, sizeof position);

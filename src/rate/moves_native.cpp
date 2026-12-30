@@ -420,6 +420,35 @@ __declspec(naked) void TurnStep() {
     }
 }
 
+// Slope slide (TdMove_RumpSlide, 01208D70). The stick steers only if the last physics step touched the roof. A stock step falls far
+// enough into it to touch nearly every time. At 500 Hz a step falls about a thousandth of a unit, less than a position can hold, so
+// half of the steps or more touch nothing and lose their steering. Between two touches the pawn is still on the roof.
+struct RoofContact {
+    double left{};
+    // True if the roof counts as touched although this step did not reach it.
+    bool Bridge(bool touched, double dt) {
+        if (touched) { left = 2 * h; return false; }
+        left -= dt;
+        return dt < h && left > 0;                              // a long step reaches the roof by itself
+    }
+};
+using RoofSteer_t = void(__fastcall*)(void*, void*, float);
+RoofSteer_t oRoofSteer;
+void __fastcall RoofSteer(void* move, void* edx, float dt) {
+    static RoofContact contact;
+    static void* last;
+    if (move != last) { last = move; contact = {}; }
+    char* pawn = At<char*>(move, 0x3C);
+    if (dt == stock || !(dt > 0) || !pawn) { contact = {}; return oRoofSteer(move, edx, dt); }
+    unsigned& flags = At<unsigned>(pawn, 0x41C);
+    const bool bridge = contact.Bridge((flags & 0x10000) != 0, dt); // bUncontrolledSlide
+    const float fallsFrom = At<float>(pawn, 0x72C);
+    if (bridge) flags |= 0x10000;
+    oRoofSteer(move, edx, dt);
+    // Physics clears the flag itself. Nothing else may see a touch that was none, and a fall off the edge starts at the last real one.
+    if (bridge && At<char*>(move, 0x3C) == pawn) { flags &= ~0x10000u; At<float>(pawn, 0x72C) = fallsFrom; }
+}
+
 bool InstallMoves() {
     bool ok = ub::HookFn(0x120B820, (void*)SwingStep, &oSwing, "\xD9\x86\x9C\x01\x00\x00", 6, "swing pendulum");
     ok &= ub::HookFn(0x120BA83, (void*)SwingEntry, &oEntry, "\xF3\x0F\x10\x86\x88\x00\x00\x00\xF3\x0F\x5E\x86\x3C\x01\x00\x00", 16, "swing entry");
@@ -432,6 +461,7 @@ bool InstallMoves() {
               && ub::HookFn(0x1230A63, (void*)SaveAcceleration, &oSaveAcceleration, "\x0F\x28\xC8\xF3\x0F\x59\x8E\x0C\x01\x00\x00", 11, "hover damping");
     ok &= hoverReady;
     ok &= ub::HookFn(0x12315AC, (void*)TurnStep, &oTurn, "\xF3\x0F\x10\x44\x24\x70", 6, "helicopter turns");
+    ok &= ub::HookFn(0x1208D70, (void*)RoofSteer, (void**)&oRoofSteer, "\xD9\x44\x24\x04\x83\xEC\x44", 7, "slope slide steering");
     return ok;
 }
 } // namespace

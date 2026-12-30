@@ -3,9 +3,13 @@
 // Reference: 1280x720 and 1920x1080 in 16:9. Every formula is an identity at 1280x720 so nothing changes there.
 // See docs/dev/UI.md for the full audit of HUD scripts, native UI scaling, texture filtering, and low-res art inventory.
 #include "../core/script.h"
+#include "subtitles.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cwchar>
+#include <cstring>
+#include <iterator>
 
 namespace {
 
@@ -321,10 +325,18 @@ struct UiBarState {
 };
 UiBarState g_uiBar;
 
+std::atomic<int> g_subSize{ 100 };
+std::atomic<bool> g_subBox{ false };
+std::atomic<int> g_centreDot{ 100 };
+
 struct SubtitleState {
     bool active = false;
     float scale = 1.0f;
     int callIdx = 0;
+    int fontPct = 100;
+    bool capture = false;
+    void* font = nullptr;
+    float outline[4]{};
 };
 SubtitleState g_sub;
 
@@ -346,22 +358,23 @@ MultiFontPage_t oMultiFontPage = nullptr;
 MultiFontFloat_t oMultiFontScale = nullptr;
 MultiFontFloat_t oMultiFontAuthored = nullptr;
 
-int __fastcall HookMultiFontPage(void* font, void* edx, float heightTest) {
+inline float EffectiveFontHeight(float heightTest) {
     float w = 0.0f, h = 0.0f;
-    if (GetViewportSize(w, h)) heightTest = ClampFontHeight(heightTest, h);
-    return oMultiFontPage(font, edx, heightTest);
+    if (!GetViewportSize(w, h)) return heightTest;
+    if (g_sub.fontPct != 100) return ub::subtitles::ScaledFontHeight(w, h, g_sub.fontPct);
+    return ClampFontHeight(heightTest, h);
+}
+
+int __fastcall HookMultiFontPage(void* font, void* edx, float heightTest) {
+    return oMultiFontPage(font, edx, EffectiveFontHeight(heightTest));
 }
 
 float __fastcall HookMultiFontScale(void* font, void* edx, float heightTest) {
-    float w = 0.0f, h = 0.0f;
-    if (GetViewportSize(w, h)) heightTest = ClampFontHeight(heightTest, h);
-    return oMultiFontScale(font, edx, heightTest);
+    return oMultiFontScale(font, edx, EffectiveFontHeight(heightTest));
 }
 
 float __fastcall HookMultiFontAuthored(void* font, void* edx, float heightTest) {
-    float w = 0.0f, h = 0.0f;
-    if (GetViewportSize(w, h)) heightTest = ClampFontHeight(heightTest, h);
-    return oMultiFontAuthored(font, edx, heightTest);
+    return oMultiFontAuthored(font, edx, EffectiveFontHeight(heightTest));
 }
 
 using GetVpDim_t = float(__fastcall*)(void*, void*);
@@ -412,6 +425,9 @@ void __fastcall HookUCanvasDrawTile(void* canvas, void* edx, void* tex,
         float clipY = ub::At<float>(canvas, 0x4C);
         float scale = HudScale(clipY);
         if (g_hud.mode == DrawScope::Crosshair && IsSpCrosshairTex(g_hud.hud, tex)) {
+            int dot = g_centreDot.load(std::memory_order_relaxed);
+            if (dot <= 0) return;
+            if (dot != 100) scale *= ub::subtitles::DotScale(dot);
             RectF r = ScaleCrosshairRect(x, y, xl, yl, scale);
             x = r.x; y = r.y; xl = r.w; yl = r.h;
         } else if (g_hud.mode == DrawScope::PopUp) {
@@ -492,8 +508,34 @@ void __cdecl HookFCanvasDrawTile(void* fcanvas, float x, float y, float xl, floa
 using FCanvasDrawStrCentered_t = void(__cdecl*)(void*, float, float, const wchar_t*, void*, void*, int);
 FCanvasDrawStrCentered_t oDrawStringCentered = nullptr;
 
+// DrawStringCentered first measures the string with the active MultiFont.
+// Verify that call and its target before installing our centered-text hook.
+using StringSizeFn = void(__cdecl*)(void*, int*, int*, const wchar_t*);
+StringSizeFn g_stringSize = nullptr;
+StringSizeFn ResolveStringSize() {
+    constexpr uintptr_t centered = 0xC41120;
+    constexpr char prefix[] = "\x83\xEC\x08\x56\x8B\x74\x24\x1C\x57\x8B\x7C\x24\x24\x56\x8D"
+                              "\x44\x24\x10\x50\x8D\x4C\x24\x10\x51\x57\xE8\x42\x6E\xFF\xFF";
+    if (!ub::Same(centered, prefix, sizeof prefix - 1, "subtitle measurement call")) return nullptr;
+    constexpr uintptr_t next = centered + sizeof prefix - 1;
+    int32_t displacement;
+    std::memcpy(&displacement, reinterpret_cast<const void*>(next - sizeof displacement), sizeof displacement);
+    uintptr_t fn = next + displacement;
+    if (!ub::Same(fn, "\xB8\x5C\x20\x00\x00\xE8\xF6\x91\x6D\x00", 10, "subtitle measurement")) return nullptr;
+    return reinterpret_cast<StringSizeFn>(fn);
+}
+
 void __cdecl HookDrawStringCentered(void* fcanvas, float x, float y, const wchar_t* text,
                                     void* font, void* linearColor, int bShadow) {
+    if (g_sub.capture) {
+        if (g_sub.callIdx++ == 0) {
+            g_sub.font = font;
+            // The original colour can be a local in the call we are probing.
+            if (linearColor) std::memcpy(g_sub.outline, linearColor, sizeof g_sub.outline);
+            else g_sub.outline[3] = 1.0f;
+        }
+        return;
+    }
     if (g_sub.active) {
         Vec2 d = SubtitleOutlineDelta(g_sub.callIdx++, g_sub.scale);
         x += d.x;
@@ -544,7 +586,10 @@ void __fastcall HookSubDisplayAll(void* mgr, void* edx, void* fcanvas, IntRect* 
             *rect = ComputeSubtitleRect(w, h, minX, minY, maxX, maxY);
         }
     }
+    int prevPct = g_sub.fontPct;
+    g_sub.fontPct = g_stringSize ? g_subSize.load(std::memory_order_relaxed) : 100;
     oSubDisplayAll(mgr, edx, fcanvas, rect, bTop);
+    g_sub.fontPct = prevPct;
 }
 
 void __fastcall HookSubTrim(void* mgr, void* edx, void* fcanvas, IntRect* rect) {
@@ -558,11 +603,64 @@ void __fastcall HookSubTrim(void* mgr, void* edx, void* fcanvas, IntRect* rect) 
 
 void __fastcall HookSubDisplayOne(void* mgr, void* edx, void* fcanvas, const wchar_t* text,
                                   IntRect* rect, void* linearColor, int bTop) {
-    SubtitleState prev = g_sub;
+    int sz = g_subSize.load(std::memory_order_relaxed);
+    bool box = g_subBox.load(std::memory_order_relaxed);
     float w = 0.0f, h = 0.0f;
-    float scale = GetRenderTargetSize(fcanvas, w, h) ? UiScale(w, h) : 1.0f;
-    g_sub = { true, scale, 0 };
-    oSubDisplayOne(mgr, edx, fcanvas, text, rect, linearColor, bTop);
+    bool haveRt = GetRenderTargetSize(fcanvas, w, h);
+    if ((sz == 100 && !box) || !g_stringSize || !haveRt || !rect || !text || !*text) {
+        SubtitleState prev = g_sub;
+        g_sub = { true, haveRt ? UiScale(w, h) : 1.0f, 0, 100, false, nullptr, {} };
+        oSubDisplayOne(mgr, edx, fcanvas, text, rect, linearColor, bTop);
+        g_sub = prev;
+        return;
+    }
+    SubtitleState prev = g_sub;
+    IntRect probe{ 0, 0, 10000, 10000 };
+    g_sub = { false, 1.0f, 0, sz, true, nullptr, {} };
+    oSubDisplayOne(mgr, edx, fcanvas, L"Ag", &probe, linearColor, 0);
+    float step = float(10000 - probe.maxY);
+    void* font = g_sub.font;
+    g_sub.capture = false;
+    if (!font || !(step >= 1.0f)) {
+        oSubDisplayOne(mgr, edx, fcanvas, text, rect, linearColor, bTop);
+        g_sub = prev;
+        return;
+    }
+
+    using namespace ub::subtitles;
+    SubRect avail = SanitizeRegion(w, h, { rect->minX, rect->minY, rect->maxX, rect->maxY });
+    LineSpan spans[kMaxLines]{};
+    wchar_t buf[512];
+    const float safeWidth = float(avail.maxX - avail.minX);
+    int n = WrapLines(text, safeWidth, [&](const wchar_t* s, size_t len) {
+        // Force a break before a span would exceed the drawing buffer.
+        if (len >= std::size(buf)) return safeWidth + 1.0f;
+        std::wmemcpy(buf, s, len);
+        buf[len] = 0;
+        int width = 0, height = 0;
+        g_stringSize(font, &width, &height, buf);
+        return float(width);
+    }, spans);
+    PlacedBlock placed = LayoutBlock(w, h, avail, spans, n, step, bTop != 0, box);
+    *rect = { placed.remaining.minX, placed.remaining.minY, placed.remaining.maxX, placed.remaining.maxY };
+
+    if (placed.hasBox) {
+        struct Color { float r, g, b, a; } dark{ 0.0f, 0.0f, 0.0f, 0.55f };
+        oFCanvasDrawTile(fcanvas, placed.box.x, placed.box.y, placed.box.w, placed.box.h,
+                         0.0f, 0.0f, 1.0f, 1.0f, &dark, nullptr, 1);
+    }
+    float outOff = std::max(1.0f, UiScale(w, h) * SizeScale(sz));
+    const float dx[4] = { -outOff, -outOff,  outOff,  outOff };
+    const float dy[4] = { -outOff,  outOff,  outOff, -outOff };
+    for (int i = 0; i < placed.lineCount; ++i) {
+        const auto& sp = spans[placed.firstLine + i];
+        size_t copyLen = sp.len;
+        std::wmemcpy(buf, text + sp.start, copyLen);
+        buf[copyLen] = 0;
+        for (int k = 0; k < 4; ++k)
+            oDrawStringCentered(fcanvas, placed.centerX + dx[k], placed.lineY[i] + dy[k], buf, font, g_sub.outline, 0);
+        oDrawStringCentered(fcanvas, placed.centerX, placed.lineY[i], buf, font, linearColor, 0);
+    }
     g_sub = prev;
 }
 
@@ -716,6 +814,12 @@ void OnDrawTextWithOutLine(ub::ScriptCall& c) {
 
 bool Early() {
     if (!ub::CfgBool("UI", "ScaleHUD", true)) return true;
+    char v[32];
+    ub::CfgStr("UI", "SubtitleSize", "100", v, sizeof v);
+    g_subSize.store(ub::subtitles::ClampSizePct(ub::subtitles::ParseIntOr(v, 100)), std::memory_order_relaxed);
+    g_subBox.store(ub::CfgBool("UI", "SubtitleBox", false), std::memory_order_relaxed);
+    ub::CfgStr("UI", "CentreDot", "100", v, sizeof v);
+    g_centreDot.store(ub::subtitles::ClampDotPct(ub::subtitles::ParseIntOr(v, 100)), std::memory_order_relaxed);
     bool ok = true;
 
     // UI-07: Ultrawide font height clamp (MultiFont GetResolutionPageIndex, GetScalingFactor, GetAuthoredViewportHeight)
@@ -736,6 +840,7 @@ bool Early() {
     ok &= ub::HookFn(0xC3F4C0, (void*)HookCanvasDrawText, (void**)&oCanvasDrawText, "\x6A\xFF\x68\x68\xFD\x97\x01", 7, "UCanvas DrawText");
 
     // UI-06, UI-08: Scoped FCanvas tile & centered string interceptors + TdUIRaceProgressBar
+    auto sizeFn = ResolveStringSize();
     ok &= ub::HookFn(0xC3D0F0, (void*)HookFCanvasDrawTile, (void**)&oFCanvasDrawTile, "\x55\x8B\xEC\x83\xE4\xF0", 6, "FCanvas DrawTile");
     ok &= ub::HookFn(0xC41120, (void*)HookDrawStringCentered, (void**)&oDrawStringCentered, "\x83\xEC\x08\x56\x8B\x74\x24\x1C", 8, "FCanvas DrawStringCentered");
     ok &= ub::HookFn(0x1279360, (void*)HookUiRaceBarRender, (void**)&oUiRaceBarRender, "\x55\x8B\xEC\x83\xE4\xF0", 6, "TdUIRaceProgressBar Render");
@@ -744,6 +849,8 @@ bool Early() {
     ok &= ub::HookFn(0xF95AD0, (void*)HookSubDisplayAll, (void**)&oSubDisplayAll, "\x51\xA1\x20\x8B\xFF\x01", 6, "FSubtitleManager DisplaySubtitles");
     ok &= ub::HookFn(0xF93240, (void*)HookSubTrim, (void**)&oSubTrim, "\x83\xEC\x08\x53\x55\x56", 6, "FSubtitleManager TrimRegionToSafeZone");
     ok &= ub::HookFn(0xF93EC0, (void*)HookSubDisplayOne, (void**)&oSubDisplayOne, "\x6A\xFF\x68\xB8\xFE\x9A\x01", 7, "FSubtitleManager DisplaySubtitle");
+
+    if (ok) g_stringSize = sizeFn;
 
     // UI-09: Fixed-pixel UI dock padding scaling
     ok &= ub::HookFn(0xC241A0, (void*)HookResolveFace, (void**)&oResolveFace, "\x83\xEC\x30\x53\x8B\x5C\x24\x38", 8, "FUIDockingSet ResolveFacePosition");
@@ -757,6 +864,9 @@ bool Early() {
 
 void EngineReady() {
     if (!ub::CfgBool("UI", "ScaleHUD", true)) return;
+    ub::RegisterMenuSetting("UI", "SubtitleSize", [](const char* v) { g_subSize.store(ub::subtitles::ClampSizePct(ub::subtitles::ParseIntOr(v, 100)), std::memory_order_relaxed); });
+    ub::RegisterMenuSetting("UI", "SubtitleBox", [](const char* v) { g_subBox.store(v && *v != '0', std::memory_order_relaxed); });
+    ub::RegisterMenuSetting("UI", "CentreDot", [](const char* v) { g_centreDot.store(ub::subtitles::ClampDotPct(ub::subtitles::ParseIntOr(v, 100)), std::memory_order_relaxed); });
 
     void* clsHud = ub::FindObject("Class", "TdGame.TdHUD");
     void* clsSp = ub::FindObject("Class", "TdGame.TdSPHUD");

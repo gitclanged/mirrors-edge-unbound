@@ -38,7 +38,7 @@ You can isolate any issue in `Binaries\unbound.ini` without uninstalling the mod
 
 | Setting in `unbound.ini` | Applies | What it turns off |
 |---|---|---|
-| `[Rate] StockWindows=0` | Restart | 62 Hz timing windows at high frame rates for side jumps, wall boosts, airborne animation exits and repeated use ([SPEEDRUN.md](SPEEDRUN.md)). `[Modules] StockWindows=0` skips the module completely. |
+| `[Rate] StockWindows=0` | Restart | 62 Hz timing windows at high frame rates for side jumps, wall boosts, rolls after a light trigger brush, airborne animation exits and repeated use ([SPEEDRUN.md](SPEEDRUN.md)). `[Modules] StockWindows=0` skips the module completely. |
 | `[Rate] EngineRate=0` | Live in **UNBOUND → Speedrun → Game engine → Every frame** | Optional 62 steps per second mode (`0` is already the default; [SPEEDRUN.md](SPEEDRUN.md)). `[Modules] Engine62=0` removes the mode and its menu row on restart. |
 | `[Render] FreeStuckPace=0` | Restart | Hidden 2×2 window used to free a screen stuck near 100 pictures a second ([dev/SLOW_FRAMES.md](dev/SLOW_FRAMES.md)). The `pace: stuck for` log line stays unless `[Modules] Pace=0` is set. |
 | `[Render] NeverWaitForOverlay=0` | Restart | Skipping Steam's overlay 10 ms wait while the overlay is closed ([dev/SLOW_FRAMES.md](dev/SLOW_FRAMES.md)). `[Modules] OverlayWait=0` skips the module completely. |
@@ -55,6 +55,7 @@ To turn off an entire module at startup, add `<Name>=0` under `[Modules]` in `un
 - Set `Page=0` under `[Menu]` and restart to hide UNBOUND and the two Video presets. `[Modules] Menu=0` disables the whole menu module.
 - `[Modules] HUDScale=0` or `[Modules] SharpFonts=0` disables UI scaling or high-resolution font page selection.
 - `[Modules] Mouse=0` also disables `MouseTurn`; `[Modules] Input=0` also disables `XInput`.
+- `[Modules] MoveTiming=0` disables the elapsed-time fixes for move timers, speed history, air barge, folded grabs, walking taps, ladders and the last rollable sweep ([dev/MOVES_AUDIT.md](dev/MOVES_AUDIT.md)).
 - `[Modules] GraphicsEffects=0` disables the shared D3D9 post-effect hooks along with `CharacterModels`, `CharacterShadows`, `FloorReflections`, `GlassReflections`, `LiveMirrors` and `CityMirrors`.
 
 To verify or restore installed files, run `UnboundSetup.exe` and choose **Repair** or **Uninstall** ([INSTALL.md](INSTALL.md)).
@@ -98,7 +99,7 @@ On variable-refresh (FreeSync / VRR) monitors with Vulkan borderless fullscreen,
 
 ## Window glass "All buildings" preparation issues
 
-**Options → UNBOUND → World → Window glass → All buildings** (`[Graphics] GlassReflections=3`) runs `Binaries\city.exe` in the background to build ray-tracing packs from your local cooked maps into `%LOCALAPPDATA%\Unbound\city` ([GRAPHICS.md](GRAPHICS.md)):
+**Options → UNBOUND → World → Window glass → All buildings** (`[Graphics] GlassReflections=3`) runs `Binaries\city.exe` in the background to build ray-tracing packs from your local cooked maps into `%LOCALAPPDATA%\Unbound\city` ([GRAPHICS.md](GRAPHICS.md)). It uses up to eight processors the game does not use. If the game uses all of them, it works on a single one, which takes longer but keeps the frame rate:
 
 - Requires `Backend=dxvk` with Unbound's bundled `unbound\d3d9.dll` and `Binaries\city.exe`.
 - Needs at least **2 GiB** of free disk space to start each map (about **4.4 GB** kept across all 34 maps with NTFS compression, up to **10.6 GB** while packing or without compression).

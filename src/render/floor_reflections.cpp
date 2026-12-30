@@ -3,6 +3,7 @@
 // against the live depth buffer, leaving coverage, alpha and all later draws alone.
 #include "../core/script.h"
 #include "effects.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #ifndef UB_FLOOR_TEST
@@ -235,6 +236,7 @@ struct Draw : Geometry {
 
 std::atomic<bool> enabled;
 bool installed;
+bool supersampling;
 struct Frame {
     Draw draws[Capacity];
     Reach reach;
@@ -322,7 +324,19 @@ bool Render(const ub::ViewContext& v) {
     const float lengthSq = matrix[8]*matrix[8] + matrix[9]*matrix[9] + matrix[10]*matrix[10];
     if (!(std::abs(lengthSq - 1.f) < .002f && matrix[9] > .25f && v.proj00 > 0 && v.proj11 > 0)) return false;
 
-    const UINT w = (v.rtW + 1) / 2, h = (v.rtH + 1) / 2;
+    // The filter spans 16 output pixels. Trace and filter at the same
+    // density as native even when the geometry has extra samples. Either
+    // axis can have bars, so use the axis which fills the display.
+    int width = v.rtW, height = v.rtH;
+    if (supersampling) {
+        int sw = ub::Global<int>(0x1FFA898), sh = ub::Global<int>(0x1FFA89C);
+        if (sw >= 100 && sh >= 100 && (width > sw || height > sh)) {
+            float scale = std::max(float(width) / sw, float(height) / sh);
+            width = int(std::round(width / scale));
+            height = int(std::round(height / scale));
+        }
+    }
+    const UINT w = (width + 1) / 2, h = (height + 1) / 2;
     const UINT fw = (w + 1) / 2, fh = (h + 1) / 2;
     if (!ub::EnsurePixelShader(d, filterDev, filterPS, (const DWORD*)g_sh_floor_filter) ||
         !ub::EnsurePixelShader(d, traceDev, tracePS, (const DWORD*)g_sh_floor_trace) ||
@@ -367,13 +381,17 @@ bool Render(const ub::ViewContext& v) {
     restore.saved = true;
 
     const float iw = 1.f / v.bufW, ih = 1.f / v.bufH;
-    const float constants[] = {
-        iw, ih, 1.f / v.rtW, 1.f / v.rtH,
+    float constants[] = {
+        iw, ih, 1.f / width, 1.f / height,
         v.rtW * iw, v.rtH * ih, v.rtX * iw, v.rtY * ih,
         .5f * v.proj00, -.5f * v.proj11, .5f + .5f*v.proj20, .5f - .5f*v.proj21,
         matrix[8], matrix[9], matrix[10], Range,
         float(v.rtX), float(v.rtY), DropLimit, Lateral
     };
+    if (width != v.rtW || height != v.rtH) {
+        constants[0] *= float(v.rtW) / width;
+        constants[1] *= float(v.rtH) / height;
+    }
     D3DVIEWPORT9 reduced{0, 0, w, h, 0, 1};
     D3DVIEWPORT9 quarter{0, 0, fw, fh, 0, 1};
     D3DVIEWPORT9 full{DWORD(v.rtX), DWORD(v.rtY), DWORD(v.rtW), DWORD(v.rtH), 0, 1};
@@ -394,6 +412,12 @@ bool Render(const ub::ViewContext& v) {
         FAILED(d->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA)) ||
         FAILED(d->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA)) ||
         FAILED(d->SetPixelShader(applyPS))) return false;
+    // Apply replays the original triangles. VPOS counts real scene pixels,
+    // while the normal perturbation and blur still use display pixels.
+    if (width != int(v.bufW) || height != int(v.bufH) || width != v.rtW || height != v.rtH) {
+        const float extent[] = {1.f / v.rtW, 1.f / v.rtH, 1.f / width, 1.f / height};
+        if (FAILED(d->SetPixelShaderConstantF(0, extent, 1))) return false;
+    }
     ub::SetSampler(d, 1, filtered.tex, true);
     ub::SetSampler(d, 2, nullptr, true);
     d->SetSamplerState(2, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP);
@@ -412,6 +436,7 @@ bool Render(const ub::ViewContext& v) {
 bool Early() {
     if (!ub::CfgBool("Modules", "GraphicsEffects", true)) return false;
     enabled.store(ub::CfgInt("Graphics", "FloorReflections", 0) == 1);
+    supersampling = ub::CfgInt("Graphics", "Supersampling", 100) > 100;
     installed = ub::RegisterBasePass({Before, After}) &&
         ub::HookFn(0x00CE15B0, (void*)FloorBatch, (void**)&original,
                    "\x55\x8B\x6C\x24\x10\x56", 6, "floor lightmapped batch");

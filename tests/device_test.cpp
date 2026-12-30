@@ -12,6 +12,7 @@ constexpr DWORD g_sh_ao_downsample[]{0}, g_sh_ao_gtao[]{0}, g_sh_ao_blur[]{0}, g
 static int fails, installs;
 #define CHECK(x) do { if (!(x)) { ++fails; printf("FAIL %d %s\n", __LINE__, #x); } } while (0)
 namespace ub {
+bool fsrActive = false;
 bool HdrWantsFloatBackBuffer() { return false; }
 void OnHdrDeviceLost() {}
 void OnHdrDeviceReady(IDirect3DDevice9*, HWND, bool, D3DFORMAT) {}

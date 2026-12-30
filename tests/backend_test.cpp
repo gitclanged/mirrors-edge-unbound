@@ -3,9 +3,40 @@
 #include "game_image.h"
 static HWND g_focus = (HWND)1;
 #define GetFocus() g_focus
+#include <d3d9.h>
+static HMODULE proxy = (HMODULE)1, dxvk = (HMODULE)2, chosenDll;
+static int nativeCalls, privateCalls, importChecks;
+static IDirect3D9* WINAPI Native(UINT) { ++nativeCalls; return nullptr; }
+static uintptr_t methods[17];
+static uintptr_t* privateVtable = methods;
+static IDirect3D9* WINAPI Private(UINT) { ++privateCalls; return (IDirect3D9*)&privateVtable; }
+static FARPROC WINAPI Export(HMODULE m, LPCSTR name) {
+    if (strcmp(name, "Direct3DCreate9")) return nullptr;
+    return (FARPROC)(m == proxy ? Native : Private);
+}
+#define LoadLibraryExW(path, file, flags) chosenDll
+#define GetModuleHandleW(name) proxy
+#define GetProcAddress Export
 #include "../src/render/backend.cpp"
+#undef GetProcAddress
+#undef GetModuleHandleW
+#undef LoadLibraryExW
 #pragma comment(lib, "user32.lib")
 namespace ub {
+int missing, native;
+void Log(const char* msg, ...) {
+    if (strstr(msg, "DXVK did not start")) ++missing;
+    if (!strcmp(msg, "renderer: native D3D9")) ++native;
+}
+bool HookSlot(uintptr_t at, unsigned off, uintptr_t expected, void*, void**, const char*) {
+    if (at == (uintptr_t)methods) {
+        CHECK(off == 16 * sizeof(void*) && expected == methods[16]);
+        return true;
+    }
+    CHECK(at == 0x1A8BC3C && !off && expected == (uintptr_t)Native);
+    ++importChecks;
+    return false; // another mod changed this slot, keep the independent reset hook
+}
 Module rate{};
 bool hasRate, antiLagRow;
 Module* Registered(const char* name) { return hasRate && !strcmp(name, "Rate") ? &rate : nullptr; }
@@ -32,11 +63,26 @@ static void __stdcall Input() { ++inputs; }
 static void __stdcall Disable() { ++disabled; }
 int main() {
     game::Load(); CHECK(Early() && (uintptr_t)oRhiTick == 0x18B99B0); game::Call(0x18B99B6, (void*)Update);
+    CHECK(importChecks == 1 && !oCreate9);
+    oCreate9 = Native;
+    methods[16] = 1;
+    chosenDll = proxy;
+    CHECK(!Create9(32) && nativeCalls == 1 && !privateCalls && !g_dxvk);
+    chosenDll = dxvk;
+    CHECK(Create9(32) && privateCalls == 1 && nativeCalls == 1 && g_dxvk);
+    g_dxvk = false;
+    strcpy_s(g_backend, "native");
+    CHECK(!Create9(32) && nativeCalls == 2 && privateCalls == 1);
+    CHECK(creation.Previous(&privateVtable) == (CreateDevice_t)1);
     wcscpy_s(g_path, L"build");
     CHECK(!ub::HasVulkanFile());
     CHECK(GetModuleFileNameW(nullptr, g_path, _countof(g_path)) && ub::HasVulkanFile());
     wcscat_s(g_path, L".absent");
     CHECK(!ub::HasVulkanFile());
+    strcpy_s(g_backend, "dxvk");
+    chosenDll = nullptr;
+    CHECK(!Create9(32) && !Create9(32) && nativeCalls == 4 && privateCalls == 1);
+    CHECK(ub::missing == 1 && ub::native == 1);                              // three fallbacks and one native start, each finding logged once
     g_antiLagInput = Input;
     Ready(); CHECK(!ub::antiLagRow);
     ub::hasRate = true;

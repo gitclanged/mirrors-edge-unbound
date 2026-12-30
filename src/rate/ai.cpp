@@ -189,8 +189,10 @@ inline bool FailedLandingFinish(int preCount, int& countField, int steps) {
         countField = preCount;
         return true;
     }
-    if (steps > 1) {
+    if (steps > 1) {                                          // the game throws the pawn up at 150, 200, 250 and 300 exactly: stop before, never jump over
         countField = preCount + steps;
+        const int push = countField/50*50;
+        if (push >= 150 && push > preCount + 1) countField = push - 1;
     }
     return false;
 }
@@ -313,6 +315,7 @@ int g_offWIDeltaSeconds = -1;
 // Door/Head-stand (APawn::processLanded 0x00EFF5A0, TdBotPawn only)
 void* g_clsPawn = nullptr;
 void* g_clsTdBotPawn = nullptr;
+void* g_clsTdPlayerPawn = nullptr;
 int g_offActorVel = -1;
 int g_offPawnFailedLanding = -1;
 BoolField g_bPawnCanBeBase;
@@ -595,15 +598,17 @@ void OnWeaponSpawnTracer(ub::ScriptCall& c) {
     wiDt = saved;
 }
 
-// Door/Head-stand: APawn::processLanded (0x00EFF5A0) for TdBotPawn
+// Door/Head-stand: APawn::processLanded (0x00EFF5A0) for TdBotPawn. The player only needs the second guard: wedged where nobody can stand, the game
+// pushes a little on every tick, throws the player up after 150 of them and kills after 300. That was 0.6 s at 500 Hz instead of 4.9.
 void __fastcall HookProcessLanded(void* pawn, void* edx, float nx, float ny, float nz, void* hitActor, float remTime, int iters) {
-    if (!g_clsTdBotPawn || !ub::IsA(pawn, g_clsTdBotPawn) || g_offActorVel < 0 || g_offPawnFailedLanding < 0) {
+    const bool bot = g_clsTdBotPawn && ub::IsA(pawn, g_clsTdBotPawn);
+    if ((!bot && !(g_clsTdPlayerPawn && ub::IsA(pawn, g_clsTdPlayerPawn))) || g_offActorVel < 0 || g_offPawnFailedLanding < 0) {
         oProcessLanded(pawn, edx, nx, ny, nz, hitActor, remTime, iters);
         return;
     }
     float* vel = &ub::At<float>(pawn, g_offActorVel);
     // Guard 1: when JumpOffPawn launches a bot upward (Velocity.Z > 0), do not immediately re-land on a non-baseable pawn.
-    if (hitActor && g_clsPawn && ub::IsA(hitActor, g_clsPawn) &&
+    if (bot && hitActor && g_clsPawn && ub::IsA(hitActor, g_clsPawn) &&
         (!ValidBool(g_bPawnCanBeBase) || !GetBool(hitActor, g_bPawnCanBeBase)) && vel[2] > 0.0f) {
         return;
     }
@@ -660,6 +665,7 @@ void Ready() {
     g_clsTdMoveBotStop   = ub::FindObject("Class", "TdGame.TdMove_BotStop");
     void* clsBotPawn     = ub::FindObject("Class", "TdGame.TdBotPawn");
     g_clsTdBotPawn       = clsBotPawn;
+    g_clsTdPlayerPawn    = ub::FindObject("Class", "TdGame.TdPlayerPawn");
     void* clsTTHUD       = ub::FindObject("Class", "TdGame.TdTimeTrialHUD");
     void* clsGhostPawn   = ub::FindObject("Class", "TdGame.TdGhostPawnBase");
 

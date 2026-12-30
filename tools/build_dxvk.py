@@ -2,6 +2,7 @@
 from pathlib import Path
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 
@@ -29,14 +30,22 @@ def main():
     if len(modules) != 6 or any(line[0] != ' ' for line in modules):
         parser.error('initialize all submodules recursively at their pinned revisions')
     series = sorted(PATCHES.glob('*.patch'))
-    if [p.name[:5] for p in series] != [f'{n:04}-' for n in range(1, 12)]:
-        parser.error('expected patches 0001 through 0011')
+    if [p.name[:5] for p in series] != [f'{n:04}-' for n in range(1, 13)]:
+        parser.error('expected patches 0001 through 0012')
     for patch in series:
         print('Applying', patch.name, flush=True)
         git('apply', '--index', '--whitespace=nowarn', patch)
+    fsr = src / 'src/fsr3'
+    shutil.copytree(PATCHES.parent / 'fsr3', fsr)
+    subprocess.run([sys.executable, Path(__file__).with_name('fsr3_shaders.py'),
+                    fsr / 'fsr3_shaders.h'], check=True)
+    build(src)
+
+
+def build(src):
     # Assertions in dxbc-spirv embed __FILE__ as UTF-16. Keep assertions enabled.
     os.environ['CL'] = f'/experimental:deterministic /pathmap:"{src}={VIRTUAL_ROOT}"'
-    os.environ['LINK'] = rf'/PDBALTPATH:{VIRTUAL_ROOT}\build-x86\src\d3d9\d3d9.pdb'
+    os.environ['LINK'] = rf'/Brepro /PDBALTPATH:{VIRTUAL_ROOT}\build-x86\src\d3d9\d3d9.pdb'
     subprocess.run(['meson', 'setup', 'build-x86', '--wrap-mode=nodownload',
                     '--buildtype=release', '-Db_vscrt=static_from_buildtype',
                     '-Denable_dxgi=false', '-Denable_d3d8=false', '-Denable_d3d9=true',

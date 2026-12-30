@@ -12,12 +12,22 @@ inline constexpr Entry order[] = {
 #ifndef UB_RELEASE
     { "PlayPictures",          Harness, Harness },
 #endif
+    { "LoadAlso",              Core, Core },
+    { "Sound",                 Sound, Sound },
+    { "OfflineTrials",         Interface, Interface },
+    { "Saves",                 Interface, Interface },
     { "Startup",               Interface, Interface },
+    { "Countdown",             Interface, Interface },
+    { "UnlockTrials",          Interface, Interface },
     { "Menu",                  Core, Core },
     { "HUDScale",              Interface, Interface },
+    { "SharpHUD",              Interface, Interface },
     { "MenuHighlight",         Graphics, Graphics },
     { "SharpFonts",            Interface, Interface },
+    { "OverlayStyle",          Interface, Interface },
     { "FrameRateCounter",      Interface, Interface },
+    { "Practice",              Interface, Interface },
+    { "Splits",                Interface, Interface },
     { "CloseRequest",          Interface, Interface },
     { "WorldChange",           Core, Core },
     { "RenderWaits",           Speed, Speed },
@@ -27,12 +37,17 @@ inline constexpr Entry order[] = {
     { "FastSmallPictures",     Speed, Speed },
     { "FastCloth",             Speed, Speed },
     { "SceneryDistance",       Graphics, Graphics },
+    { "Fsr31",                 Graphics, Graphics },
+    { "Supersampling",         Speed, Speed },
     { "SceneScale",            Speed, Speed },
     { "Reflections",           Graphics, Graphics },
     { "Quality",               Graphics, Graphics },
     { "Precision",             Graphics, Graphics },
     { "PictureEffects",        Graphics, Graphics },
+    { "Bloom",                 Graphics, Graphics },
     { "ParticleReset",         Core, Rate | Speed | Graphics | Interface },
+    { "ParticleObjects",       Core, Core },
+    { "QuickShapes",           Core, Core },
     { "OverlayWait",           Speed, Speed },
     { "OfficeWindows",         Graphics, Graphics },
     { "MotionBlur",            Rate, Rate },
@@ -45,6 +60,7 @@ inline constexpr Entry order[] = {
     { "FieldOfView",           Graphics, Graphics },
     { "FastDraw",              Speed, Speed },
     { "GraphicsEffects",       Graphics, Graphics },
+    { "TemporalInputs",        Graphics, Graphics },
     { "CityMirrors",           Graphics, Graphics },
     { "CharacterShadows",      Graphics, Graphics },
     { "CharacterLight",        Graphics, Graphics },
@@ -54,6 +70,7 @@ inline constexpr Entry order[] = {
     { "AmbientOcclusion",      Graphics, Graphics },
     { "Turning",               Rate, Rate },
     { "StockWindows",          Rate, Rate },
+    { "MoveTiming",            Rate, Rate },
     { "PawnPhysics",           Rate, Rate },
     { "PawnMoves",             Rate, Rate },
     { "Pace",                  Rate, Rate },
@@ -63,6 +80,8 @@ inline constexpr Entry order[] = {
     { "Smoothing",             Rate, Rate },
     { "Rate",                  Rate, Rate },
     { "Engine62",              Rate, Rate },
+    { "CameraMotion",          Rate, Rate },
+    { "ExactClock",            Rate, Rate },
     { "EngineRates",           Rate, Rate },
     { "SmoothAnimation",       Rate, Rate },
     { "AI",                    Rate, Rate },
@@ -74,7 +93,11 @@ inline constexpr Entry order[] = {
     { "ClothGlide",            Rate, Rate },
     { "ClothPhysics",          Rate, Rate },
     { "MouseTurn",             Core, Rate | Interface },
+    { "MouseSpeed",            Interface, Interface },
     { "Mouse",                 Interface, Interface },
+    { "QuickKeys",             Interface, Interface },
+    { "AnalogKeys",            Core, Rate | Interface },
+    { "Controller",            Interface, Interface },
     { "XInput",                Core, Rate | Interface },
     { "Input",                 Interface, Interface },
 #ifndef UB_RELEASE
@@ -96,10 +119,12 @@ inline constexpr Entry order[] = {
     { "HarnessGpu",            Harness, Harness },
     { "HarnessGlass",          Harness, Harness },
     { "HarnessDelay",          Harness, Harness },
+    { "HarnessCleanup",        Harness, Harness },
     { "HarnessCharDraws",      Harness, Harness },
     { "CaptureProbe",          Harness, Harness },
 #endif
     { "SpareTime",             Speed, Speed },
+    { "CleanupTimer",          Speed, Speed },
     { "Smooth",                Speed, Speed },
     { "QuickRestart",          Speed, Speed },
     { "LessGameWork",          Speed, Speed },
@@ -107,6 +132,7 @@ inline constexpr Entry order[] = {
     { "FastTick",              Speed, Speed },
     { "FastLoad",              Speed, Speed },
     { "FastMath",              Speed, Speed },
+    { "Photo",                 Interface, Interface },
     { "CrashLog",              Core, Core },
 };
 
@@ -119,7 +145,7 @@ inline const Entry* Lookup(const char* name) {
 // Keep the original successful "module ...: on" sequence for log comparisons.
 inline const char* Parent(const char* name) {
     if (!strcmp(name, "MouseTurn")) return "Mouse";
-    if (!strcmp(name, "XInput")) return "Input";
+    if (!strcmp(name, "XInput") || !strcmp(name, "AnalogKeys")) return "Input";
     return nullptr;
 }
 

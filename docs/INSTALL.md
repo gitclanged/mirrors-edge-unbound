@@ -17,15 +17,17 @@ These files are unsigned. Windows SmartScreen may show **Windows protected your 
 
 ## Use Setup
 
-1. Open `UnboundSetup.exe`. Check the game folder. Use **Browse** or enter the folder and press **Recheck** if needed.
-2. Press **Install** for everything. For a subset, open **What to install**, select parts and press **Use selection**. Review any warning about another mod before installing.
-3. Start the game normally. The top of `Binaries\unbound.log` shows the version and the parts loaded.
+1. Open `UnboundSetup.exe`. **Details** shows the game folder and file checks. If the game is running, close it and switch back to Setup. Setup checks again when you return. You can also choose **Check Again**.
+2. To change folders, open **Game Folder**. Use the arrows to pick a copy or enter the full path, then choose **Check Again**. You can also **Browse** for the game folder or its `Binaries` folder.
+3. Choose **Install** for all six parts on a fresh installation. To choose parts first, open **What to Install**. Switch each part on or off and choose **OK**. Turn on **Uninstall Entry** to list Unbound under **Installed apps** in Windows Settings.
+4. Review any changes to other mods before choosing **Continue**. **Details** opens the installation log. It opens automatically for warnings and errors.
+5. At **Done**, start the game through Steam. The top of `Binaries\unbound.log` shows the version and the parts loaded.
 
 Open **Options → UNBOUND** from the main menu or while paused. Move left or right on **Group** to find your [settings](SETTINGS.md). If you installed Graphics, try **Presets and frame rate → Preset** and choose **Save Settings**. The [two presets](PRESETS.md) also follow **Highest** on **Video → Graphics Quality**. Game Settings is unchanged.
 
 Keep `unbound.ini` beside `dinput8.dll` in `Binaries`. You can install in a folder with non-English characters and use UTF-8, UTF-16 or Windows ANSI for the file. Decimal points and commas both work.
 
-Setup is a single 64-bit Windows program with its payloads inside. It uses the Windows libraries, follows the light or dark theme and scales with the monitor. Use Tab to move between controls, Space to change checkboxes and Escape to cancel the selection dialog.
+Setup is a single 64-bit Windows program with its payloads inside. It scales with the monitor and uses system colours in high contrast. Use Tab or the up and down arrows to move, left and right to change a value, Enter to choose and Escape to go back.
 
 Choose **Licences** to read the credits and licence texts before installing. The text opens in Setup without an internet connection. Use Page Up and Page Down to scroll and Escape to close.
 
@@ -54,7 +56,7 @@ MirrorsEdge.exe (31,946,072 bytes)
 SHA-256: a0f653b63b299d5d3899b8b4fa6e4d47eeb390bf26b1f020710482eabfe297f0
 ```
 
-If the checksum differs, Setup refuses to install or repair Unbound. It shows the detected checksum and leaves the game files alone. You can still uninstall Unbound if the executable has changed or is missing.
+If the checksum differs, Setup refuses to install or repair Unbound. **Details** shows the detected checksum. Setup leaves the game files alone. You can still uninstall Unbound if the executable has changed or is missing.
 
 ## What Gets Installed
 
@@ -64,6 +66,7 @@ If the checksum differs, Setup refuses to install or repair Unbound. It shows th
 | `Binaries\unbound\LICENSES.txt` | Credits and licence texts for every Setup installation, including the core alone. |
 | `%LOCALAPPDATA%\Unbound\city` | Created during play for All buildings. About 4.4 GB kept with compression, up to 10.6 GB while packing or without compression. |
 | `Binaries\city.exe` | Only with Graphics. 64-bit map preparation tool for [World → Window glass → All buildings](GRAPHICS.md). All game data stays on the player's PC. |
+| `Binaries\unbound\OpenAL32.dll` and `sound.conf` | Only with [Sound](SOUND.md). Replaceable OpenAL Soft and its configuration. Leave the game’s own OpenAL32.dll directly in Binaries alone. |
 | `Binaries\unbound\d3d9.dll` | Included with Frame rate, Performance, Graphics or Interface. DXVK Direct3D 9-on-Vulkan build (loaded by path so native D3D9 and overlays remain unaffected) |
 | `Binaries\unbound.ini` | Setup merges new options and comments into your settings. It keeps your values, extra keys and custom sections. |
 
@@ -72,14 +75,14 @@ If the checksum differs, Setup refuses to install or repair Unbound. It shows th
 Manual installation has no automatic backups, verification or recovery. Use it on a game without a Setup installation. To switch from Setup, uninstall through Setup first and keep a copy of your settings.
 
 1. Find `Binaries\MirrorsEdge.exe`. Run `Get-FileHash -Algorithm SHA256 -LiteralPath .\Binaries\MirrorsEdge.exe` in the game folder and compare it with the supported checksum above.
-2. Back up any files with the same names as the four files below to a separate folder. If another mod supplies `dinput8.dll`, move it and its `framerate-mod.ini` out of `Binaries`. Record what you moved.
+2. Back up any files with the same names as the six files below to a separate folder. If another mod supplies `dinput8.dll`, move it and its `framerate-mod.ini` out of `Binaries`. Record what you moved.
 3. Extract the manual ZIP to a temporary folder. Copy `dinput8.dll` and `unbound.ini` to `Binaries`. Edit `[Parts]` before starting the game. For a manual update, keep a copy of your old INI and transfer your changes to the new one.
-4. Copy `unbound\d3d9.dll` to `Binaries\unbound\d3d9.dll` if any part other than Glass is enabled. Copy `city.exe` to `Binaries` for Graphics. Keep the ZIP, its README and licence texts for reference.
+4. Copy `unbound\d3d9.dll` to `Binaries\unbound\d3d9.dll` for Frame rate, Performance, Graphics or Interface. For Sound, copy `unbound\OpenAL32.dll` and `unbound\sound.conf` into `Binaries\unbound`. Copy `city.exe` to `Binaries` for Graphics. Keep the ZIP, its README and licence texts for reference.
 5. Start the game normally and check the version and parts in `unbound.log`.
 
 ### Remove a manual installation
 
-Close the game. Save your INI if you want to keep its settings. Compare the files with the ZIP and remove only your copies of `dinput8.dll`, `unbound.ini`, `city.exe` and `unbound\d3d9.dll` from `Binaries`. Keep changed or unfamiliar files until you identify them. Remove the `unbound` folder only if empty. You may also remove `unbound.log`. Restore the files you backed up to their original paths. Leave the game's executable and PhysX files alone.
+Close the game. Save your INI if you want to keep its settings. Compare the files with the ZIP and remove only your copies of `dinput8.dll`, `unbound.ini`, `city.exe`, `unbound\d3d9.dll`, `unbound\OpenAL32.dll` and `unbound\sound.conf` from `Binaries`. Keep changed or unfamiliar files until you identify them. Remove the `unbound` folder only if empty. You may also remove `unbound.log`. Restore the files you backed up to their original paths. Leave the game's executable and PhysX files alone.
 
 Prepared maps can remain under `%LOCALAPPDATA%\Unbound\city`. If you want the space back, remove only files you know the tool created. Keep any other files. A custom `CityFolder` is your responsibility.
 
@@ -102,7 +105,7 @@ Every replaced or moved file is copied into a unique timestamped slot under `Bin
   - `installed_files` (`path`, `size`, `sha256`, `date`),
   - `backups` (`id`, `path`, `backup_path`, `size`, `sha256`, `date`, `reason`, `restore_on_uninstall`).
 - All file writes use temporary files + `FlushFileBuffers` + atomic rename (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`).
-- During install/repair, a write-ahead journal (`Binaries\unbound_backup\pending.json`) records the intended parts before changing files, every completed backup, and every file before it is written. If the process is killed or power is lost mid-install, running the installer again detects the interrupted state and lets you either **Resume / Repair** cleanly or **Uninstall** to restore your original files.
+- During install/repair, a write-ahead journal (`Binaries\unbound_backup\pending.json`) records the intended parts before changing files, every completed backup, and every file before it is written. If the process is killed or power is lost mid-install, open Setup again. Choose **Resume Install** or **Repair** to finish, or **Uninstall** to restore your original files.
 - If `manifest.json` or `pending.json` cannot be read, install and uninstall stop without changing anything. They name the original files, so they never count as missing.
 - One setup at a time works on a folder (`Binaries\unbound_backup\lock`, gone when it ends).
 - `city.exe` comes last. If it cannot be written, for example because virus protection takes it away, the installer warns and finishes everything else.
@@ -121,7 +124,9 @@ Run the same `UnboundSetup.exe` at any time.
   - If a file is in use, uninstall says so and Unbound still counts as installed. Run uninstall again to finish.
   - If an optional Windows Settings uninstall entry was created, it is removed.
 
-Uninstall asks separately whether to remove prepared maps. No is the default. Quiet uninstall keeps them unless you pass `/remove-city-cache`. The flag also works after Unbound has been uninstalled. With permission, uninstall checks `%LOCALAPPDATA%\Unbound\city` and says what it removed or why something stays. It never follows a redirected Unbound or city folder, enters a subfolder, or visits a custom CityFolder. It checks the map filename, MECPACK version 2 header, declared file size and the tool record in the source list. For an interrupted write it requires the tool's `<map>.pack.<pid>-<attempt>.new` name and versioned signature. Only a `prepare.log` starting with the Unbound city preparation marker qualifies. Unrecognised files stay in place. Only an empty city directory is removed.
+**Uninstall** starts with **Cancel** selected. Choose **Keep Maps** to remove Unbound and keep prepared maps, or **Remove All** to remove both.
+
+Quiet uninstall keeps prepared maps unless you pass `/remove-city-cache`. The flag also works after Unbound has been uninstalled. With permission, uninstall checks `%LOCALAPPDATA%\Unbound\city` and says what it removed or why something stays. It never follows a redirected Unbound or city folder, enters a subfolder, or visits a custom CityFolder. It checks the map filename, MECPACK version 2 header, declared file size and the tool record in the source list. For an interrupted write it requires the tool's `<map>.pack.<pid>-<attempt>.new` name and versioned signature. Only a `prepare.log` starting with the Unbound city preparation marker qualifies. Unrecognised files stay in place. Only an empty city directory is removed.
 
 ## Building the Installer
 
@@ -135,6 +140,8 @@ The optional arguments have these defaults.
 - `unbound.ini` -> `<repo>\unbound.ini`
 - output exe -> `<repo>\build\installer\UnboundSetup.exe`
 - `city.exe` comes from beside `dinput8.dll`. Run `build.bat build release` to build both for players. The default build includes test tools. The installer build fails if the tool is missing.
+
+[Build the separate Win32 sound library](../tools/openal/) before building Setup or the release ZIP. Setup includes its source link, licence texts, correction and build instructions.
 
 Requires Visual Studio 2022 (or Build Tools) with the C++ desktop workload (`x64`) and Python 3. Setup builds its notices from `LICENSE`, `CREDITS.md` and `LICENSES/*.txt`. Keep all of them in the checkout.
 
@@ -150,13 +157,13 @@ The script builds the player DLL, city tool and installer. It runs the offline t
 
 ## Command-Line Reference
 
-Use `UnboundSetup.exe /quiet /parts framerate,graphics /dir "path\to\game"` for just those two parts. Use `/parts all` for all five or `/parts none` for the core alone. Keys are case insensitive. Separate them with commas and no spaces. Use `/parts` only with Install or Update. Repair keeps the current choice. `/reset-ini` resets other settings and keeps the selection.
+Use `UnboundSetup.exe /quiet /parts framerate,graphics /dir "path\to\game"` for just those two parts. Use `/parts all` for all six or `/parts none` for the core alone. Keys are case insensitive. Separate them with commas and no spaces. Use `/parts` only with Install or Update. Repair keeps the current choice. `/reset-ini` resets other settings and keeps the selection.
 
 ```text
 UnboundSetup.exe [options]
   /quiet, /q              Run without GUI (UTF-8 status lines to stdout/stderr)
   /install                Install or update (default in /quiet mode)
-  /parts <list>           all, none or a list from FrameRate,Performance,Graphics,Glass,Interface
+  /parts <list>           all, none or a list from FrameRate,Performance,Graphics,Glass,Interface,Sound
   /repair                 Verify and repair installation (recovers interrupted installs)
   /uninstall              Uninstall and restore verified backups
   /remove-city-cache      Also remove prepared maps during quiet uninstall
@@ -182,6 +189,8 @@ UnboundSetup.exe [options]
 | `6` | Verification/integrity error (e.g. missing/corrupted backup or nothing installed to uninstall) |
 
 ## Automated Testing
+
+`test.bat installer_look` checks the hidden window without a game. These checks also run with `test.bat`. To save pictures in `build\installer_look`, run `tests\installer_look.bat --pictures`.
 
 Run the isolated test suite with fake game trees and a private LOCALAPPDATA under `build`. `tests\ini_merge_test.cpp` compares the settings before and after an update as Windows reads them.
 

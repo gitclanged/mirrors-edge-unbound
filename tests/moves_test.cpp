@@ -210,6 +210,33 @@ static void TestBatches() {
     Check("angular dead zone", 62, Spin(still,slow,0,4*stock), 0, 0);
 }
 
+// The original steers while its flag is set and always adds SideControl * dt.
+static double g_side;
+static void __fastcall StockRoof(void* move, void*, float dt) {
+    if (At<unsigned>(At<char*>(move, 0x3C), 0x41C) & 0x10000) { g_side += 350.*dt; At<float>(At<char*>(move, 0x3C), 0x72C) = 1; }     // and falls from here
+}
+static void TestRoof(int hz) {
+    static char move[0x200], pawn[0x800];
+    const float dt = hz == 62 ? stock : 1.f/hz;
+    At<char*>(move, 0x3C) = pawn;
+    oRoofSteer = StockRoof;
+    unsigned& flags = At<unsigned>(pawn, 0x41C);
+    g_side = 0;
+    int held = 0;
+    for (int i = 0; i < hz; ++i) {                             // one second on the roof, a touch every 25 ms at most
+        const bool touch = hz <= 62 || i % std::max(1, hz/40) == 0;
+        flags = 0x20u | (touch ? 0x10000u : 0u);
+        RoofSteer(move, nullptr, dt);
+        held += flags != (0x20u | (touch ? 0x10000u : 0u));    // never visible outside
+    }
+    Check("roof steering", hz, g_side, 350, 1);
+    Check("roof flag restored", hz, held, 0, 0);
+    g_side = 0; At<float>(pawn, 0x72C) = 7;
+    for (int i = 0; i < hz; ++i) { flags = 0; RoofSteer(move, nullptr, dt); } // left the roof: ends within two stock steps
+    Check("roof left", hz, g_side, 0, hz <= 62 ? 0 : 350*2*h + .01);
+    Check("falls from the last real touch", hz, At<float>(pawn, 0x72C), 7, 0);
+}
+
 int main() {
     oZip = (void*)Resume;
     projectWind = (uintptr_t)Resume;
@@ -219,6 +246,7 @@ int main() {
         TestMoves(hz);
         TestFlight(hz);
         TestPhysics(hz);
+        TestRoof(hz);
     }
     TestBatches();
     Check("cull saturated", 62, CullLimit(FLT_MAX,true,stock), FLT_MAX, 0);

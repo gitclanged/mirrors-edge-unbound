@@ -3,9 +3,7 @@
 #include "../src/render/particle_reset.cpp"
 
 namespace ub {
-bool dxvk;
 int attempts;
-bool UsingDxvk() { return dxvk; }
 bool PatchBytes(uintptr_t at, const void* bytes, const void* expected, size_t n, const char*) {
     if (memcmp((void*)at, expected, n)) return false;
     ++attempts;
@@ -148,9 +146,6 @@ void Refilled() {
 
 int main() {
     game::Load();
-    Ready();
-    CHECK(!ub::attempts);
-    ub::dxvk = true;
     auto guard = [](uintptr_t at, int n) {
         for (int i = 0; i < n; ++i) {
             ((BYTE*)at)[i] ^= 1;
@@ -169,5 +164,5 @@ int main() {
     CHECK(ub::attempts == 4);
     Exercise();
     Refilled();
-    puts("DXVK particle pool and direct fallback, RHI bind, resize, locked reset and byte guards passed");
+    puts("D3D9 particle pool and direct fallback, RHI bind, resize, locked reset and byte guards passed");
 }

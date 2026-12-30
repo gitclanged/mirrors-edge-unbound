@@ -223,8 +223,13 @@ bool g_quiet; float g_before = -1; char* g_world;
 float& SinceSearch(char* w) { return ub::At<float>(w, 0x184); }                                          // UWorld.TimeSinceLastPendingKillPurge
 // The search stops the game for 4 to 6 ms and the original does it once a minute. Early only if it is nearly due and the player rests anyway.
 bool SearchNow(float since, float interval, double still) { return interval > 0 && since > interval * .9f && since <= interval && still > 2; }
+// The game also asks for a search by itself, by setting the time to the interval + 1 (B51AF0): when a part of the level goes, and level scripts wait for it.
+// They load the next part only when the last one has left the memory. That request must run in the very next step, as in the original, whatever the player does.
+// It once waited for a rest like the search of every minute, and the door to a part that was not loaded yet showed the sky and the city behind it.
+constexpr float kAsked = 1, kOffer = .25f;                    // our own offer is a different number, so the two are never mixed up
+bool Asked(float since, float interval) { return interval > 0 && since > interval; }
 // Due, but the player is moving: wait for a rest, at most two more intervals and only while there is plenty of memory.
-bool SearchLater(float since, float interval, double still, double waited, unsigned long long room) { return interval > 0 && since > interval * .99f && still <= 2 && waited < 2 * interval && room > 700ull << 20; }
+bool SearchLater(float since, float interval, double still, double waited, unsigned long long room) { return interval > 0 && since > interval * .99f && !Asked(since, interval) && still <= 2 && waited < 2 * interval && room > 700ull << 20; }
 double g_waited;
 unsigned long long Room() {                                  // free addresses, looked up once a second
     static unsigned long long room; static double at = -1; const double now = ub::Now();
@@ -248,16 +253,19 @@ void Offer() {
     g_before = -1; View v; char* w = World();
     if (!w || !Look(v)) return;
     float interval = ub::At<float>(ub::Global<char*>(0x1FF8B20), 0x2B4); double still = g_still.Seconds(v, ub::Now());
-    if (SearchNow(SinceSearch(w), interval, still)) { g_before = SinceSearch(w); g_world = w; SinceSearch(w) = interval + 1; }
+    if (SearchNow(SinceSearch(w), interval, still)) { g_before = SinceSearch(w); g_world = w; SinceSearch(w) = interval + kOffer; }
     else if (SinceSearch(w) > interval * .99f && SearchLater(SinceSearch(w), interval, still, g_waited, Room())) { g_waited += SinceSearch(w) - interval * .98f; SinceSearch(w) = interval * .98f; }
 }
 void TakeBack(float dt) {                                    // the game did not search in this frame: forget the offer, or it would do so later in full motion
-    if (g_before >= 0 && ub::Global<char*>(0x1FFBCA4) == g_world && SinceSearch(g_world) > g_before) SinceSearch(g_world) = g_before + dt;
+    if (g_before >= 0 && ub::Global<char*>(0x1FFBCA4) == g_world) {
+        const float interval = ub::At<float>(ub::Global<char*>(0x1FF8B20), 0x2B4); float& since = SinceSearch(g_world);
+        if (since > g_before && since < interval + kAsked) since = g_before + dt;                           // from interval + 1 on the game itself has asked meanwhile
+    }
     g_before = -1;
 }
 void __fastcall Search(void* world, void*) {
     double t = ub::Now(); ((void(__fastcall*)(void*, void*))0xB54D80)(world, nullptr); g_waited = 0;
-    ub::Log("smooth: search for unused objects took %.1f ms%s", (ub::Now() - t) * 1e3, g_before >= 0 ? ", while the picture stood still" : "");
+    if (const double ms = (ub::Now() - t) * 1e3; ms >= .05) ub::Log("smooth: search for unused objects took %.1f ms%s", ms, g_before >= 0 ? ", while the picture stood still" : "");
 }
 using Remove_t = void(__fastcall*)(void*, void*, void*); Remove_t oRemove;
 void __fastcall Remove(void* world, void* edx, void* streaming) {

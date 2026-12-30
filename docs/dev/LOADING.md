@@ -97,4 +97,4 @@ at most as long as the original. `[Core] QuickRestart=1` (default `1`, `unbound.
 
 Measured in-game: standstill per restart 1.00 s before; after it no picture longer than about 0.15 s, which is the rest of the restart. 42 deaths in ten
 chapters, some 4.5 s apart, no crash and no new dump. In all 42 no texture was being read any more, so the wait itself (about 1 ms,
-the walk over all objects) has only been proved in `quick_restart_test`, not in the game.
+the walk over all objects) has only been proved in `quick_restart_test`, not in the game. `src/phys/debris.cpp` (`HookReload`) also hooks `0x011C6360` so lying and flying debris pieces clear on a checkpoint restart ([DEBRIS.md](DEBRIS.md)).

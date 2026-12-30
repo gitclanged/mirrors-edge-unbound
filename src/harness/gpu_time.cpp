@@ -20,6 +20,7 @@
 //   thread only. A frame whose results are not ready when its ring slot is reused is dropped.
 #include "../core/paths.h"
 #include "../core/core.h"
+#include "../render/scene_targets.h"
 #include <d3d9.h>
 #include <atomic>
 #include <cstdio>
@@ -245,6 +246,9 @@ void WriteCsv() {
         fprintf(f, "\n");
     }
     fclose(f);
+    MEMORYSTATUSEX memory{sizeof memory};
+    if (GlobalMemoryStatusEx(&memory))
+        ub::Log("gpu_time: free virtual address space at end %u MiB",unsigned(memory.ullAvailVirtual>>20));
     ub::Log("gpu_time: %d frames written to %s (submitted %u, dropped %u, disjoint %u, overflow %u, abandoned %u)",
             g_n, ub::paths::Utf8(g_path).text, g_submitted, g_dropped, g_disjoint, g_overflow, g_abandoned);
 }
@@ -495,7 +499,7 @@ bool Early() {
     hooks += ub::HookFn(0x0106D8E0, (void*)HookShadowDepths, (void**)&oShadowDepths, "\x6A\xFF\x68\xB0\xF0\x9B\x01", 7, "gpu_time: RenderShadowDepths");
     hooks += ub::HookFn(0x0104F350, (void*)HookFog,          (void**)&oFog,          "\x6A\xFF\x68\x78\xC2\x9B\x01", 7, "gpu_time: RenderFog");
     hooks += ub::HookFn(0x0107A750, (void*)HookTranslucency, (void**)&oTranslucency, "\x6A\xFF\x68\xC0\x01\x9C\x01", 7, "gpu_time: RenderTranslucency");
-    hooks += ub::HookFn(0x00CD9DD0, (void*)HookPostProcess,  (void**)&oPostProcess,  "\x83\xEC\x10\x55\x57\x33\xFF\x8B\xE9", 9, "gpu_time: RenderPostProcessEffects");
+    hooks += supersampling::InstallPost((void*)HookPostProcess, (void**)&oPostProcess);
     hooks += ub::HookFn(0x0103B970, (void*)HookOcclusion,    (void**)&oOcclusion,    "\x55\x8B\xEC\x83\xE4\xF0", 6, "gpu_time: BeginOcclusionTests");
 
     ub::Shared().onEffect = OnEffect;

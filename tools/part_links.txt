@@ -26,11 +26,13 @@ link Graphics Core ?HookScript@ub@@YA_NPBDP6AXAAUScriptCall@1@@Z@Z # central scr
 link Graphics Core ?HookSlot@ub@@YA_NIIIPAXPAPAXPBD@Z # checked vtable slot
 link Graphics Core ?IsA@ub@@YA_NPBX0@Z # engine type check
 link Graphics Core ?Log@ub@@YAXPBDZZ # central log and output queue
+link Graphics Core ?Offer@ub@@YA_NPBDPAX@Z # optional HDR paper white for photos
 link Graphics Core ?Now@ub@@YANXZ # common monotonic clock
 link Graphics Core ?ObjectPath@ub@@YAXPBXPADI@Z # engine diagnostics
 link Graphics Core ?PatchBytes@ub@@YA_NIPBX0IPBD@Z # checked bytes and stock-mode tracking
 link Graphics Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
 link Graphics Core ?RegisterMenuSetting@ub@@YA_NPBD0P6AX0@Z@Z # live setting in central menu
+link Graphics Core ?Registered@ub@@YAPAUModule@1@PBD@Z # TemporalInputs requires installed scene and reset hooks in GraphicsEffects
 link Graphics Core ?Self@ub@@YAPAUHINSTANCE__@@XZ # proxy handle for companion files
 link Graphics Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
 link Graphics Core ?original@ScriptCall@ub@@QAEXXZ # central script dispatch
@@ -55,6 +57,7 @@ link Harness Core ?Now@ub@@YANXZ # common monotonic clock
 link Harness Core ?ObjectPath@ub@@YAXPBXPADI@Z # engine diagnostics
 link Harness Core ?PatchBytes@ub@@YA_NIPBX0IPBD@Z # checked bytes and stock-mode tracking
 link Harness Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
+link Harness Core ?Want@ub@@YAPAXPBD@Z # the scripted controller of the input probe
 link Harness Core ?TourPreview@ub@@YA_NPBD0@Z # menu preview in scripted tours
 link Harness Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
 link Harness Graphics ?FindTexture@character@ub@@YAPBUTexture@12@PAX@Z # harness texture metadata
@@ -63,7 +66,10 @@ link Harness Graphics ?ShadowTune@ub@@YA_NPBDM@Z # harness shadow command
 link Harness Graphics ?TextureDestroyed@character@ub@@YAXPAX@Z # harness cube metadata lifetime
 link Interface Core ??0ModuleReg@ub@@QAE@PAUModule@1@@Z # one registration list
 link Interface Core ?CfgBool@ub@@YA_NPBD0_N@Z # core settings with environment overrides
+link Interface Core ?CfgFloat@ub@@YAMPBD0M@Z # mouse speed multiplier
+link Interface Core ?CfgInt@ub@@YAHPBD0H@Z # save history length, mouse DPI and SharpHUD
 link Interface Core ?CfgStr@ub@@YAXPBD00PADI@Z # core settings and preset upgrade view
+link Interface Core ?EachObject@ub@@YAXP6AXPAX0@Z0@Z # find the loaded overlay fonts in one pass
 link Interface Core ?FieldOffset@ub@@YAHPAXPBD@Z # engine reflection
 link Interface Core ?Find@steps@ub@@YAPAUModule@2@PBD@Z # require successful XInput startup before installing prompts
 link Interface Core ?FindObject@ub@@YAPAXPBD0@Z # engine object lookup
@@ -72,10 +78,15 @@ link Interface Core ?HookImport@ub@@YA_NPBD0PAXPAPAXPAUHINSTANCE__@@@Z # shared 
 link Interface Core ?HookScript@ub@@YA_NPBDP6AXAAUScriptCall@1@@Z@Z # central script dispatch
 link Interface Core ?HookSlot@ub@@YA_NIIIPAXPAPAXPBD@Z # checked vtable slot
 link Interface Core ?Install@viewport@ub@@YA_NP6IHPAX00HUFName@12@HMH@ZP6IH000H1MMH@Z@Z # one pair of checked viewport detours
+link Interface Core ?IsA@ub@@YA_NPBX0@Z # save warnings, mouse axes and photo scenes
 link Interface Core ?Log@ub@@YAXPBDZZ # central log and output queue
 link Interface Core ?Now@ub@@YANXZ # common monotonic clock
+link Interface Core ?ObjectPath@ub@@YAXPBXPADI@Z # identify the complete package and texture at first HUD use
+link Interface Core ?Offer@ub@@YA_NPBDPAX@Z # mouse response, cm per turn and controller artwork
+link Interface Core ?PatchBytes@ub@@YA_NIPBX0IPBD@Z # checked Canvas batch draw and photo hooks
 link Interface Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
 link Interface Core ?RegisterMenuSetting@ub@@YA_NPBD0P6AX0@Z@Z # live setting in central menu
+link Interface Core ?Same@ub@@YA_NIPBXIPBD@Z # check events, connection queries and photo sites
 link Interface Core ?Want@ub@@YAPAXPBD@Z # resolve an optional service after all Early calls
 link Interface Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
 link Interface Core ?original@ScriptCall@ub@@QAEXXZ # central script dispatch
@@ -94,13 +105,17 @@ link Rate Core ?HookSlot@ub@@YA_NIIIPAXPAPAXPBD@Z # checked vtable slot
 link Rate Core ?IsA@ub@@YA_NPBX0@Z # engine type check
 link Rate Core ?Log@ub@@YAXPBDZZ # central log and output queue
 link Rate Core ?Now@ub@@YANXZ # common monotonic clock
-link Rate Core ?OriginalMouseSmoothing@ub@@YA_NXZ # fixed-step mouse policy
+link Rate Core ?Offer@ub@@YA_NPBDPAX@Z # expose the applied Engine62 mode to optional modules
+link Rate Core ?AnalogWorldMode@ub@@YAX_N@Z # suspend analog keyboard translation in the stock world
+link Rate Core ?MouseWorldMode@ub@@YAX_N@Z # apply the active mouse policy and clear fractional turns on a switch
+link Rate Core ?OriginalMouseSmoothing@ub@@YA_N_N@Z # preview follows the same game smoothing flag as the step
 link Rate Core ?PatchBytes@ub@@YA_NIPBX0IPBD@Z # checked bytes and stock-mode tracking
 link Rate Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
-link Rate Core ?PreviewTurn@ub@@YAXMMNAAH0@Z # fixed-step mouse carry
+link Rate Core ?PreviewTurn@ub@@YAXMMNAAH0@Z # preview truncates turns like the stock world
 link Rate Core ?Same@ub@@YA_NIPBXIPBD@Z # preflight every effects safety hook
 link Rate Core ?RegisterMenuSetting@ub@@YA_NPBD0P6AX0@Z@Z # live setting in central menu
 link Rate Core ?Stock@steps@ub@@YA_N_N@Z # switch tracked hooks
+link Rate Core ?Want@ub@@YAPAXPBD@Z # resolve the current mode and the optional mouse preview
 link Rate Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
 link Rate Core ?original@ScriptCall@ub@@QAEXXZ # central script dispatch
 link Rate Harness ?Component@step_trace@@YAXPAXABUMatrix@engine62@@0PBU23@H@Z # harness pose trace
@@ -110,6 +125,7 @@ link Speed Core ?CfgBool@ub@@YA_NPBD0_N@Z # core settings with environment overr
 link Speed Core ?CfgFloat@ub@@YAMPBD0M@Z # core settings with environment overrides
 link Speed Core ?CfgInt@ub@@YAHPBD0H@Z # core settings with environment overrides
 link Speed Core ?EachObject@ub@@YAXP6AXPAX0@Z0@Z # engine object enumeration
+link Speed Core ?FieldOffset@ub@@YAHPAXPBD@Z # verify timer and player layout on startup
 link Speed Core ?FindObject@ub@@YAPAXPBD0@Z # engine object lookup
 link Speed Core ?HookFn@ub@@YA_NIPAXPAPAXPBDI2@Z # checked detour and stock-mode tracking
 link Speed Core ?HookImport@ub@@YA_NPBD0PAXPAPAXPAUHINSTANCE__@@@Z # shared import helper
@@ -119,4 +135,24 @@ link Speed Core ?Log@ub@@YAXPBDZZ # central log and output queue
 link Speed Core ?Now@ub@@YANXZ # common monotonic clock
 link Speed Core ?PatchBytes@ub@@YA_NIPBX0IPBD@Z # checked bytes and stock-mode tracking
 link Speed Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
+link Speed Core ?Same@ub@@YA_NIPBXIPBD@Z # verify the world timer and object counters
 link Speed Core ?g_shared@ub@@3USharedState@1@A # single storage owned by the core
+link Sound Core ??0ModuleReg@ub@@QAE@PAUModule@1@@Z # one registration list
+link Sound Core ?CfgBool@ub@@YA_NPBD0_N@Z # core settings with environment overrides
+link Sound Core ?FieldOffset@ub@@YAHPAXPBD@Z # verify AudioComponent and SoundCue fields for radio speech
+link Sound Core ?FindObject@ub@@YAPAXPBD0@Z # engine class lookup for radio speech
+link Sound Core ?HookFn@ub@@YA_NIPAXPAPAXPBDI2@Z # checked detour and stock-mode tracking
+link Sound Core ?HookSlot@ub@@YA_NIIIPAXPAPAXPBD@Z # checked vtable slot
+link Sound Core ?IsA@ub@@YA_NPBX0@Z # verify wave AudioComponent class at runtime
+link Sound Core ?Log@ub@@YAXPBDZZ # central log and output queue
+link Sound Core ?Now@ub@@YANXZ # monotonic clock for radio voice pacing
+link Sound Core ?Offer@ub@@YA_NPBDPAX@Z # advertise Sound.Radio service during Early
+link Sound Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
+link Sound Core ?Self@ub@@YAPAUHINSTANCE__@@XZ # proxy handle for companion files
+link Sound Core ?Want@ub@@YAPAXPBD@Z # resolve optional Controller.Radio sink at engine ready
+link Graphics Core ?fsrActive@ub@@3_NA # temporal selection is fixed before scale hooks
+link Speed Core ?fsrActive@ub@@3_NA # leave scene size to the temporal pass
+link Graphics Core ?InstallViews@supersampling@@YA_NPAX@Z # one checked view dispatch for FSR or SceneScale
+link Speed Core ?InstallViews@supersampling@@YA_NPAX@Z # one checked view dispatch for FSR or SceneScale
+link Graphics Core ?InstallPost@supersampling@@YA_NPAXPAPAX@Z # temporal fallback before group 5
+link Harness Core ?InstallPost@supersampling@@YA_NPAXPAPAX@Z # share the checked post-processing hook with the GPU profiler

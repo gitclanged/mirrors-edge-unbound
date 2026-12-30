@@ -5,13 +5,14 @@ body:
     id: problem
     attributes:
       label: What happened?
-      description: Include the chapter, steps to reproduce, what you expected and what you saw.
+      description: Include the chapter or race and the checkpoint, steps to reproduce, what you expected and what you saw. Does it happen every time?
     validations:
       required: true
   - type: input
     id: version
     attributes:
       label: Unbound version or commit
+      placeholder: "0.9.0 (first line of unbound.log)"
     validations:
       required: true
   - type: input
@@ -19,13 +20,14 @@ body:
     attributes:
       label: Game version and store
       description: See the Details tab in the properties of MirrorsEdge.exe.
+      placeholder: "1.0.1.0, Steam"
     validations:
       required: true
   - type: textarea
     id: pc
     attributes:
       label: PC and settings
-      description: Windows version, CPU, GPU, driver, resolution, refresh rate, renderer and preset.
+      description: Windows version, CPU, GPU, driver, resolution, refresh rate, renderer, preset, and the controller if one was used (cable or wireless).
     validations:
       required: true
   - type: textarea
@@ -38,5 +40,5 @@ body:
   - type: textarea
     id: log
     attributes:
-      label: unbound.log
-      description: Attach the log next to dinput8.dll after reproducing the issue. Remove personal names and paths first. If no log was created, say so. Never upload game files or saves.
+      label: unbound.log and unbound.ini
+      description: Attach both files from the Binaries folder. Copy the log before you start the game again. Remove personal names and paths first. If no log was created, say so. Never upload game files or saves.

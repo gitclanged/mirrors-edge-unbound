@@ -14,7 +14,7 @@ Both presets set **Texture Detail** and **Graphics Quality** to **Highest** and 
 | Graphics Quality (game) | Game profile | Highest | Highest |
 | Anti-Aliasing (game) | Game profile | Off | `4x` if offered, otherwise keeps your current choice |
 | PhysX (game) | Game profile | On | On |
-| Edge smoothing | `[Graphics] EdgeSmoothing` | Off (`0`) | On (`1`) |
+| Smoothing method | `[Graphics] EdgeSmoothing` | Off (`0`) | SMAA (`1`) |
 | Corner shading | `[Graphics] AmbientOcclusion` | Off (`0`) | On (`1`) |
 | Contact shadows | `[Graphics] ContactShadows` | Off (`0`) | On (`1`) |
 | Fine shadows | `[Graphics] ShadowQuality` | Off (`0`) | On (`1`) |
@@ -32,6 +32,8 @@ Both presets set **Texture Detail** and **Graphics Quality** to **Highest** and 
 | Broken glass stays | `[Physics] DebrisLies` | A few seconds (`0`) | 5 minutes (`300`) |
 | Effects physics | `[Physics] EffectsRate` | 62 a second (`62`) | Every frame (`0`) |
 | Smooth animation | `[Rate] SmoothAnimation` | On (`1`) | On (`1`) |
+
+[FSR 3.1](FSR.md) is available as a custom smoothing method on supported Vulkan devices. Select it after choosing a preset and restart. Your MSAA preference stays saved.
 
 ## What presets leave alone
 

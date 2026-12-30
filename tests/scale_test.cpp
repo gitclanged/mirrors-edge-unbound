@@ -1,6 +1,7 @@
 // link: /BASE:0x10000 /FIXED /SECTION:.game,ERW
 // Original rectangle helpers in a private test image. No game or graphics device.
 #include "game_image.h"
+#include "../src/render/scene_targets.cpp"
 #include "../src/render/scale.cpp"
 
 namespace ub {

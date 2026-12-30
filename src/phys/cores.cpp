@@ -114,7 +114,7 @@ std::atomic_flag g_inUse = ATOMIC_FLAG_INIT;                        // one parti
 thread_local bool t_collect;
 std::vector<Call> g_calls, g_pieces; std::vector<Record> g_records;
 double g_cost = 20;                                                 // us per test, measured
-std::atomic<unsigned> g_stages{ 0 }, g_shared{ 0 }, g_busyUs{ 0 }, g_worst{ 0 };
+std::atomic<unsigned> g_stages{ 0 }, g_shared{ 0 }, g_busyUs{ 0 }, g_worst{ 0 }, g_alone{ 0 }, g_aloneUs{ 0 };
 
 ub::MemoryWarning noPacketMemory;
 void Serial() {
@@ -170,7 +170,10 @@ void Share() {
     g_shared.fetch_add(1, std::memory_order_relaxed);
 }
 int __fastcall Stage(void* self, void* edx, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8, void* a9, void* a10, void* a11, void* a12, void* a13, void* a14) {
-    if (t_collect || g_inUse.test_and_set(std::memory_order_acquire)) return oStage(self, edx, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    if (t_collect || g_inUse.test_and_set(std::memory_order_acquire)) {
+        const double t0 = ub::Now(); const int r0 = oStage(self, edx, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+        g_alone.fetch_add(1); g_aloneUs.fetch_add((unsigned)((ub::Now() - t0) * 1e6)); return r0;
+    }
     const double t = ub::Now(); g_calls.clear(); t_collect = true;
     int r = oStage(self, edx, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
     const bool staged = t_collect;
@@ -207,6 +210,7 @@ void Report(float) {
     static double next; const double now = ub::Now(); if (now < next || !oStage) return; next = now + 5;
     const unsigned n = g_stages.exchange(0), s = g_shared.exchange(0), us = g_busyUs.exchange(0), w = g_worst.exchange(0);
     static int left = 20; if (n && left-- > 0) ub::Log("effects cores: %u particle steps, %u of them shared, %.0f us on average, longest %.1f ms", n, s, (double)us / n, w / 1000.0);
+    const unsigned a = g_alone.exchange(0), au = g_aloneUs.exchange(0); if (a) ub::Log("effects cores: %u more on one core, %.0f us on average", a, (double)au / a);
 }
 // The game's PhysX loader prefers the library of an installed "PhysX System Software", so the physics depended on what else is on the machine. Hand it
 // the library that came with the game. UnhobbleX, in the place of the loader, does the same by itself.

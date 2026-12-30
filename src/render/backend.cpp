@@ -7,12 +7,14 @@
 #include "device_method.h"
 #include "../core/paths.h"
 #include <cstring>
+#include <cwchar>
 
 #include <d3d9.h>
 namespace ub { void OnDevice(IDirect3DDevice9* d); }
 namespace {
 using Create9_t = IDirect3D9*(WINAPI*)(UINT);
 Create9_t oCreate9;
+HMODULE importedD3D;
 char g_backend[16]; ub::paths::Path g_path; bool g_borderless, g_dxvk, g_antiLag;
 void(__stdcall* g_antiLagDisable)();
 void(__stdcall* g_antiLagInput)(); int(__stdcall* g_antiLagStatus)();
@@ -91,11 +93,27 @@ IDirect3D9* Watch(IDirect3D9* d) {
     return d;
 }
 
+bool BesideGame(HMODULE module) {
+    ub::paths::Path exe, dll;
+    DWORD n = GetModuleFileNameW(nullptr, exe, _countof(exe));
+    DWORD m = GetModuleFileNameW(module, dll, _countof(dll));
+    if (!n || n >= _countof(exe) || !m || m >= _countof(dll)) return false;
+    auto a = wcsrchr(exe, L'\\'), b = wcsrchr(dll, L'\\');
+    return a && b && a - exe == b - dll && !_wcsnicmp(exe, dll, a - exe + 1);
+}
+
 IDirect3D9* WINAPI Create9(UINT sdk) {
-    if (!_stricmp(g_backend, "dxvk") && *g_path) {
+    // The game asks twice during startup. Keep both calls, report each finding once.
+    static std::atomic<bool> loggedProxy{}, loggedNative{};
+    if (BesideGame(importedD3D) && !loggedProxy.exchange(true)) ub::Log("renderer: game-folder d3d9.dll present, Backend=native goes through its Direct3DCreate9");
+    const bool dxvk = !_stricmp(g_backend, "dxvk") && *g_path;
+    const bool on12 = !_stricmp(g_backend, "on12");
+    DWORD dxvkError = 0;
+    if (dxvk) {
         if (!GetEnvironmentVariableA("DXVK_LOG_PATH", nullptr, 0)) SetEnvironmentVariableA("DXVK_LOG_PATH", "none");  // no log file of its own in the game folder
         HMODULE m = LoadLibraryExW(g_path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        auto f = m ? (Create9_t)GetProcAddress(m, "Direct3DCreate9") : nullptr;
+        // The game's local proxy belongs to the native route.
+        auto f = m && m != importedD3D ? (Create9_t)GetProcAddress(m, "Direct3DCreate9") : nullptr;
         if (IDirect3D9* d = f ? f(sdk) : nullptr) {
             g_dxvk = true; ub::Log("renderer: DXVK (%s)", ub::paths::Utf8(g_path).text);
             {                                                                       // only in our own DXVK build
@@ -106,14 +124,19 @@ IDirect3D9* WINAPI Create9(UINT sdk) {
             }
             return Watch(d);
         }
-        ub::Log("renderer: DXVK did not start (%s, error %lu), using the native one", ub::paths::Utf8(g_path).text, GetLastError());
-    } else if (!_stricmp(g_backend, "on12")) {
-        auto f = (Create9On12_t)GetProcAddress(GetModuleHandleA("d3d9.dll"), "Direct3DCreate9On12");
+        dxvkError = GetLastError();
+    } else if (on12) {
+        auto f = (Create9On12_t)GetProcAddress(importedD3D, "Direct3DCreate9On12");
         On12Args a{}; a.enable = TRUE;
         if (IDirect3D9* d = f ? f(sdk, &a, 1) : nullptr) { ub::Log("renderer: D3D9 on D3D12"); return Watch(d); }
-        ub::Log("renderer: D3D9 on D3D12 did not start, using the native one");
     }
-    ub::Log("renderer: native D3D9");
+    if (!loggedNative.exchange(true)) {
+        if (dxvk)
+            ub::Log("renderer: DXVK did not start (%s, error %lu), using the native one", ub::paths::Utf8(g_path).text, dxvkError);
+        else if (on12)
+            ub::Log("renderer: D3D9 on D3D12 did not start, using the native one");
+        ub::Log("renderer: native D3D9");
+    }
     return Watch(oCreate9(sdk));
 }
 bool Early() {
@@ -129,7 +152,13 @@ bool Early() {
     }
     if (memcmp((void*)0x18AF0AC, "\xA1\x8C\xA8\xFF\x01", 5)) ub::Log("SKIP vertical sync at once: the reset does not read the setting at 018AF0AC");
     else ub::HookFn(0x18B99B0, (void*)RhiTick, (void**)&oRhiTick, "\x83\x79\x28\x00\x74\x05\xE8", 7, "vertical sync at once");
-    return ub::HookImport("d3d9.dll", "Direct3DCreate9", (void*)Create9, (void**)&oCreate9);
+    // The only D3D9 import in 1.0.1.0. Accept the export of the DLL Windows
+    // resolved (including a local proxy), but leave a changed IAT slot alone.
+    importedD3D = GetModuleHandleW(L"d3d9.dll");
+    auto expected = importedD3D ? GetProcAddress(importedD3D, "Direct3DCreate9") : nullptr;
+    if (!expected) ub::Log("SKIP Direct3DCreate9: no D3D9 export");
+    else ub::HookSlot(0x1A8BC3C, 0, (uintptr_t)expected, (void*)Create9, (void**)&oCreate9, "Direct3DCreate9");
+    return true;
 }
 } // namespace
 namespace ub {

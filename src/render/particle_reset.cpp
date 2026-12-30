@@ -5,14 +5,13 @@
 #include <d3d9.h>
 #include <new>
 
-namespace ub { bool UsingDxvk(); }
 namespace {
 using VB = IDirect3DVertexBuffer9;
 using Device = IDirect3DDevice9;
 
 // Only the particle pool and the direct fallback get this RHI handle.
 // UE's D3D9 backend holds VB+4, calls GetDesc, Lock, Unlock, AddRef and
-// Release, then passes VB to SetStreamSource. Never pass this object to DXVK.
+// Release, then passes VB to SetStreamSource. Never pass this object to the device.
 struct Instances final : VB {
     LONG refs = 1;
     UINT size;
@@ -145,7 +144,8 @@ void __fastcall Refill(char* pool, void*, UINT count) {
 }
 
 void Ready() {
-    if (!ub::UsingDxvk()) return;
+    // Native D3D9 also refuses Reset while the game's default-pool streams are live.
+    // This includes the reset when switching vertical sync during play.
     // Preflight both producers and the consumer. Install the consumer first.
     if (memcmp((void*)0xD9C439, "\x6A\x20\x8B\xCE\xE8\xBE\xFD\xFF\xFF\x83\xC6\x38", 12) ||
         memcmp((void*)0xD9E575, "\x39\x79\x14\x73\x11", 5) ||
@@ -163,7 +163,7 @@ void Ready() {
         ub::PatchCall(0xD9C43D, 0xD9C200, (void*)Refill, "particle pool after a reset") &&
         ub::PatchCall(0xD958F1, 0x403170, (void*)Allocate, "particle pool storage") &&
         ub::PatchCall(0xD9E67F, 0x403170, (void*)Allocate, "particle fallback storage"))
-        ub::Log("ParticleReset: discardable instance uploads on DXVK");
+        ub::Log("ParticleReset: discardable instance uploads");
 }
 }
 UB_MODULE(particle_reset, "ParticleReset", nullptr, Ready, nullptr, nullptr);

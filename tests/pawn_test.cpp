@@ -395,6 +395,65 @@ void Regression() {
 }
 } // namespace
 
+// The original's falling step (012C0980) on an endless slope, with what the game keeps between the player and a surface (a tenth of the move, 0.1 to
+// 4 units), and with a second touch at once taken for being stuck, with a normal 3 degrees off. At other rates the speed after a touch comes from
+// Slide. push: an area with a speed of its own, up to 5 units/s down the slope and along it.
+struct Slid { double down, across, speed; };
+static Slid SlideDown(double hz, double steep, double start, double side, double push, bool ours) {
+    const double a = std::sin(steep), b = std::cos(steep), dt = hz == 62 ? H : 1/hz, g = 1600, share = ours ? dt/H : 1;
+    double at[3] = {0, 0, 3/b}; Vec v = {{0, (float)side, (float)-start}}; Slide slide{};
+    const double area[3] = {push*share, push/2*share, 0};
+    for (int i = 0; i < (int)std::lround(1/dt); ++i) {
+        const Vec old = v; Vec w; w[2] = (float)(v[2] - g*dt/2); for (int k = 0; k < 3; ++k) w[k] = (float)((k < 2 ? v[k] : w[2]) + area[k]);
+        double move[3], len = 0; for (int k = 0; k < 3; ++k) { move[k] = w[k]*dt; len += move[k]*move[k]; } len = std::sqrt(len);
+        const double height = at[0]*a + at[2]*b, into = -(move[0]*a + move[2]*b); const double from[3] = {at[0], at[1], at[2]};
+        if (ours) slide.Tick(old, w, dt);
+        if (into <= 0 || height/into >= 1) { for (int k = 0; k < 3; ++k) { at[k] += move[k]; v[k] = (float)(2.*w[k] - old[k]); } continue; }
+        const double time = std::fmax(0, height/into - std::fmin(std::fmax(0.1, 0.1/len), 4/len));
+        const bool stuck = ours && time <= 0 && slide.on && slide.since < .005;
+        const double lean = steep - (stuck ? 0.056 : 0), na = std::sin(lean), nb = std::cos(lean), off = -(move[0]*na + move[2]*nb);
+        const Vec normal = {{(float)na, 0, (float)nb}};
+        const double along[3] = {move[0] + off*na, move[1], move[2] + off*nb};
+        for (int k = 0; k < 3; ++k) at[k] = (double)(float)(at[k] + 70000 + time*move[k] + (1 - time)*along[k]) - 70000;      // far out in a level
+        if (ours) v = slide.Touch(old, w, normal, time, dt);
+        else {
+            for (int k = 0; k < 3; ++k) v[k] = (float)((at[k] - from[k])/dt);
+            if (old[2] >= 0 || v[2] < old[2]) v[2] = (float)(2.*v[2] - old[2]);
+        }
+    }
+    return {at[0], at[1], v[0]};
+}
+static void TestSteepRoof(double hz) {
+    if (hz < 62) return;                                                      // longer ticks are left to the original
+    for (double degrees : {28., 46., 51., 60., 75.}) {
+        const double steep = degrees*3.14159265358979/180;
+        for (double push : {0., 5.}) {
+            const Slid stock = SlideDown(62, steep, 0, 100, push, false), now = SlideDown(hz, steep, 0, 100, push, hz != 62);
+            const double wide = hz > 2000 ? 8 : 1.5;                          // steps of 0.025 on a grid of 0.008
+            Check(push ? "down a steep roof, pushed" : "down a steep roof", hz, now.down, stock.down, stock.down*.02 + 1.5);
+            Check(push ? "speed down a steep roof, pushed" : "speed down a steep roof", hz, now.speed, stock.speed, stock.speed*.03);
+            Check(push ? "sideways on a steep roof, pushed" : "sideways on a steep roof", hz, now.across, stock.across, stock.across*.02 + wide);
+        }
+        // where in the tick it lands matters in the original too: compare the average
+        double stock = 0, now = 0;
+        for (int i = 0; i < 32; ++i) { stock += SlideDown(62, steep, 300 + i, 0, 0, false).speed/32; now += SlideDown(hz, steep, 300 + i, 0, 0, hz != 62).speed/32; }
+        Check("falling onto a steep roof", hz, now, stock, stock*.02);
+    }
+    for (float rise : {40.f, 1.f, 0.f, -1.f, -300.f}) {                       // whatever the game does with the speed afterwards, the one we want comes out
+        Pawn p(Fall); History history{}; const float dt = (float)(1/hz); if (hz == 62) break;
+        Step s{}; s.player = true; s.dt = dt; s.history = &history; s.initial = {{-300, 0, rise}}; s.wanted = {{-300, 0, rise - 1600*dt - 45}}; s.normal = {{.8f, 0, .6f}};
+        const double into = -(s.wanted[0]*.8 + s.wanted[2]*.6);
+        for (int k = 0; k < 3; ++k) { s.start[k] = Location(&p)[k]; Location(&p)[k] += (float)((s.wanted[k] + into*s.normal[k])*dt); Velocity(&p)[k] = (Location(&p)[k] - s.start[k])/dt; }
+        const Vec measured = Velocity(&p); Slide same{}; const Vec want = same.Touch(s.initial, s.wanted, s.normal, s.time, s.dt);
+        Check("the roof is seen", hz, Slides(s, &p), 1, 0); Vec v = Velocity(&p);
+        if (rise >= 0 || v[2] < rise) { v[0] = 2*v[0] - measured[0]; v[1] = 2*v[1] - measured[1]; v[2] = 2*v[2] - rise; }
+        Check("speed after the game's own step, down", hz, v[2], want[2], .01); Check("speed after the game's own step, across", hz, v[0], want[0], .01);
+    }
+    Vec up = {{0, 0, -300}}, out = {{30, 0, -300}}, roof = {{0.777f, 0, 0.629f}};     // pushed out of it by 30 units/s
+    Vec now = Unbounce(out, up, roof); double left = 0; for (int k = 0; k < 3; ++k) left += now[k]*roof[k];
+    Check("no speed out of the roof", hz, left <= 1e-3, 1, 0);
+}
+
 // Pressing along a wall (normal -X) at an angle, against the stock slide: speed keeps its size when the angle is below 45 degrees.
 void AlongWall(int hz) {
     double dt = hz == 62 ? H : 1.0/hz, push = 4150, drag = 0.8;
@@ -438,6 +497,7 @@ int main() {
         Other(hz);
         Moves(hz);
         AlongWall(hz);
+        TestSteepRoof(hz);
         Steps(hz);
     }
     ResetTests();

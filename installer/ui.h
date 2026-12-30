@@ -16,7 +16,7 @@ struct GuiLaunchOptions {
     bool         resetIni = false;
 };
 
-// Runs the modern DPI-aware dark/light native Win32 installer window.
+// Runs the DPI-aware Win32 installer window.
 int RunGui(HINSTANCE hInst, const GuiLaunchOptions& launchOpt);
 
 } // namespace ub_inst

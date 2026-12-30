@@ -144,6 +144,9 @@ void Flags(int i, unsigned f) { At<unsigned>(stream[i], 0x60) = f; }
 }
 
 int main() {
+    CHECK(HelperCores(0xFF, 0xFFFF) == 0xFF00);                             // spare cores: up to eight of them
+    CHECK(HelperCores(0xFF, 0xFFFFFFF) == 0xFF00 && HelperCores(0x3FF, 0xFFF) == 0xC00);
+    CHECK(HelperCores(0xFF, 0xFF) == 1 && HelperCores(0xFFFF, 0xFFFF) == 1 && HelperCores(0xF0, 0xF0) == 0x10);   // none: one of the game's own
     // city.exe prints the number already processed before each map. The UI names the current one.
     wchar_t status[96];
     ProgressLine("@ 0 of 34 edge", generation);
@@ -252,6 +255,14 @@ int main() {
     // away, and back within two seconds: nothing happens. Away for good: it goes
     Flags(1, 0); for (int i = 0; i < 100; ++i) CHECK(Picture(.01)); Flags(1, 1); CHECK(Picture()); CHECK(!fake.removed);
     Flags(1, 0); for (int i = 0; i < 300; ++i) CHECK(Picture(.01)); CHECK(fake.removed == 1 && fake.Finished() == 2);
+    // A part whose level the game has already (it can be on the screen) and the city not yet: the city's glass behind it would show through its
+    // doors and metal like a portal (escape, Plaza). No picture until the part is in the city and in the renderer's tree, and that is said once.
+    { At<void*>(stream[1], 0x44) = level; Flags(1, 0x101); fake.joining = 1;
+      int i = 0; for (; i < 3000 && fake.Finished() < 3; ++i) { CHECK(!Picture()); Sleep(1); } CHECK(i < 3000); Whole("town_b");
+      for (int k = 0; k < 9; ++k) CHECK(!Picture());                                                          // finished, the tree not yet
+      CHECK(!ub::Told("no city in the glass")); fake.joining = 0; CHECK(Picture() && ub::Told("no city in the glass for") == 1 && ub::Told("waiting for part town_b") == 1);
+      // a part that is only about to come does not stop the picture, nor one that is going
+      Flags(1, 0); At<void*>(stream[1], 0x44) = nullptr; for (int k = 0; k < 300; ++k) CHECK(Picture(.01)); CHECK(fake.removed == 2 && fake.Finished() == 2); }
     // not in the picture of another world, not in a mirror's, not without light, not in a view without perspective
     At<void*>(renderer, 0) = &scenes[1]; CHECK(!Picture()); At<void*>(renderer, 0) = &scenes[0]; CHECK(Picture());
     ub::enlargedMirrorRenderer = renderer; CHECK(!Picture()); ub::enlargedMirrorRenderer = nullptr; CHECK(Picture());

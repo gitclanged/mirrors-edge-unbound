@@ -187,6 +187,7 @@ inline void RunFullSmaa(const Rgb* src, Rgb* dst, int w, int h,
 #ifndef UNBOUND_OFFLINE_TEST
 
 #include "effects.h"
+#include "temporal_inputs.h"
 #include "../core/core.h"
 #include "shaders/smaa_edge.h"
 #include "shaders/smaa_weights.h"
@@ -239,6 +240,7 @@ IDirect3DSurface9* Mask(IDirect3DDevice9* dev, UINT w, UINT h) {
 }
 
 bool WantPostScene() {
+    if (ub::temporalResolve && ub::temporalResolvedPresent == ub::Shared().presents) return false;
     return ub::g_smaaEnabled && ub::g_smaaStrength > 0.001f;
 }
 
@@ -340,7 +342,8 @@ void OnPostScene(const ub::PostSceneContext& p) {
 }
 
 bool Early() {
-    ub::g_smaaEnabled   = ub::CfgBool ("Graphics", "EdgeSmoothing", true);
+    // A temporal choice still needs SMAA on rejected views and devices.
+    ub::g_smaaEnabled = ub::CfgInt("Graphics","EdgeSmoothing",1) != 0;
     ub::g_smaaStrength  = ub::CfgFloat("Graphics", "EdgeSmoothingStrength", 1.0f);
     ub::g_smaaThreshold = ub::CfgFloat("Graphics", "EdgeSmoothingThreshold", 0.08f);
 
@@ -352,10 +355,10 @@ bool Early() {
     return true;
 }
 
-void Ready() { ub::RegisterMenuSetting("Graphics", "EdgeSmoothing", [](const char* v) { ub::g_smaaEnabled = *v != '0'; }); }
+
 
 } // namespace
 
-UB_MODULE(smooth_edges, "EdgeSmoothing", Early, Ready, nullptr, nullptr);
+UB_MODULE(smooth_edges, "EdgeSmoothing", Early, nullptr, nullptr, nullptr);
 
 #endif // UNBOUND_OFFLINE_TEST

@@ -28,6 +28,11 @@ PhysX wrote the state of 17 particles into buffers the engine had just freed.
 Fix in `src/phys/effects.cpp`: ten functions of that layer let the running step end first. `[Harness] RefuseChanges=1` switches that off for the comparison. What the layer and PhysX
 complain about goes to `unbound.log` ("PhysX says"), every text once.
 
+## Crash at the end of a level (`src/phys/quick_shapes.cpp`)
+`PhysXExtensions.dll` sits between PhysX and the game's memory manager. While the game thread prepares a collision shape, it hands out pieces of one small scratch pool, ignores `free`, and starts over with the next shape. Other threads are supposed to go straight to the game's memory manager, but the library checks `GetCurrentProcess()` and `GetCurrentThread()`, which return the same two pseudo-handle constants on every thread. In the original game no other thread allocates during shape loading. With `EffectsOffGameThread`, cloth and glass run beside the game thread and received pool memory that was reused or exhausted, crashing in cloth self-collision at the end of a level (`PhysXCore.dll+F0026`, "Reallocation during acceleration").
+
+`QuickShapes` (`src/phys/quick_shapes.cpp`) patches the six-entry allocator table in `PhysXExtensions.dll` on the first engine tick (after verifying the DLL size, timestamp and original slots) so only the game thread uses the pool and every other thread calls the game's memory manager. Tested offline against the game's own `PhysXExtensions.dll` (`tests/quick_shapes_test.cpp`) and in the game: the end of Flight with glass bursts, its cutscene and the change to Jacknife ran without a crash several times. The crash itself was seen once in play and could not be repeated on purpose.
+
 ## The comparison video
 Whole flyby from 1.6 to 29 s, recorded with OBS (1440p60, encoder on the second card), the same counter on all three. Lowest and highest second:
 
@@ -94,7 +99,7 @@ Turn per mouse count, `tools`-driven test (SendInput, one count per report), tim
 
 Causes: `PlayerInput.SmoothMouse` scales movement by this frame's time over the average, the DirectInput buffer holds 1023 values, and
 `TdPlayerController.UpdateRotation` cuts the turn to whole units every tick.
-`[Input] RawMouse=1` (default `1`, restart required) reads `WM_INPUT` directly (`0` leaves DirectInput in place). `[Input] MouseSmoothing=0` (default `0`, live on the UNBOUND page) bypasses `SmoothMouse` (`1` = original smoothing); fractional turn carry stays active whenever `[Modules] Mouse` is on.
+`[Input] RawMouse=1` (default `1`, restart required) reads `WM_INPUT` directly (`0` leaves DirectInput in place). `[Input] MouseSmoothing=auto` follows the game's smoothing flag in Original 62 and turns smoothing off in Every frame. Values `0` and `1` force Off and On. Only Every frame carries fractional turns.
 
 ## Curtains
 Cloth only leaves the main physics scene when a hardware check (0xF8C2B0) succeeds, although its own scene also exists on the CPU.
@@ -116,6 +121,11 @@ Same key presses in the time trial map EdgeA01, player position compared with th
 
 Before the fixes the speed along the wall was 379 at 250 Hz and 362 at 1000 Hz, and the climb reached 157 to 172.
 `[Rate] SmoothAnimation=1` (default `1`, live on the UNBOUND page; `src/rate/anim_curve.cpp`) fits bounded Catmull-Rom curves between stored non-root animation keys and leaves root motion and player movement bit-for-bit unchanged (`0` = original straight lines). For high-rate speedrun windows see [TRICKS.md](TRICKS.md) (`[Rate] StockWindows=1`), and for the optional 62 steps a second reference mode see [ENGINE62.md](ENGINE62.md) (`[Rate] EngineRate=62`).
+
+### Steep roofs above 62 steps
+On roofs too steep to walk (`TdMove_RumpSlide`), steering only runs when the previous falling step touched the roof, and each contact rebuilds speed from the step's displacement. Above 62 Hz short steps barely penetrate the roof and touch it only intermittently, leaving almost no steering and random speeds between 529 and 914 units/s where the original has 739 to 750.
+
+`src/rate/pawn_physics.cpp` (`Slide`, plus 3D normal clipping in `Unbounce` and scaled push-zone velocity in falling sweeps) accounts for speed gained during free ticks between contacts, and `src/rate/moves_native.cpp` (`RoofContact`) bridges steering for up to two stock ticks between real contacts while restoring the fall-origin height (`+0x72C`) on bridged steps. Measured in the game after 1.45 s: sideways 161 units (62 Hz: 158), down 658 (62 Hz: 648).
 
 ## Speed lost on curbs, stairs and pipes
 Seen in time trials: an earlier version of this mod treated a face the player climbs as a wall, and the speed towards it was removed.
@@ -151,7 +161,7 @@ See DEBRIS.md for how pieces move between those steps.
 
 ## Soldiers
 Flyby logged with and without the AI fixes, 12 characters, 21 s: nobody ever stood above another, no failed landings. The launch upwards of a
-wedged soldier after 150 failed landings (2.4 s at 62 FPS, 0.33 s at 450) is now timed.
+wedged soldier after 150 failed landings (2.4 s at 62 FPS, 0.33 s at 450) is now timed. `HookProcessLanded` in `src/rate/ai.cpp` applies the same failed-landing pacing (launching at 150 and killing after 300, which took 0.6 s at 500 Hz instead of 4.9 s at 62 Hz) to a wedged player (`TdPlayerPawn`); the player change has been checked with offline tests only.
 
 ### Soldiers walked too slowly
 Seen in the comparison video, where the original runs at its own limit of 62. The office of the flyby, 5 to 13 s, all soldiers, fixed step:

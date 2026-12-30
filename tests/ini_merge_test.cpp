@@ -22,6 +22,14 @@ void Merge(const char* what, const std::string& text) {
         { L"Rate", L"Limit" }, { L"Rate", L"LateInput" }, { L"Graphics", L"GlassReflections" }, { L"Graphics", L"Peak" }, { L"Own", L"Note" } };
     std::vector<std::string> before, ours;
     auto write = [&](const std::string& s) { CHECK(WriteFileAtomic(file, { (const uint8_t*)s.data(), s.size() })); };
+    // The old default and an explicit Off are indistinguishable. Only a
+    // missing key inherits Automatic. Graphics presets never own this key.
+    for (const char* old : {"", "0", "1", "auto"}) {
+        std::string input = "[Input]\r\n";
+        if (*old) input += std::string("MouseSmoothing=") + old + "\r\n";
+        write(MergeIniPreservingUserSettings("[Input]\r\nMouseSmoothing=auto\r\n", input));
+        CHECK(Read(file,L"Input",L"MouseSmoothing") == (*old ? old : "auto"));
+    }
     write(plain);
     for (auto [s, k] : all) ours.push_back(Read(file, s, k));
     write(text);

@@ -2,6 +2,7 @@
 // extracts active view geometry/targets/sun direction, manages full-screen triangle draws,
 // manual minimal state save/restore, and device-reset / teardown resource cleanup.
 #include "effects.h"
+#include "smoothing.h"
 #include "../core/core.h"
 #include "device_method.h"
 #ifndef UB_DEVICE_TEST
@@ -277,7 +278,7 @@ uint32_t __fastcall HookPreTransPP(void* sceneRenderer, void*, uint32_t dpg, uin
     CheckDeviceChange(dev);
 
     bool modified = false;
-    bool msaa = Global<uint32_t>(kAddrMaxMultisamples) > 1;
+    bool msaa = !ub::fsrActive && Global<uint32_t>(kAddrMaxMultisamples) > 1;
     for (int vi = 0; vi < numViews; ++vi) {
         const char* view = viewsData + vi * kViewStride;
         const float* proj = (const float*)(view + 0x90);

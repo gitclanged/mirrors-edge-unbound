@@ -1,17 +1,20 @@
 # UNBOUND in Options
 
-Open **Options → UNBOUND** from the main menu or while paused. Move left or right on **Group** to switch groups. Use the arrows, keyboard or controller to change a value. The last group stays selected until you quit the game. Missing parts and unavailable controls disappear, along with any empty groups. The added text is in English.
+Open **Options → UNBOUND** from the main menu or while paused. Move left or right on **Group** to switch groups. Use the arrows, keyboard or controller to change a value. The last group stays selected until you quit the game. Missing parts and unavailable controls disappear, along with any empty groups. With all parts installed there are 113 settings across 13 groups. The added text is in English.
 
 | Group | What to look for |
 | --- | --- |
-| Presets and frame rate | Preset, frame rate limit, minimum frame rate, scene size, renderer, AMD Anti-Lag 2, borderless full screen |
+| Presets and frame rate | Preset, frame rate limit, minimum frame rate, scene size, supersampling, renderer, AMD Anti-Lag 2, borderless full screen |
 | Graphics | Edge smoothing, colour precision, HDR, shadows, character detail and lighting, texture bias |
 | World | Scenery distance, shading, contact shadows, reflections, window glass, floor reflections |
-| Camera | Field of view, cutscenes, screen shape, motion blur, depth of field, speed lines, arms and animation |
+| Camera | Field of view, cutscenes, screen shape, motion blur, depth of field, bloom, speed lines, camera motion, arms and animation |
 | Glass and debris | How long pieces stay, count, fade, glass filtering and shine, effects physics and smoothing |
-| Input | Button prompts, raw mouse, smoothing, late input, analog keyboards |
-| Interface | HUD scale, frame counter and its details, intro videos |
-| Speedrun | Game engine timing, trick timing, quick restart |
+| Input | Button prompts including PlayStation, raw mouse, smoothing, even mouse speed, mouse speed, late input, analog keyboards |
+| Controller | Controller feel, touchpad, radio on controller, radio volume, stick settings |
+| Interface | HUD scale, Sharp HUD, subtitle size and box, centre dot, frame counter and its details, intro videos, save backups, race connection |
+| Sound | 3D sound |
+| Practice | Practice tools, speedometer, pressed keys, move timing |
+| Speedrun | Game engine timing, exact chapter clock, trick timing, trial countdown, open all races, quick restart |
 | Advanced: system | Frame pacing, thread priority and cores, memory, device checks, overlay, held keys, controller search, loading |
 | Advanced: engine | Math, scripts, visibility, light captures, textures, hidden poses, parallel effects and cloth, bundled PhysX |
 
@@ -24,6 +27,12 @@ Open **Options → UNBOUND** from the main menu or while paused. Move left or ri
 * **Cancel** and Back use the game's discard question. Discarding or leaving the scene without saving restores the live values. A change of PhysX can prompt the game to restart.
 * Each opening reads the file again. Values outside the offered list show as **Custom** and survive unrelated edits. This includes hand-written frame limits, USB vendor lists and counter titles. The frame limit list also offers the monitor refresh rate. `ButtonPrompts=stock` displays **Game default**. A setting supplied through an environment variable is locked.
 * **Fill the screen** appears when the camera module makes it available for the display shape or the setting is already on. **Renderer** requires the Vulkan DLL. **Window glass** offers **All buildings** with a compatible renderer and the city module. Its description shows preparation progress and errors. Preview can prepare the current level, saving permits all maps, and leaving this choice stops preparation. Until the city is ready you see Mirror.
+
+**Camera → Photo mode** assigns a shortcut in offline story play. Existing bindings, practice keys and quick keys have priority. The [photo guide](../PHOTO.md) lists the controls and output folder.
+
+**Mouse speed** shows an estimate in centimetres per full turn after the game has read the mouse sensitivity in a level. Set `[Input] MouseDPI` to your mouse's counts per inch and restart. The default of zero hides the estimate. **Even mouse speed**, the multiplier, **Camera motion** and **Exact chapter clock** use the original behaviour in Original 62.
+
+**Supersampling** requires SceneScale. A fixed **Scene size** below 100% takes priority. The presets leave supersampling and the personal controls above alone. See [Supersampling](SUPERSAMPLING.md), [Sharp HUD and prompts](SHARP_HUD.md), [Save backups](../SAVES.md) and [Offline races](../OFFLINE_TRIALS.md).
 
 Set `[Menu] Page=0` and restart to omit both the entry and the Video presets. The default is `1`. Old `VideoPage` and `GamePage` switches are ignored. The installation, module switches under `[Modules]`, paths, diagnostic options and arbitrary free text are managed outside the page. See [unbound.ini](../../unbound.ini) for the shipped keys and defaults.
 
@@ -38,8 +47,8 @@ For a setting in an existing module, add one line to `settings[]` in [menu.cpp](
 The fields are scope, INI section, key, caption, default string, choices, description, mode, group and registered module name. Use the exact default spelling in the choice list. Keep the section, key and module as literals so the offline checks can read them.
 
 * Use `Unbound` for an ordinary setting. `Video` marks settings linked to both preset selectors. All rows appear on UNBOUND only. A new preset link also needs both targets in `values[]` and a decision about upgrading old presets in [preset_upgrade.h](../../src/ui/preset_upgrade.h).
-* The groups in order are `Performance`, `Graphics`, `World`, `Camera`, `Glass`, `Input`, `Interface` and `Speedrun`. Keep captions short. The largest group currently uses 14 controls including Group and Preset where applicable. Check the 720p layout when making it larger.
-* Use `toggle`, an existing `Choice` array or a new array of INI strings and wide display labels. For stepped arrows, `lightStrength.items` spans 0–200% in steps of 10% and stores a multiplier. `softness.items` spans 0–3 in steps of 0.25. To define a different scale use `constexpr Range<end, step, percent> name` with the first two arguments in hundredths.
+* The groups in order are `Performance`, `Graphics`, `World`, `Camera`, `Glass`, `Input`, `Controller`, `Interface`, `Audio`, `Practice`, `Speedrun`, `System` and `Engine`. Keep captions short. The largest group currently uses 14 controls including Group and Preset where applicable. Check the 720p layout when making it larger.
+* Use `toggle`, an existing `Choice` array or a new array of INI strings and wide display labels. For stepped arrows, `lightStrength.items` spans 0–200% in steps of 10% and stores a multiplier. `softness.items` spans 0–3 in steps of 0.25. To define a different scale use `constexpr Range<end, step, format, start> name`. The default format stores a decimal in hundredths. `Format::Percent` stores whole percentages and `Format::Multiplier` always keeps two decimal places.
 * Use `Restart` for a value the module reads at startup. Use `Live` for a reversible change. In the owning module's engine-ready callback register `ub::RegisterMenuSetting("Section", "Key", Apply)`. The game thread calls `void Apply(const char* value)` with the new value and again with the old value on discard. Do not retain the pointer or write the file in the callback. A missing listener hides a live row.
 * `Monitor` adds a refresh-rate choice to a live setting. `Prompts` handles the legacy input default. For other device-dependent choices see `Edit::Begin` and `CityAvailable`. Check support once per opening and keep the fallback in sync with the module. `Present` filters whole rows by installed module, configuration and prerequisites.
 * A new module needs registration in `src/core/order.h` and file ownership in `parts.txt`. Run the menu and preset upgrade tests and `tools/check.py` after building. They cover part combinations, group order, choice cycling, layout, persistence and the mapping from rows to listeners.

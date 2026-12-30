@@ -5,10 +5,12 @@
 #define IDR_PAYLOAD_INI      103
 #define IDR_PAYLOAD_CITY     104
 #define IDR_PAYLOAD_LICENCES 105
+#define IDR_PAYLOAD_SOUND    106
+#define IDR_PAYLOAD_CONFIG   107
 
-#define IDI_APP_ICON         201
-#define IDD_PARTS            301
-#define IDC_EVERYTHING       302
-#define IDC_PART_FIRST       310
-#define IDD_LICENCES         320
-#define IDC_LICENCE_TEXT     321
+#define IDI_SETUP            201
+#define IDR_SKYLINE          301
+#define IDR_REGULAR          302
+#define IDR_BOLD             303
+#define IDR_MENU             304
+#define IDR_TITLE            305

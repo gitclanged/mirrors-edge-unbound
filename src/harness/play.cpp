@@ -6,6 +6,7 @@
 //   and how much of that step had passed at the moment of the line. With a fixed step every picture is a step and its time is that of the step.
 // Starts when every wanted part of the level is visible and the player may move (a time trial counts down first).
 // Script lines (time in game seconds after the start):  "1.0 down W" | "2.0 up W" | "1.5 look <yaw counts per second> <seconds>" |
+//   "1.0 pad <stick x> <stick y> <L2> <R2> [buttons]" (controller_probe.h; needs Harness.ControllerProbe=3) |
 //   "1.5 mouse <counts right> <counts up>" (only with PlayPictures; what lies in one picture goes out as one movement, like from Windows) | "2.0 shot <name>" | "0 cmd setres 2560x1080w" | "5 end"
 #include "../core/paths.h"
 #include "../core/script.h"
@@ -129,7 +130,8 @@ bool Early() {
             while (fgets(l, sizeof l, f)) {
                 Event e{}; char a[24] = "", b[24] = "";
                 if (sscanf(l, "%lf %7s %23s %23s", &e.t, e.what, a, b) >= 2) { strcpy_s(e.key, a); e.a = atof(a); e.b = atof(b);
-                    if (const char* c = strcmp(e.what, "cmd") ? nullptr : strstr(l, "cmd ")) { e.command.assign(c + 4, c + strlen(c)); while (!e.command.empty() && e.command.back() <= ' ') e.command.pop_back(); }
+                    const bool rest = !strcmp(e.what, "cmd") || !strcmp(e.what, "pad") || !strcmp(e.what, "place") || !strcmp(e.what, "slopes") || !strcmp(e.what, "speed") || !strcmp(e.what, "heights") || !strcmp(e.what, "lift");
+                    if (const char* c = rest ? strstr(l, e.what) : nullptr) { c += strlen(e.what); while (*c == ' ') ++c; e.command.assign(c, c + strlen(c)); while (!e.command.empty() && e.command.back() <= ' ') e.command.pop_back(); }
                     g_script.push_back(e);
                 }
             }
@@ -159,6 +161,69 @@ void Console(void* pc, const std::wstring& text) {
     struct String { const wchar_t* data; int num, max; } command{ text.c_str(), (int)text.size() + 1, (int)text.size() + 1 }, answer{};
     ((String*(__thiscall*)(void*, String*, const String*, int))ub::VT(pc, 0x118))(pc, &answer, &command, 0); ub::Log("play: command %ls", text.c_str());
 }
+struct Point { float x, y, z; };
+// "place x y z yaw": the game's own SetLocation, with its collision tests. The player falls from there. "speed x y z" gives them a speed.
+void Place(char* pawn, char* pc, const std::wstring& text) {
+    Point p{}; int yaw{};
+    if (swscanf_s(text.c_str(), L"%f %f %f %d", &p.x, &p.y, &p.z, &yaw) < 4) { ub::Log("ERROR play: place"); return; }
+    const int ok = ((int(__thiscall*)(void*, Point))0xEEDBF0)(pawn, p);
+    int* view = &ub::At<int>(pc, oRot); view[0] = view[2] = 0; view[1] = yaw;
+    memset(pawn + oVel, 0, sizeof(Point)); ub::At<float>(pawn, 0x72C) = p.z;
+    ub::Log("%splay: placed at %.0f %.0f %.0f", ok ? "" : "ERROR ", p.x, p.y, p.z);
+}
+// "lift <units>": goes on exactly as before, only higher, as if the jump had started from a higher ledge
+void Lift(char* pawn, float up) {
+    Point p = ub::At<Point>(pawn, oLoc); p.z += up;
+    const int ok = ((int(__thiscall*)(void*, Point))0xEEDBF0)(pawn, p);
+    if (ok) ub::At<float>(pawn, 0x72C) += up;
+    else ub::Log("ERROR play: no room to lift the player");
+}
+// "slopes x y half step top bottom": which roofs around there are steep enough to slide down?
+// "heights x y half step top bottom": the first thing below top, one line per y
+void Slopes(char* pawn, const std::wstring& text, bool heights = false) {
+    float v[6]{};
+    if (swscanf_s(text.c_str(), L"%f %f %f %f %f %f", v, v + 1, v + 2, v + 3, v + 4, v + 5) < 6) { ub::Log("ERROR play: slopes"); return; }
+    void* trace = ub::FindObject("Function", "Engine.Actor.Trace");
+    const int end = ub::FieldOffset(trace, "TraceEnd"), start = ub::FieldOffset(trace, "TraceStart"), hit = ub::FieldOffset(trace, "HitLocation"), info = ub::FieldOffset(trace, "HitInfo"), normal = ub::FieldOffset(trace, "HitNormal");
+    if (!trace || end < 0 || start < 0 || hit < 0 || normal < 0 || info < 0) { ub::Log("ERROR play: no Trace"); return; }
+    WORD* number = nullptr;                                   // ProcessEvent refuses functions with a number of their own: Trace has 277
+    for (int o = 0x60; o < 0xC0 && !number; o += 2) if (ub::At<WORD>(trace, o) == 277) number = &ub::At<WORD>(trace, o);
+    if (!number) { ub::Log("ERROR play: unknown Trace"); return; }
+    *number = 0;
+    int rays = 0, found = 0;
+    std::string row;
+    for (float x = v[0] - v[2]; x <= v[0] + v[2]; x += v[3]) for (float y = v[1] - v[2]; y <= v[1] + v[2]; y += v[3]) {
+        float top = v[4];
+        if (heights) {
+            if (y == v[1] - v[2]) { if (!row.empty()) ub::Log("play: heights %s", row.c_str()); row = std::to_string((int)x) + ":"; }
+            alignas(8) char args[256]{};
+            ub::At<Point>(args, start) = {x, y, top}; ub::At<Point>(args, end) = {x, y, v[5]};
+            ((void(__thiscall*)(void*, void*, void*, void*))ub::VT(pawn, 0xF4))(pawn, trace, args, nullptr); ++rays;
+            const Point n = ub::At<Point>(args, normal);
+            row += " " + (n.x || n.y || n.z ? std::to_string((int)std::lround(ub::At<Point>(args, hit).z)) : std::string("-"));
+            continue;
+        }
+        for (int k = 0; k < 6 && top > v[5]; ++k) {
+            alignas(8) char args[256]{};
+            ub::At<Point>(args, start) = {x, y, top}; ub::At<Point>(args, end) = {x, y, v[5]};
+            ((void(__thiscall*)(void*, void*, void*, void*))ub::VT(pawn, 0xF4))(pawn, trace, args, nullptr); ++rays;
+            const Point h = ub::At<Point>(args, hit), n = ub::At<Point>(args, normal);
+            if (!(n.x || n.y || n.z) || !(h.z < top)) break;
+            if (n.z >= .6f && n.z < .9f && ++found < 4000) {
+                // as in 0x12BEB80: the physical material of the hit, or that of its material, says whether the player slides here
+                void* material = ub::At<void*>(args, info); void* physical = ub::At<void*>(args, info + 4);
+                if (!physical && material) physical = ((void*(__thiscall*)(void*))ub::VT(material, 0x140))(material);
+                char* property = physical ? ((char*(__cdecl*)(void*))0x11F9620)(ub::At<void*>(physical, 0x94)) : nullptr;
+                ub::Log("play: slope %.0f %.0f %.0f normal %.3f %.3f %.3f%s", h.x, h.y, h.z, n.x, n.y, n.z,
+                        !material && !physical ? " unknown" : !property ? " plain" : ub::At<unsigned>(property, 0x50) & 4 ? " slide" : " walk");
+            }
+            top = h.z - 200;
+        }
+    }
+    *number = 277;
+    if (!row.empty()) ub::Log("play: heights %s", row.c_str());
+    ub::Log("play: %d rays, %d on slopes", rays, found);
+}
 void Pre(float dt) {
     if (g_script.empty() || g_done) return;
     char* pc = Controller(); if (!pc) return;
@@ -186,6 +251,7 @@ void Pre(float dt) {
         g_distance = g_horizontal = 0;
         memcpy(g_lastPos, pawn + oLoc, sizeof g_lastPos);
         StartClock();
+        if (static double begun; begun && ub::Now() - begun > .5) { ub::Log("play: died, the recording ends there"); if (g_out) fclose(g_out); g_out = nullptr; return; } else begun = ub::Now();
         g_out = _wfopen(g_outPath, L"w"); if (g_out) fprintf(g_out, "t,x,y,z,vx,vy,vz,pitch,yaw,physics,move\n"); return;
     }
     static bool pace = ub::CfgBool("Harness", "RealTime", true); if (!g_realPictures && pace && g_step > 0) Pace();
@@ -198,6 +264,15 @@ void Pre(float dt) {
         else if (!strcmp(e.what, "up")) ub::SendKey(client + 0x3C, view, NameIndex(e.key), false);
         else if (!strcmp(e.what, "look")) { g_lookRate = e.a; g_lookFrom = e.t; g_lookUntil = e.t + e.b; }
         else if (!strcmp(e.what, "shot")) Shoot(e.key);
+        else if (!strcmp(e.what, "place")) Place(pawn, pc, e.command);
+        else if (!strcmp(e.what, "slopes")) Slopes(pawn, e.command);
+        else if (!strcmp(e.what, "heights")) Slopes(pawn, e.command, true);
+        else if (!strcmp(e.what, "lift")) Lift(pawn, (float)_wtof(e.command.c_str()));
+        else if (!strcmp(e.what, "speed")) swscanf_s(e.command.c_str(), L"%f %f %f", &ub::At<float>(pawn, oVel), &ub::At<float>(pawn, oVel + 4), &ub::At<float>(pawn, oVel + 8));
+        else if (!strcmp(e.what, "pad")) {                    // the controller of Harness.ControllerProbe
+            static auto pad = (void(*)(const char*))ub::Want("Harness.Pad");
+            if (pad) { ub::Shared().padPlays = true; ub::Log("play: pad %ls (drives the player: slot %ld, last used %ld)", e.command.c_str(), ub::Shared().active, ub::Shared().padLast); pad(std::string(e.command.begin(), e.command.end()).c_str()); } else ub::Log("ERROR play: no controller module");
+        }
         else if (!strcmp(e.what, "cmd")) Console(pc, e.command);
         else if (!strcmp(e.what, "end")) {
             g_done = true; if (g_out) fclose(g_out); g_out = nullptr; ub::Shared().fixedStep = 0;

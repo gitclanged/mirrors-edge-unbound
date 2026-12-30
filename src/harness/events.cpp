@@ -5,10 +5,10 @@ namespace ub {
 using namespace viewport;
 namespace {
 int __fastcall Key(void* self, void* edx, void* vp, int id, FName key, int ev, float amount, int pad) {
-    return ub::Shared().blockInput ? 1 : ub::Shared().originalKey(self, edx, vp, id, key, ev, amount, pad);
+    return ub::Blocked(pad) ? 1 : ub::Shared().originalKey(self, edx, vp, id, key, ev, amount, pad);
 }
 int __fastcall Axis(void* self, void* edx, void* vp, int id, FName key, float d, float dt, int pad) {
-    return ub::Shared().blockInput ? 1 : ub::Shared().originalAxis(self, edx, vp, id, key, d, dt, pad);
+    return ub::Blocked(pad) ? 1 : ub::Shared().originalAxis(self, edx, vp, id, key, d, dt, pad);
 }
 }
 bool BlockRealInput() {

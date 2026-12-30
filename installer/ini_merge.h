@@ -17,7 +17,7 @@ unsigned IniParts(std::string_view ini);
 // - Preserves any extra user-defined keys in existing sections (e.g. [Modules] SharpFonts=0)
 //   and any extra user-defined sections not present in newTemplate.
 // - Always emits clean CRLF line endings.
-// A specified mask replaces only the five known keys in [Parts].
+// A specified mask replaces only the six known keys in [Parts].
 std::string MergeIniPreservingUserSettings(std::string_view newTemplate, std::string_view existingUserIni,
                                           std::optional<unsigned> parts = {});
 

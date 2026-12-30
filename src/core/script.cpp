@@ -8,6 +8,35 @@ namespace {
 constexpr uintptr_t kObjects = 0x204A344, kNames = 0x204E7D8, kProcessInternal = 0x1148D50;
 constexpr unsigned kOuter = 0x28, kName = 0x2C, kClass = 0x34, kSuper = 0x3C, kNext = 0x40, kChildren = 0x4C, kPropOffset = 0x64, kFunc = 0xAC;
 
+// ObjectPath also runs on the render thread. The name index starts empty,
+// grows to 17 and can move on any later add (1117746 -> 40ADC0). Instead
+// use the 4096 fixed hash heads cleared at 11134B1. Entries are initialized
+// before publication at 111776B, prepend only and live until 11172A0.
+// Cache by index so only new entries need walking when streaming a level.
+const char* PathName(int index) {
+    if (index < 0) return nullptr;
+    using Entry = const char*;
+    static std::atomic<Entry> entries[1 << 18]{}, visited[4096]{};
+    static_assert(std::atomic<Entry>::is_always_lock_free);
+    const bool cached = unsigned(index) < _countof(entries);
+    if (cached) {
+        if (auto e = entries[index].load(std::memory_order_relaxed)) return e;
+    }
+    auto heads = reinterpret_cast<Entry*>(0x204A7D8);
+    for (unsigned i = 0; i < _countof(visited); ++i) {
+        // Read the marker first. Another reader may be filling the same bucket.
+        auto stop = cached ? visited[i].load(std::memory_order_acquire) : nullptr;
+        auto head = std::atomic_ref<Entry>(heads[i]).load(std::memory_order_acquire);
+        if (head == stop) continue;
+        for (auto e = head; e && e != stop; e = At<Entry>(e, 0xC)) {
+            auto id = At<unsigned>(e, 0);
+            if (id < _countof(entries)) entries[id].store(e, std::memory_order_relaxed);
+            else if (id == unsigned(index)) return e;
+        }
+        visited[i].store(head, std::memory_order_release);
+    }
+    return cached ? entries[index].load(std::memory_order_relaxed) : nullptr;
+}
 bool NameIs(const void* obj, const char* s, size_t n) {
     int idx = At<int>(obj, kName); int num = At<int>(obj, kName + 4);
     if (idx < 0 || idx >= Global<int>(kNames + 4) || num != 0) return false;
@@ -63,7 +92,8 @@ void ObjectPath(const void* obj, char* out, size_t cap) {
     const void* chain[16]; int n = 0; for (; obj && n < 16; obj = At<void*>(obj, kOuter)) chain[n++] = obj;
     size_t k = 0;
     while (n--) {
-        int idx = At<int>(chain[n], kName), num = At<int>(chain[n], kName + 4); char* e = idx >= 0 && idx < Global<int>(kNames + 4) ? Global<char**>(kNames)[idx] : nullptr;
+        int num = At<int>(chain[n], kName + 4);
+        auto e = PathName(At<int>(chain[n], kName));
         for (const wchar_t* w = e ? (const wchar_t*)(e + 0x10) : L"?"; *w && k + 1 < cap; ++w) out[k++] = (char)*w;
         if (num && k + 12 < cap) k += sprintf_s(out + k, cap - k, "_%d", num - 1);
         if (n && k + 1 < cap) out[k++] = '.';

@@ -20,22 +20,27 @@ static void Subsets() {
         assert(Changes{}.Allows(Ultra) == graphics);
         for (auto& listener : listeners) listener = [](const char*) {};
         for (bool file : {false,true}) {
-            menu_test::vulkan = file;
-            Tabs tabs;
-            tabs.Build(graphics, Present);
-            assert(bool(tabs.num) == bool(mask));
-            assert((tabs.list[Performance].num && tabs.list[Performance].items[1] == presetRow) == graphics);
-            for (int i = 0; i < count; ++i) {
-                const auto& row = settings[i];
-                auto entry = ub::parts::Lookup(row.module);
-                assert(entry);
-                bool expected = (entry->hosts & mask) != 0;
-                if (!strcmp(row.key, "Backend")) expected &= file;
-                if (!strcmp(row.key, "AntiLag")) expected &= (mask & ub::parts::Rate) != 0;
-                assert(Present(i) == expected);
-                assert(tabs.available[i] == expected);
+            for (bool spk : {false,true}) {
+                menu_test::vulkan = file;
+                hasSpeaker = spk ? +[] { return true; } : nullptr;
+                Tabs tabs;
+                tabs.Build(graphics, Present);
+                assert(bool(tabs.num) == bool(mask));
+                assert((tabs.list[Performance].num && tabs.list[Performance].items[1] == presetRow) == graphics);
+                for (int i = 0; i < count; ++i) {
+                    const auto& row = settings[i];
+                    auto entry = ub::parts::Lookup(row.module);
+                    assert(entry);
+                    bool expected = (entry->hosts & mask) != 0;
+                    if (!strcmp(row.key, "Backend")) expected &= file;
+                    if (!strcmp(row.key, "AntiLag")) expected &= (mask & ub::parts::Rate) != 0;
+                    if (!strcmp(row.key, "ControllerSpeaker") || !strcmp(row.key, "ControllerVolume")) expected &= spk;
+                    assert(Present(i) == expected);
+                    assert(tabs.available[i] == expected);
+                }
             }
         }
+        hasSpeaker = nullptr;
         FILE* f = fopen(path, "wb");
         assert(f);
         fputs("[Menu]\r\n; retain this comment\r\nPreset=ultra\r\nPresetVersion=0\r\nKeep=  7\r\n[Rate]\r\nLimit=0\r\n", f);
@@ -68,6 +73,9 @@ void Layouts() {
     all.Build(true, [](int){ return true; });
     assert(all.largest >= 0);
     const int maximum = all.list[all.largest].num;
+    static_assert(Input + 1 == Controller && Controller + 1 == Interface && Practice + 1 == Speedrun && tabCount == 13 && count == 113);
+    assert(all.list[Practice].num == 5 && all.list[Input].num == 8 && all.list[Controller].num == 9 && all.list[Interface].num == 14);
+    assert(maximum <= 14); // Group and at most 13 rows
     struct View { int w, h; };
     for (auto v : {View{1280,720},{1920,1080},{2560,1440},{3840,2160},{1024,768},{3440,1440}}) {
         float scale = std::min(v.w / 1280.f, v.h / 720.f);
@@ -162,6 +170,10 @@ void Presets() {
     for (const char* key : {"Limit","KeepFps","SmallestScene","FrameRate","Backend","AntiLag","HDR","PaperWhite","Peak",
                             "RawMouse","MouseSmoothing","ButtonPrompts","SkipIntro","LateInput","EngineRate"})
         assert(!Value(key,Frames) && !Value(key,Ultra));
+    for (const auto& s : settings) if (!strcmp(s.key,"MouseSmoothing")) {
+        assert(!strcmp(s.fallback,"auto") && s.mode==Live && s.count==3);
+        assert(!strcmp(s.choices[0].value,"auto") && !strcmp(s.choices[1].value,"0") && !strcmp(s.choices[2].value,"1"));
+    }
     for (int mask = 0; mask < 64; ++mask) {
         Changes changes;
         bool city = (mask & 32) != 0;
@@ -202,8 +214,158 @@ void Presets() {
     assert(!wcscmp(e.Current(settings[Index("GlassReflections")]).caption,L"All buildings"));
 }
 
+void FeatureRows() {
+    struct Row { const char* key; Tab tab; Mode mode; const char *initial, *changed; int options; };
+    const Row rows[] = {
+        {"Supersampling", Performance, Restart, "100", "150", 5},
+        {"Bloom", Camera, Live, "100", "0", 21},
+        {"CameraMotion", Camera, Live, "100", "75", 5},
+        {"Key", Camera, Live, "F11", "0", 6},
+        {"ButtonPrompts", Input, Prompts, "follow", "playstation", 4},
+        {"EvenMouse", Input, Live, "0", "1", 2},
+        {"MouseSpeed", Input, Live, "1.00", "0.05", 80},
+        {"Spatial", Audio, Restart, "1", "0", 2},
+        {"SharpHUD", Interface, Live, "0", "1", 2},
+        {"Backup", Interface, Restart, "1", "0", 2},
+        {"Keep", Interface, Restart, "10", "20", 5},
+        {"OfflineTrials", Interface, Restart, "0", "1", 2},
+        {"ExactClock", Speedrun, Live, "1", "0", 2},
+        {"ControllerFeel", Controller, Live, "2", "1", 3},
+        {"Touchpad", Controller, Live, "1", "0", 2},
+        {"ControllerSpeaker", Controller, Live, "1", "2", 3},
+        {"ControllerVolume", Controller, Live, "100", "150", 7},
+        {"StickDeadZone", Controller, Live, "-1", "10", 10},
+        {"LookCurve", Controller, Live, "100", "125", 7},
+        {"LookSpeed", Controller, Live, "100", "85", 7},
+        {"InvertStick", Controller, Live, "0", "1", 2},
+        {"SubtitleSize", Interface, Live, "100", "150", 6},
+        {"SubtitleBox", Interface, Live, "0", "1", 2},
+        {"CentreDot", Interface, Live, "100", "125", 7},
+        {"Enabled", Practice, Live, "0", "1", 2},
+        {"Speedometer", Practice, Live, "0", "1", 2},
+        {"Keys", Practice, Live, "0", "1", 2},
+        {"Timing", Practice, Live, "0", "1", 2},
+        {"Panel", Speedrun, Live, "0", "1", 2},
+        {"LiveSplit", Speedrun, Live, "0", "1", 2},
+        {"Countdown", Speedrun, Live, "3", "1", 3},
+        {"UnlockTrials", Speedrun, Restart, "0", "1", 2},
+    };
+    for (auto row : rows) {
+        const int index = Index(row.key);
+        assert(index >= 0);
+        const auto& s = settings[index];
+        assert(s.tab == row.tab && s.mode == row.mode && s.scope == Unbound);
+        assert(!strcmp(s.fallback, row.initial) && s.count == row.options);
+        Edit edit{};
+        edit.Begin(s, row.changed, 0);
+        assert(edit.saved < s.count && !edit.Dirty());
+        edit.Reset(s);
+        assert(edit.Dirty() && !strcmp(edit.Current(s).value, row.initial));
+        edit.Cancel();
+        assert(!edit.Dirty() && !strcmp(edit.Current(s).value, row.changed));
+    }
+    static_assert(Index("Supersampling") == Index("SceneScale") + 1);
+    static_assert(Index("Touchpad") == Index("ControllerFeel") + 1);
+    static_assert(Index("ControllerSpeaker") == Index("Touchpad") + 1);
+    static_assert(Index("ControllerVolume") == Index("ControllerSpeaker") + 1);
+    static_assert(Index("StickDeadZone") == Index("ControllerVolume") + 1);
+    {
+        const int spk = Index("ControllerSpeaker"), vol = Index("ControllerVolume");
+        auto prior = listeners[spk], priorVolume = listeners[vol];
+        listeners[spk] = listeners[vol] = [](const char*) {};
+        hasSpeaker = nullptr;
+        assert(!Present(spk) && !Present(vol));
+        hasSpeaker = [] { return false; };
+        assert(!Present(spk) && !Present(vol));
+        hasSpeaker = [] { return true; };
+        assert(Present(spk) && Present(vol));
+        hasSpeaker = nullptr;
+        listeners[spk] = prior;
+        listeners[vol] = priorVolume;
+        // Captions and file values of the two rows. Old files keep their meaning: 0 Off, 1 Both.
+        const auto& mode = settings[spk];
+        assert(mode.count == 3 && !wcscmp(mode.title, L"Radio on controller"));
+        assert(!strcmp(mode.choices[0].value, "0") && !wcscmp(mode.choices[0].caption, L"Off"));
+        assert(!strcmp(mode.choices[1].value, "1") && !wcscmp(mode.choices[1].caption, L"Both"));
+        assert(!strcmp(mode.choices[2].value, "2") && !wcscmp(mode.choices[2].caption, L"Controller only"));
+        const auto& volume = settings[vol];
+        const char* percents[] = {"25", "50", "75", "100", "125", "150", "200"};
+        assert(volume.count == 7 && !wcscmp(volume.title, L"Radio volume") && !strcmp(volume.fallback, "100"));
+        for (int i = 0; i < 7; ++i) assert(!strcmp(volume.choices[i].value, percents[i]));
+        // The volume row stops while the mode shows Off, also when Off comes from the file, and moves again after.
+        Changes c{};
+        c.used[spk] = c.used[vol] = true;
+        c.edits[spk].Begin(mode, "0", 0);
+        c.edits[vol].Begin(volume, "100", 0);
+        assert(c.Idle(vol) && c.Frozen(vol) && !c.Frozen(spk) && !c.Idle(spk));
+        c.edits[spk].Step(1);
+        assert(!strcmp(c.edits[spk].Current(mode).value, "1") && !c.Frozen(vol));
+        c.edits[spk].Step(1);
+        assert(!strcmp(c.edits[spk].Current(mode).value, "2") && !c.Frozen(vol));
+        c.edits[spk].Begin(mode, "5", 0); // an old "on" written by hand stays a custom value, not Off
+        assert(!c.Frozen(vol));
+        c.edits[vol].Begin(volume, "60", 0); // a value outside the list is kept as Custom
+        assert(!strcmp(c.edits[vol].Current(volume).value, "60") && !c.edits[vol].Dirty());
+    }
+    auto scale = ub::Registered("SceneScale");
+    assert(scale && scale->on && Present(Index("Supersampling")));
+    scale->on = false;
+    assert(!Present(Index("Supersampling")));
+    scale->on = true;
+    assert(!wcscmp(bloom.items[20].caption, L"200%") && !strcmp(bloom.items[1].value, "10"));
+    assert(!wcscmp(prompts[3].caption, L"PlayStation") && SonyAvailable());
+    auto hud = ub::Registered("SharpHUD");
+    hud->on = false;
+    const auto& buttons = settings[Index("ButtonPrompts")];
+    Edit e{};
+    e.Begin(buttons, "playstation", 0, false, false, SonyAvailable());
+    assert(!e.Dirty() && e.Size() == 3 && !strcmp(e.initial, "playstation"));
+    assert(!wcscmp(e.Current(buttons).caption, L"Xbox"));
+    hud->on = true;
+    assert(!strcmp(mouseSpeeds.items[79].value, "4.00") && !wcscmp(mouseSpeeds.items[19].caption, L"1.00"));
+    const auto& mouse = settings[Index("MouseSpeed")];
+    wchar_t help[160];
+    assert(MouseHelp(mouse, help) == mouse.help);
+    mouseTurnCm = []{ return 0.; };
+    assert(MouseHelp(mouse, help) == mouse.help);
+    mouseTurnCm = []{ return 15.739; };
+    assert(wcsstr(MouseHelp(mouse, help), L"15.74 cm per full turn."));
+    mouseTurnCm = []{ return 1.e110; };
+    assert(MouseHelp(mouse, help) == mouse.help);
+    mouseTurnCm = nullptr;
+}
+
 void ReviewCases() {
     constexpr int edge = Index("EdgeSmoothing");
+    const auto& method = settings[edge];
+    assert(method.mode==Restart && method.count==3 && method.choices==smoothingMethods);
+    Edit choice{};
+    for (bool available : {false,true}) {
+        choice.Begin(method,"3",0,false,false,true,available);
+        assert(choice.options==(available?3:2) && !choice.Dirty());
+        assert(!strcmp(choice.Current(method).value,available?"3":"1"));
+        assert(!strcmp(choice.initial,"3"));
+        choice.Begin(method,"0",0,false,false,true,available);
+        assert(choice.Find(method,"1")==1 && choice.Find(method,"3")==2);
+    }
+    for (const char* reserved : {"4", "5", "6"}) {
+        choice.Begin(method,reserved,0,false,false,true,true);
+        assert(!strcmp(choice.initial,reserved) && !choice.Dirty());
+        assert(!strcmp(choice.Current(method).value,"1"));
+    }
+    assert(!strcmp(Value("EdgeSmoothing",Frames),"0"));
+    assert(!strcmp(Value("AntiAliasing",Frames),"0"));
+    assert(!strcmp(Value("EdgeSmoothing",Ultra),"1"));
+    assert(!strcmp(Value("AntiAliasing",Ultra),"4"));
+    assert(!strcmp(Value("EdgeSmoothing",Ultra,true),"3") && Samples(Ultra,2,3,true)==0);
+    assert(!strcmp(Value("EdgeSmoothing",Frames,true),"0") && Samples(Frames,2,3,true)==0);
+    Changes linked{};
+    constexpr int size = Index("SceneScale");
+    linked.used[edge] = linked.used[size] = true;
+    assert(!linked.Target(size,Ultra) && !strcmp(linked.Target(edge,Ultra),"1"));
+    linked.nativeUltra = true;
+    assert(!strcmp(linked.Target(size,Ultra),"100") && !strcmp(linked.Target(edge,Ultra),"3"));
+    assert(!linked.Target(size,Frames));
     Changes page;
     for (int i = 0; i < count; ++i) {
         auto& s = settings[i];
@@ -264,6 +426,7 @@ int main() {
     Sections();
     Presets();
     ReviewCases();
+    FeatureRows();
     assert(settings[Index("SmoothArms")].mode == Live);
     assert(settings[Index("CharacterDetail")].count == 3);
     assert(settings[Index("CharacterLight")].mode == Live);
@@ -331,12 +494,12 @@ int main() {
     assert(Cycle(0, count, -1) == count - 1 && Cycle(count - 1, count, 1) == 0);
     for (auto& s : settings) {
         assert((s.scope == Video) == (Value(s.key,Frames) != nullptr));
-        e.Begin(s,s.fallback,0,false,true);
+        e.Begin(s,s.fallback,0,false,true,true,true);
         assert(s.count > 1 && e.Find(s, s.fallback) < s.count);
         for (auto& other : settings)
             assert(&s == &other || strcmp(s.section, other.section) || strcmp(s.key, other.key));
         for (int i = 0; i < s.count; ++i) {
-            e.Begin(s, s.choices[i].value, 175, false, true);
+            e.Begin(s, s.choices[i].value, 175, false, true,true,true);
             assert(e.selected == i && !e.Dirty() && *e.Current(s).caption);
             e.Step(-1);
             assert(e.Dirty());
@@ -346,19 +509,19 @@ int main() {
             assert(!strcmp(e.Current(s).value, s.fallback));
             e.Cancel();
             assert(!e.Dirty() && e.selected == i);
-            e.Begin(s, s.choices[i].value, 175, true, true);
+            e.Begin(s, s.choices[i].value, 175, true, true,true,true);
             e.Step(1);
             e.Reset(s);
             assert(!e.Dirty() && e.selected == i);
         }
-        e.Begin(s, "unknown", 0, false, true);
+        e.Begin(s, "unknown", 0, false, true,true,true);
         assert(!e.Dirty() && e.Size() == s.count + 1);
         e.Step(1);
         assert(e.Dirty() && e.selected == 0);
         if (s.mode == Prompts) {
             e.Begin(s, "stock", 0);
             assert(!wcscmp(e.Current(s).caption, L"Game default"));
-            for (auto v : {"follow", "keyboard", "controller", "stock"}) {
+            for (auto v : {"follow", "keyboard", "controller", "playstation", "stock"}) {
                 e.Step(1);
                 assert(!strcmp(e.Current(s).value, v));
             }

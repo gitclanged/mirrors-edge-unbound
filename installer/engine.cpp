@@ -140,7 +140,7 @@ void CleanupTempFilesInDir(const std::wstring& dir, std::initializer_list<std::w
 
 void CleanupTempFiles(const std::wstring& bins) {
     CleanupTempFilesInDir(bins, {L"dinput8.dll", L"unbound.ini", L"city.exe", L"framerate-mod.ini"});
-    CleanupTempFilesInDir(JoinPath(bins, L"unbound"), {L"d3d9.dll", L"LICENSES.txt"});
+    CleanupTempFilesInDir(JoinPath(bins, L"unbound"), {L"d3d9.dll", L"OpenAL32.dll", L"sound.conf", L"LICENSES.txt"});
     CleanupTempFilesInDir(JoinPath(bins, L"unbound_backup"), {L"manifest.json", L"pending.json", L"UnboundSetup.exe"});
 }
 
@@ -511,9 +511,11 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
     }
 
     // Load embedded payloads from our own executable resources.
-    std::span<const uint8_t> dinputBytes, dxvkBytes, cityBytes, iniBytes, licenceBytes;
+    std::span<const uint8_t> dinputBytes, dxvkBytes, cityBytes, iniBytes, licenceBytes, soundBytes, configBytes;
     if (!LoadEmbeddedResource(IDR_PAYLOAD_DINPUT8, dinputBytes) ||
         !LoadEmbeddedResource(IDR_PAYLOAD_DXVK, dxvkBytes) ||
+        !LoadEmbeddedResource(IDR_PAYLOAD_SOUND, soundBytes) || soundBytes.empty() ||
+        !LoadEmbeddedResource(IDR_PAYLOAD_CONFIG, configBytes) || configBytes.empty() ||
         !LoadEmbeddedResource(IDR_PAYLOAD_CITY, cityBytes) ||
         !LoadEmbeddedResource(IDR_PAYLOAD_LICENCES, licenceBytes) || licenceBytes.empty() ||
         !LoadEmbeddedResource(IDR_PAYLOAD_INI, iniBytes)) {
@@ -523,10 +525,11 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
         return res;
     }
 
-    std::string dinputPayloadSha, dxvkPayloadSha, cityPayloadSha, licenceSha;
+    std::string dinputPayloadSha, dxvkPayloadSha, cityPayloadSha, licenceSha, soundSha, configSha;
     if (!Sha256Bytes(dinputBytes, dinputPayloadSha) ||
         !Sha256Bytes(dxvkBytes, dxvkPayloadSha) ||
         !Sha256Bytes(licenceBytes, licenceSha) ||
+        !Sha256Bytes(soundBytes, soundSha) || !Sha256Bytes(configBytes, configSha) ||
         !Sha256Bytes(cityBytes, cityPayloadSha)) {
         res.exitCode = kExitError;
         res.summary = L"Failed to compute payload checksums.";
@@ -580,6 +583,7 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
     const auto saved = haveIni ? IniParts(oldIni) : manifest.installed ? manifest.parts.value_or(ub::parts::Players) : ub::parts::Players;
     const unsigned parts = opt.parts.value_or(prevPending.parts.value_or(saved));
     const bool renderer = (parts & ub::parts::RendererHosts) != 0;
+    const bool sound = (parts & ub::parts::Sound) != 0;
     const bool city = (parts & ub::parts::Graphics) != 0;
     Emit(res, cb, 22, L"Parts: " + PartsList(parts));
 
@@ -664,6 +668,8 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
         !maybeBackup("framerate-mod.ini", "", "replaced_framerate_mod", true) ||
         !maybeBackup("unbound/LICENSES.txt", licenceSha, "replaced_existing_file", false) ||
         (renderer && !maybeBackup("unbound/d3d9.dll", dxvkPayloadSha, "replaced_existing_file", false)) ||
+        (sound && (!maybeBackup("unbound/OpenAL32.dll", soundSha, "replaced_existing_file", false) ||
+                   !maybeBackup("unbound/sound.conf", configSha, "replaced_existing_file", false))) ||
         !maybeBackup("unbound.ini", "", "replaced_existing_file", false)) {
         return Fail(res, cb, kExitError, errMsg);
     }
@@ -725,6 +731,8 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
     if (!installFile(2, 45, "unbound/LICENSES.txt", licenceBytes, licenceSha, licenceSha) ||
         !installFile(3, 55, "dinput8.dll", dinputBytes, dinputPayloadSha, dinputPayloadSha) ||
         (renderer && !installFile(4, 70, "unbound/d3d9.dll", dxvkBytes, dxvkPayloadSha, dxvkPayloadSha)) ||
+        (sound && (!installFile(9, 73, "unbound/sound.conf", configBytes, configSha, configSha) ||
+                   !installFile(10, 76, "unbound/OpenAL32.dll", soundBytes, soundSha, soundSha))) ||
         !installFile(5, 80, "unbound.ini", finalIniSpan, finalIniSha, iniSha)) {
         return Fail(res, cb, errCode, errMsg);
     }
@@ -758,6 +766,8 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
     // commit. Repair may therefore repeat either removal or restoration.
     std::set<std::string> retired;
     if (!renderer && FindFile(manifest.installedFiles, "unbound/d3d9.dll")) retired.insert("unbound/d3d9.dll");
+    if (!sound) for (auto path : {"unbound/OpenAL32.dll", "unbound/sound.conf"})
+        if (FindFile(manifest.installedFiles, path)) retired.insert(ToLowerA(path));
     if (!city && FindFile(manifest.installedFiles, "city.exe")) retired.insert("city.exe");
     if (!retired.empty()) {
         std::set<std::string> kept, restored;

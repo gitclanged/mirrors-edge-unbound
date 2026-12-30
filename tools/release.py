@@ -1,7 +1,7 @@
 r"""Build, test and assemble local Windows release files. Never uploads anything.
 
 python tools/release.py path\to\d3d9.dll [--game-exe path\to\MirrorsEdge.exe]
-Run in a clean checkout. The verified game and renderer are inputs, not downloads.
+Build OpenAL Soft first (tools/openal/README.md). Run in a clean checkout. The verified game and renderer are inputs, not downloads.
 """
 import argparse
 import hashlib
@@ -15,9 +15,11 @@ import tempfile
 from zipfile import ZipFile, ZIP_DEFLATED
 
 if __package__:
-    from .notices import licence_files, licence_text
+    from .parts_check import c_drive_pattern
+    from .notices import licence_files, licence_text, sound_payload
 else:
-    from notices import licence_files, licence_text
+    from parts_check import c_drive_pattern
+    from notices import licence_files, licence_text, sound_payload
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.search(r'^#define UB_VERSION "(\d+\.\d+\.\d+)"$',
@@ -30,9 +32,11 @@ Manual installation for the Steam executable version 1.0.1.0
    mod and its framerate-mod.ini outside Binaries. Keep the backups.
 3. Copy dinput8.dll and unbound.ini into Binaries beside MirrorsEdge.exe.
    Copy the unbound folder too. Put city.exe beside dinput8.dll.
-4. All five parts start enabled. To leave one out, set its switch in
+4. All six parts start enabled. To leave one out, set its switch in
    [Parts] to 0 before starting the game. Keep unbound\\d3d9.dll unless
-   you use only Glass or no parts. Only Graphics needs city.exe.
+   you omit Frame rate, Performance, Graphics and Interface.
+   Only Graphics needs city.exe. Only Sound needs unbound\\OpenAL32.dll
+   and unbound\\sound.conf. Never replace the gameâ€™s own OpenAL32.dll.
 5. Start normally. Look for Unbound {VERSION} and the parts in unbound.log.
 
 To remove, close the game, save your settings and remove only the files
@@ -56,9 +60,8 @@ def inspect(name, data):
         raise ValueError(f'{name}: empty file')
     lower = data.lower()
     # A drive prefix alone also occurs in binary floating point tables.
-    # Require a plausible path component on other drives. Keep the full
-    # C:\ check and scan UTF-16 at either byte alignment.
-    for pattern in (rb'c:\\', rb'[a-z]:[\\/][a-z0-9_.][a-z0-9_.\\/~ ()-]',
+    # Check C: roots and UTF-16 paths at either byte alignment.
+    for pattern in (c_drive_pattern(data), rb'[a-z]:[\\/][a-z0-9_.][a-z0-9_.\\/~ ()-]',
                     rb'[a-z]\0:\0[\\/]\0(?!/\0)'):
         if re.search(pattern, lower):
             raise ValueError(f'{name}: absolute drive path (ASCII or UTF-16)')
@@ -180,7 +183,13 @@ def package(work, out, renderer, licences):
     inspect(setup.name, installer)
     if licence_text(licences) not in installer:
         raise ValueError('installer credits or licence texts are missing or out of date')
-    for name in ('dinput8.dll', 'unbound.ini', 'unbound/d3d9.dll', 'city.exe'):
+    checked = licence_files()
+    manual['unbound/OpenAL32.dll'] = sound_payload(checked)
+    manual['unbound/sound.conf'] = (ROOT / 'installer/sound.conf').read_bytes()
+    if checked != licences:
+        raise ValueError('OpenAL licence texts are missing or out of date')
+    for name in ('dinput8.dll', 'unbound.ini', 'unbound/d3d9.dll', 'city.exe',
+                 'unbound/OpenAL32.dll', 'unbound/sound.conf'):
         if manual[name] not in installer:
             raise ValueError(f'installer payload differs for {name}')
     pdbs = dict(symbols(file) for file in (proxy, city, setup))
@@ -210,6 +219,7 @@ def main():
         raise ValueError('output already exists. Choose a new folder with --output')
     renderer = renderer_bytes(args.renderer)
     licences = licence_files()
+    sound_payload(licences)
     env = os.environ.copy()
     if args.game_exe:
         exe = args.game_exe.resolve(strict=True)

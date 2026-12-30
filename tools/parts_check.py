@@ -7,7 +7,7 @@ import re
 import struct
 import sys
 
-PARTS = {'Core', 'Rate', 'Speed', 'Graphics', 'Glass', 'Interface', 'Harness'}
+PARTS = {'Core', 'Rate', 'Speed', 'Graphics', 'Glass', 'Interface', 'Sound', 'Harness'}
 
 
 def prepare(folder):
@@ -30,6 +30,12 @@ def prepare(folder):
         target.write_text(f'#line 1 "{source.as_posix()}"\n' + code, encoding='utf-8')
 
 
+def c_drive_pattern(data):
+    # PE relocations 0x3A43 and 0x3A5C spell C:\: in little endian.
+    # A colon cannot start a filename. Still check C:\ itself and UTF-16.
+    return rb'c:\\(?!:)' if data[:2].lower() == b'mz' else rb'c:\\'
+
+
 def check_release(dll, obj, objects):
     errors = []
     # The link response is rebuilt from source names, so an old development
@@ -42,13 +48,17 @@ def check_release(dll, obj, objects):
         errors.append('release link list must contain exactly the non-harness objects and version resource')
     data = dll.read_bytes()
     lower = data.lower()
-    for marker in ('C:\\', 'UNBOUND_', 'HarnessDelay', 'PlayPictures', 'HarnessWaitLog', 'StepTrace'):
-        if any(marker.lower().encode(enc) in lower for enc in ('ascii', 'utf-16-le')):
+    settings = lower.replace(b'dxvk_unbound_fsr31\0', b'') # how the proxy asks our renderer for FSR, no test switch
+    for marker in ('UNBOUND_', 'HarnessDelay', 'PlayPictures', 'HarnessWaitLog', 'StepTrace'):
+        if any(marker.lower().encode(enc) in settings for enc in ('ascii', 'utf-16-le')):
             errors.append(f'{dll.name} contains forbidden path or test marker {marker!r}')
     if not re.search(rb'RSDS.{20}dinput8\.pdb\0', data, re.S):
         errors.append('expected a filename-only PDB reference in dinput8.dll')
     city = (dll.parent/'city.exe').read_bytes().lower()
-    for marker in ('c:\\', 'unbound_harness_', 'city_tell'):
+    for name, binary in ((dll.name, lower), ('city.exe', city)):
+        if re.search(c_drive_pattern(binary), binary) or b'c\0:\0\\\0' in binary:
+            errors.append(f'{name} contains forbidden drive path')
+    for marker in ('unbound_harness_', 'city_tell'):
         if any(marker.encode(enc) in city for enc in ('ascii', 'utf-16-le')):
             errors.append(f'city.exe contains forbidden path or test marker {marker!r}')
     print(f'Release audit: {len(expected)} player objects, {len(errors)} errors')
@@ -110,7 +120,7 @@ def audit(objects, allowed, report=print, check_subsets=False):
     bad = 0
     # Even an allowed symbol must never require a player part that can be
     # left out. Optional services and shared callbacks live in Core.
-    players = ('Rate', 'Speed', 'Graphics', 'Glass', 'Interface')
+    players = ('Rate', 'Speed', 'Graphics', 'Glass', 'Interface', 'Sound')
     subsets = [{'Core'} | {name for bit, name in enumerate(players) if mask & (1 << bit)}
                for mask in range(1 << len(players))] if check_subsets else []
     for key, left, right in sorted(borders(objects)):

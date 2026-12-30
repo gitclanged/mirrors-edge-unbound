@@ -24,7 +24,7 @@ void* oInitScene;
 using Start_t = void(__fastcall*)(void*, void*, float); Start_t oStart;      // starts the step of this tick
 using Wait_t = void(__fastcall*)(void*, void*); Wait_t oWait;                // waits for the primary scene
 using Scene_t = void*(__fastcall*)(void*, void*);
-float g_owed, g_due, g_longest; char* g_info; bool g_open; int g_steps, g_skips; double g_started, g_apart, g_waited;
+float g_owed, g_due, g_longest, g_apartFrom; char* g_info; bool g_open; int g_steps, g_skips; double g_started, g_apart, g_waited;
 
 struct Timing { uint32_t fixed; float step; int maxSteps; };                 // WorldInfo.PhysicsTimings, one per scene part
 constexpr unsigned kTimings = 0xDA8;                                         // 0 primary, 1 rigid debris, 2 particles, 3 cloth, 4 soft bodies
@@ -47,8 +47,10 @@ float Whole(float& kept, float dt, float rate) {
     kept += dt; int n = std::clamp((int)(kept * rate + 1e-4f), 0, 4);
     kept = std::min(kept - n / rate, 1 / rate); return n / rate;
 }
-// The main scene drops time beyond its own limit, and loose objects would then fall in slow motion. The next frame's time still comes on top.
-bool MayWait(float owed, float dt, float limit) { return owed + 2 * dt <= limit; }
+// Time that waits for the next step. The main scene drops what is beyond its own limit, so more is not kept, and the next frame's time still comes on top.
+// A frame never waits for the effects, however late they are: loose objects and glass then move slower for a moment. Waiting at the limit locked the
+// game. With 8,000 shards in an office a step took 120 ms, that made the next frame too long to leave one out, and so on at 8 FPS until all glass lay still.
+float Owe(float owed, float dt, float limit) { return std::max(owed, std::min(owed + dt, limit - dt)); }
 // With EngineRate=62 a missed call costs a whole step of 1/62 s, the next chance comes that late. So effects that are almost done get a moment. Not more:
 // where glass falls on a place with many triangles a step of the effects takes up to 17 ms, and waiting for it stopped the picture for 90 ms.
 constexpr double kMoment = 0.001;
@@ -189,10 +191,12 @@ void __fastcall Start(void* world, void* edx, float dt) {
     if (g_async && s && ub::At<int>(s, 0x78) && ub::At<int>(s, 0x7C)) {       // buffered, and effects still marked as running
         if (void* scene = ((Scene_t)0xF8E0E0)(s, nullptr)) {
             auto check = (bool(__fastcall*)(void*, void*, int, bool))ub::VT(scene, 0x234);   // NxScene::checkResults(all, do not wait)
-            if (MayWait(g_owed, dt, limit) && !Done([&] { return check(scene, nullptr, 1, false); }, ub::Now, ub::Shared().inStep)) { g_owed += dt; g_longest = g_longest > g_owed ? g_longest : g_owed; ++g_skips; g_skipped = true; return; }
+            if (!Done([&] { return check(scene, nullptr, 1, false); }, ub::Now, ub::Shared().inStep)) {
+                g_owed = Owe(g_owed, dt, limit); g_apartFrom += dt; g_longest = std::max(g_longest, g_apartFrom); ++g_skips; g_skipped = true; return;
+            }
         }
     }
-    const bool late = g_owed > 0; dt += g_owed; g_owed = 0; ++g_steps; ++g_handed; g_skipped = false;
+    const bool late = g_owed > 0; dt += g_owed; g_owed = g_apartFrom = 0; ++g_steps; ++g_handed; g_skipped = false;
     if (info && info == g_info && !engine62::longStep()) {                   // PreTick has kept the stock values first
         SetSteps(info, dt);
         if (late && g_rate <= 0) for (auto t = &ub::At<Timing>(info, kTimings), end = t + 5; ++t < end;) t->maxSteps = StepsOwed(t->maxSteps, t->step, dt);

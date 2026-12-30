@@ -61,11 +61,13 @@ call tools\build_dxvk.bat build\dxvk
 | subprojects/dxbc-spirv/submodules/spirv_headers | c8ad050fcb29e42a2f57d9f59e97488f465c436d |
 | subprojects/libdisplay-info | e31831929007a7b46c4150a43597a2ba73d0db76 |
 
-[The script](../tools/build_dxvk.py) checks the revision and submodules, then applies `third_party/dxvk/0001` through `0011` in numeric order with `git apply --index`. Patch 0008 contains two changes. Inspect the result with `git -C build\dxvk diff --cached`. Start from a fresh checkout to reapply. The script downloads nothing. Keeping tags out of the checkout lets Meson use the release version string.
+[The script](../tools/build_dxvk.py) checks the revision and submodules, then applies `third_party/dxvk/0001` through `0012` in numeric order with `git apply --index`. Patch 0008 contains two changes. Inspect the result with `git -C build\dxvk diff --cached`. Start from a fresh checkout to reapply. The script downloads nothing. Keeping tags out of the checkout lets Meson use the release version string.
+
+Patch 0012 links the MIT FSR 3.1.4 host library into the x86 renderer. The script stages [the source subset](../third_party/fsr3) into the checkout and runs [fsr3_shaders.py](../tools/fsr3_shaders.py) with glslang. It compiles the Vulkan compute passes, reads the binding names from SPIR-V and writes `src/fsr3/fsr3_shaders.h` there. No FidelityFX binaries are required. See the [offline test](dev/FSR31.md).
 
 The batch file selects the x64-hosted x86 compiler. Meson uses `--buildtype=release --wrap-mode=nodownload -Db_vscrt=static_from_buildtype -Denable_dxgi=false -Denable_d3d8=false -Denable_d3d9=true -Denable_d3d10=false -Denable_d3d11=false -Dbuild_id=false -Ddxbc-spirv:enable_tests=false -Ddxbc-spirv:enable_tools=false -Dlibdisplay-info:tools=disabled`. Ninja builds `src/d3d9/d3d9.dll` in `build-x86`.
 
-MSVC can embed a full PDB path and UTF-16 source paths from assertions. The script uses `/PDBALTPATH`, `/experimental:deterministic` and `/pathmap` to give both a virtual relative root of `.\third_party\dxvk-3.2.1\source`. Its length preserves the reference build's string layout. Keep these switches for rebuilds. Keep the full DXVK PDB private. The separate symbols ZIP contains only stripped symbols for the proxy, city tool and Setup. Compiler versions and debug records can change section contents.
+MSVC can embed a full PDB path and UTF-16 source paths from assertions. The script uses `/Brepro` for reproducible linker timestamps and `/PDBALTPATH`, `/experimental:deterministic` and `/pathmap` to give both a virtual relative root of `.\third_party\dxvk-3.2.1\source`. Its length preserves the reference build's string layout. Keep these switches for rebuilds. Keep the full DXVK PDB private. The separate symbols ZIP contains only stripped symbols for the proxy, city tool and Setup. Compiler versions and debug records can change section contents.
 
 ## Installer and release checks
 

@@ -4,160 +4,31 @@
 #include "resource.h"
 #include "util.h"
 #include "version.h"
+#include "ui_art.h"
 
 #include <commctrl.h>
-#include <dwmapi.h>
-#include <objbase.h>
+#include <windowsx.h>
 #include <shellapi.h>
 #include <shobjidl.h>
-#include <uxtheme.h>
-
-// GDI+ requires IStream/PROPID from objidl.h before gdiplus.h when WIN32_LEAN_AND_MEAN is set.
-#include <objidl.h>
-#pragma warning(push)
-#pragma warning(disable : 4458)
-#include <gdiplus.h>
-#pragma warning(pop)
-
-#include <algorithm>
 #include <atomic>
 #include <bit>
-#include <memory>
-#include <mutex>
 #include <thread>
-#include <vector>
 #include <initguid.h>
 #include <oleacc.h>
 
 namespace ub_inst {
-
 namespace {
 
+using art::Canvas;
+using Gdiplus::RectF;
 constexpr UINT WM_APP_INSPECT_DONE = WM_APP + 10;
 constexpr UINT WM_APP_PROGRESS     = WM_APP + 11;
 constexpr UINT WM_APP_ACTION_DONE  = WM_APP + 12;
+constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 
-enum ControlId : int {
-    IDC_PATH_COMBO   = 1001,
-    IDC_BROWSE_BTN   = 1002,
-    IDC_RECHECK_BTN  = 1003,
-    IDC_REG_CHECK    = 1004,
-    IDC_LOG_EDIT     = 1005,
-    IDC_PRIMARY_BTN  = 1006,
-    IDC_REPAIR_BTN   = 1007,
-    IDC_UNINST_BTN   = 1008,
-    IDC_CLOSE_BTN    = 1009,
-    IDC_PARTS_BTN    = 1010,
-    IDC_LICENCES_BTN = 1011,
-};
-
-struct ThemeColors {
-    bool     dark = false;
-    COLORREF bg{};
-    COLORREF card{};
-    COLORREF cardBorder{};
-    COLORREF editBg{};
-    COLORREF text{};
-    COLORREF textMuted{};
-    COLORREF accent{};
-    COLORREF accentHover{};
-    COLORREF accentPress{};
-    COLORREF accentText{};
-    COLORREF btnBg{};
-    COLORREF btnHover{};
-    COLORREF btnPress{};
-    COLORREF btnBorder{};
-    COLORREF btnDisabledText{};
-    COLORREF okColor{};
-    COLORREF warnColor{};
-    COLORREF errColor{};
-    COLORREF progressTrack{};
-};
-
-ThemeColors MakeTheme(bool dark) {
-    ThemeColors t;
-    t.dark = dark;
-    if (dark) {
-        t.bg              = RGB(20, 22, 26);
-        t.card            = RGB(29, 32, 38);
-        t.cardBorder      = RGB(48, 53, 64);
-        t.editBg          = RGB(23, 25, 30);
-        t.text            = RGB(242, 244, 248);
-        t.textMuted       = RGB(155, 163, 176);
-        t.accent          = RGB(224, 42, 54);
-        t.accentHover     = RGB(240, 62, 74);
-        t.accentPress     = RGB(188, 30, 40);
-        t.accentText      = RGB(255, 255, 255);
-        t.btnBg           = RGB(39, 43, 52);
-        t.btnHover        = RGB(50, 56, 68);
-        t.btnPress        = RGB(32, 35, 43);
-        t.btnBorder       = RGB(66, 73, 88);
-        t.btnDisabledText = RGB(105, 112, 124);
-        t.okColor         = RGB(52, 211, 153);
-        t.warnColor       = RGB(251, 191, 36);
-        t.errColor        = RGB(248, 113, 113);
-        t.progressTrack   = RGB(42, 46, 56);
-    } else {
-        t.bg              = RGB(248, 249, 251);
-        t.card            = RGB(255, 255, 255);
-        t.cardBorder      = RGB(224, 228, 235);
-        t.editBg          = RGB(255, 255, 255);
-        t.text            = RGB(24, 26, 31);
-        t.textMuted       = RGB(92, 99, 112);
-        t.accent          = RGB(217, 30, 42);
-        t.accentHover     = RGB(192, 22, 33);
-        t.accentPress     = RGB(162, 16, 26);
-        t.accentText      = RGB(255, 255, 255);
-        t.btnBg           = RGB(255, 255, 255);
-        t.btnHover        = RGB(241, 243, 247);
-        t.btnPress        = RGB(229, 233, 240);
-        t.btnBorder       = RGB(205, 211, 222);
-        t.btnDisabledText = RGB(165, 171, 182);
-        t.okColor         = RGB(16, 130, 92);
-        t.warnColor       = RGB(178, 94, 9);
-        t.errColor        = RGB(196, 30, 42);
-        t.progressTrack   = RGB(226, 230, 238);
-    }
-    return t;
-}
-
-bool DetectSystemDarkMode() {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER,
-                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-                      0, KEY_READ, &hKey) != ERROR_SUCCESS) {
-        return false;
-    }
-    DWORD val = 1, cb = sizeof(val);
-    LONG rc = RegQueryValueExW(hKey, L"AppsUseLightTheme", nullptr, nullptr, reinterpret_cast<LPBYTE>(&val), &cb);
-    RegCloseKey(hKey);
-    return (rc == ERROR_SUCCESS && val == 0);
-}
-
-Gdiplus::Color ToGpColor(COLORREF c, BYTE alpha = 255) {
-    return Gdiplus::Color(alpha, GetRValue(c), GetGValue(c), GetBValue(c));
-}
-
-void AddRoundedRectPath(Gdiplus::GraphicsPath& path, float x, float y, float w, float h, float r) {
-    float d = r * 2.0f;
-    if (d > w) d = w;
-    if (d > h) d = h;
-    path.AddArc(x, y, d, d, 180.0f, 90.0f);
-    path.AddArc(x + w - d, y, d, d, 270.0f, 90.0f);
-    path.AddArc(x + w - d, y + h - d, d, d, 0.0f, 90.0f);
-    path.AddArc(x, y + h - d, d, d, 90.0f, 90.0f);
-    path.CloseFigure();
-}
-
-void ApplyDwmTheme(HWND hwnd, bool dark) {
-    BOOL useDark = dark ? TRUE : FALSE;
-    // Attribute 20 on Windows 10 20H1+ / Windows 11, fallback 19 on older Win10 1903-1909.
-    if (FAILED(DwmSetWindowAttribute(hwnd, 20, &useDark, sizeof(useDark)))) {
-        DwmSetWindowAttribute(hwnd, 19, &useDark, sizeof(useDark));
-    }
-    // Rounded window corners on Windows 11 (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2).
-    DWORD cornerPref = 2;
-    DwmSetWindowAttribute(hwnd, 33, &cornerPref, sizeof(cornerPref));
+HICON SetupIcon(HINSTANCE instance, int metric, UINT dpi) {
+    int size = GetSystemMetricsForDpi(metric, dpi);
+    return static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_SETUP), IMAGE_ICON, size, size, LR_SHARED));
 }
 
 std::wstring BrowseForFolder(HWND owner, const std::wstring& initialDir) {
@@ -203,299 +74,431 @@ std::wstring QuoteArg(const std::wstring& s) {
     return out;
 }
 
-// Painted captions have no HWND for accessibility clients to query.
-void NameControl(HWND control, const wchar_t* name) {
+// Give native edits names independent of their contents.
+void Describe(HWND control, MSAAPROPID property, const wchar_t* text) {
     IAccPropServices* props = nullptr;
     if (control && SUCCEEDED(CoCreateInstance(CLSID_AccPropServices, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&props)))) {
-        props->SetHwndPropStr(control, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, PROPID_ACC_NAME, name);
+        props->SetHwndPropStr(control, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, text);
         props->Release();
     }
 }
 
+
+enum class Page { Main, Parts, Folder, Licences, Review, Mods, Remove, Working, Result };
+enum Id {
+    Install = 100, Parts, Folder, Repair, Uninstall, Licences, Close, Details,
+    Defaults, Accept, Cancel, Browse, Check, KeepMaps, RemoveMaps, Back,
+    Path, Text, Location, FirstPart
+};
+constexpr int partCount = static_cast<int>(std::size(ub::parts::choices));
+constexpr int settings = FirstPart + partCount;
+constexpr const wchar_t* labels[] = {
+    L"FRAME RATE", L"PERFORMANCE", L"GRAPHICS", L"GLASS", L"INTERFACE", L"SOUND", L"UNINSTALL ENTRY"
+};
+constexpr const wchar_t* hints[] = {
+    L"Keeps game speed steady as the frame rate changes.",
+    L"Reduces CPU work and pauses during loading.",
+    L"Adds reflections, shadows and picture settings.",
+    L"Keeps broken glass on the ground for longer.",
+    L"Improves controller prompts, menus and text.",
+    L"Adds 3D headphone sound, surround sound and Windows spatial audio.",
+    L"Lists Unbound under Installed apps in Windows Settings, so you can uninstall it there."
+};
+static_assert(std::size(labels) == partCount + 1 && std::size(hints) == std::size(labels));
+
+struct Control {
+    int id;
+    HWND window;
+    RectF rect;
+    std::wstring label;
+    bool row() const { return id == Location || id >= FirstPart; }
+    bool edit() const { return id == Text || id == Path; }
+};
+
 struct InstallerWindow {
-    HWND hwnd = nullptr;
-    HINSTANCE hInst = nullptr;
+    HINSTANCE hInst{};
+    HWND hwnd{}, heading{}, status{}, pathEdit{}, reader{};
+    HFONT editFont{};
+    HBRUSH editBrush{};
+    art::Artwork assets;
     GuiLaunchOptions launchOpt;
-
-    UINT dpi = 96;
-    ThemeColors theme;
-    HBRUSH bgBrush = nullptr;
-    HBRUSH cardBrush = nullptr;
-    HBRUSH editBrush = nullptr;
-
-    HFONT fontTitle = nullptr;
-    HFONT fontSubtitle = nullptr;
-    HFONT fontSection = nullptr;
-    HFONT fontBody = nullptr;
-    HFONT fontBodyBold = nullptr;
-    HFONT fontMono = nullptr;
-
-    HWND hPathCombo = nullptr;
-    HWND hBrowseBtn = nullptr;
-    HWND hRecheckBtn = nullptr;
-    HWND hRegCheck = nullptr;
-    HWND hPartsBtn = nullptr;
-    HWND hLicencesBtn = nullptr;
-    std::optional<unsigned> selection;
-    HWND hLogEdit = nullptr;
-    HWND hPrimaryBtn = nullptr;
-    HWND hRepairBtn = nullptr;
-    HWND hUninstBtn = nullptr;
-    HWND hCloseBtn = nullptr;
-
-    int hoverBtnId = 0;
-
+    std::vector<Control> items;
     std::vector<DetectedGame> detected;
     GameInspection inspection;
-    bool inspectReady = false;
-    bool busy = false;
-    int progressPct = 0;
-    std::wstring progressLabel = L"Ready";
-    bool autoStartPending = false;
-
-    // Layout rectangles (in physical pixels) painted directly in WM_PAINT.
-    RECT rcHeader{};
-    RECT rcFolderCard{};
-    RECT rcStatusCard{};
-    RECT rcProgressBar{};
-    RECT rcLogCard{};
-
+    std::optional<unsigned> selection;
+    unsigned draft{};
+    bool registration{}, draftReg{}, inspectReady{}, busy{}, autoStartPending{};
+    bool contrast{}, details{}, failed{}, preview{}, layingOut{};
+    int width = 960, height = 600, active{}, pressed{}, progressPct{}, arrowDirection = 1;
+    Page page = Page::Main;
+    ActionKind action{};
+    std::wstring path, log, title, section, message, outcome, reading, stage;
     std::thread worker;
-    std::atomic<uint64_t> inspectGen{0};
-
-    int S(int px) const { return MulDiv(px, static_cast<int>(dpi), 96); }
+    std::atomic<unsigned> inspectGen{};
 
     ~InstallerWindow() {
         if (worker.joinable()) worker.join();
-        DestroyFonts();
-        DestroyBrushes();
+        if (editFont) DeleteObject(editFont);
+        if (editBrush) DeleteObject(editBrush);
     }
 
-    void DestroyBrushes() {
-        if (bgBrush)   { DeleteObject(bgBrush);   bgBrush = nullptr; }
-        if (cardBrush) { DeleteObject(cardBrush); cardBrush = nullptr; }
-        if (editBrush) { DeleteObject(editBrush); editBrush = nullptr; }
+    RECT Pixels(RectF r) const {
+        auto x = [&](float value) { return static_cast<LONG>(value * width / 960.f + .5f); };
+        auto y = [&](float value) { return static_cast<LONG>(value * height / 600.f + .5f); };
+        return {x(r.X), y(r.Y), x(r.GetRight()), y(r.GetBottom())};
     }
 
-    void DestroyFonts() {
-        auto del = [](HFONT& f) { if (f) { DeleteObject(f); f = nullptr; } };
-        del(fontTitle);
-        del(fontSubtitle);
-        del(fontSection);
-        del(fontBody);
-        del(fontBodyBold);
-        del(fontMono);
+    void Place(HWND child, RectF r) {
+        RECT p = Pixels(r);
+        SetWindowPos(child, nullptr, p.left, p.top, p.right-p.left, p.bottom-p.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_SHOWWINDOW);
+        if (child == pathEdit) InsetText(child);
     }
 
-    HFONT MakeFont(int pt, int weight, const wchar_t* face) const {
-        int h = -MulDiv(pt, static_cast<int>(dpi), 72);
-        return CreateFontW(h, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                           DEFAULT_PITCH | FF_DONTCARE, face);
+    void Refresh() {
+        InvalidateRect(hwnd, nullptr, FALSE);
+        for (const auto& item : items)
+            if (item.edit()) InvalidateRect(item.window, nullptr, FALSE);
     }
 
-    void RebuildFonts() {
-        DestroyFonts();
-        fontTitle    = MakeFont(16, FW_SEMIBOLD, L"Segoe UI");
-        fontSubtitle = MakeFont(9,  FW_NORMAL,   L"Segoe UI");
-        fontSection  = MakeFont(10, FW_SEMIBOLD, L"Segoe UI");
-        fontBody     = MakeFont(9,  FW_NORMAL,   L"Segoe UI");
-        fontBodyBold = MakeFont(9,  FW_SEMIBOLD, L"Segoe UI");
-        fontMono     = MakeFont(9,  FW_NORMAL,   L"Consolas");
-
-        auto setF = [](HWND c, HFONT f) { if (c && f) SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE); };
-        setF(hPathCombo, fontBody);
-        setF(hBrowseBtn, fontBody);
-        setF(hRecheckBtn, fontBody);
-        setF(hRegCheck, fontBody);
-        setF(hPartsBtn, fontBody);
-        setF(hLicencesBtn, fontBody);
-        setF(hLogEdit, fontMono);
-        setF(hPrimaryBtn, fontBodyBold);
-        setF(hRepairBtn, fontBody);
-        setF(hUninstBtn, fontBody);
-        setF(hCloseBtn, fontBody);
+    int InsetText(HWND edit) {
+        RECT rc{};
+        GetClientRect(edit, &rc);
+        int pad = MulDiv(height, 7, 600);
+        InflateRect(&rc, -pad, -pad);
+        HDC dc = GetDC(edit);
+        auto old = SelectObject(dc, editFont);
+        TEXTMETRICW metrics{};
+        GetTextMetricsW(dc, &metrics);
+        SelectObject(dc, old);
+        ReleaseDC(edit, dc);
+        int line = std::max(1L, metrics.tmHeight);
+        int rows = std::max(1L, (rc.bottom - rc.top) / line);
+        rc.bottom = rc.top + rows * line;
+        SendMessageW(edit, EM_SETRECTNP, 0, reinterpret_cast<LPARAM>(&rc));
+        return rows;
     }
 
-    void ApplyTheme(bool dark) {
-        theme = MakeTheme(dark);
-        DestroyBrushes();
-        bgBrush   = CreateSolidBrush(theme.bg);
-        cardBrush = CreateSolidBrush(theme.card);
-        editBrush = CreateSolidBrush(theme.editBg);
-
-        if (hwnd) ApplyDwmTheme(hwnd, dark);
-        const wchar_t* themeName = dark ? L"DarkMode_Explorer" : L"Explorer";
-        if (hPathCombo) SetWindowTheme(hPathCombo, dark ? L"DarkMode_CFD" : L"CFD", nullptr);
-        if (hLogEdit)   SetWindowTheme(hLogEdit, themeName, nullptr);
-        // Disable classic visual style on checkbox so WM_CTLCOLORSTATIC colors its text cleanly in dark mode.
-        if (hRegCheck)  SetWindowTheme(hRegCheck, dark ? L"" : L"Explorer", dark ? L"" : nullptr);
-
-        if (hwnd) {
-            InvalidateRect(hwnd, nullptr, TRUE);
-            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    void FitReader() {
+        int rows = InsetText(reader);
+        bool scroll = SendMessageW(reader, EM_GETLINECOUNT, 0, 0) > rows;
+        if (scroll != ((GetWindowLongW(reader, GWL_STYLE) & WS_VSCROLL) != 0)) {
+            ShowScrollBar(reader, SB_VERT, scroll);
+            InsetText(reader);
         }
+    }
+
+    Control* Find(int id) {
+        for (auto& item : items) if (item.id == id) return &item;
+        return nullptr;
+    }
+
+    std::wstring GetPath() const {
+        std::wstring value(GetWindowTextLengthW(pathEdit) + 1, L'\0');
+        value.resize(GetWindowTextW(pathEdit, value.data(), static_cast<int>(value.size())));
+        return value;
     }
 
     void AppendLog(const std::wstring& line) {
-        if (!hLogEdit) return;
-        int len = GetWindowTextLengthW(hLogEdit);
-        SendMessageW(hLogEdit, EM_SETSEL, len, len);
-        std::wstring text = (len > 0 ? L"\r\n" : L"") + line;
-        SendMessageW(hLogEdit, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(text.c_str()));
-        SendMessageW(hLogEdit, EM_SCROLLCARET, 0, 0);
-    }
-
-    void ClearLog() {
-        if (hLogEdit) SetWindowTextW(hLogEdit, L"");
-    }
-
-    std::wstring GetSelectedPath() const {
-        if (!hPathCombo) return {};
-        int len = GetWindowTextLengthW(hPathCombo);
-        if (len <= 0) return {};
-        std::wstring s(static_cast<size_t>(len), L'\0');
-        GetWindowTextW(hPathCombo, s.data(), len + 1);
-        return s;
-    }
-
-    void UpdateButtonStates() {
-        bool validExe = inspectReady && inspection.exeFound && inspection.exeVerified;
-        bool running  = inspectReady && inspection.gameRunning;
-        bool canInstall = !busy && validExe && !running;
-        bool canRepair  = !busy && validExe && !running && (inspection.unboundInstalled || inspection.interruptedInstall);
-        bool canUninst  = !busy && inspectReady && !running && (inspection.unboundInstalled || inspection.interruptedInstall);
-
-        std::wstring primaryText = L"Install";
-        if (inspectReady) {
-            if (inspection.interruptedInstall) primaryText = L"Resume Install";
-            else if (inspection.unboundInstalled) primaryText = L"Update";
+        if (!log.empty()) log += L"\r\n";
+        log += line;
+        if (page == Page::Working && details) {
+            int end = GetWindowTextLengthW(reader);
+            SendMessageW(reader, EM_SETSEL, end, end);
+            SendMessageW(reader, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>((L"\r\n" + line).c_str()));
+            FitReader();
+            SendMessageW(reader, EM_SCROLLCARET, 0, 0);
         }
-        if (inspectReady && inspection.needsAdmin && (canInstall || canRepair || canUninst)) {
-            primaryText = L"\u26E8 " + primaryText; // Shield glyph cue for UAC
-        }
-        SetWindowTextW(hPrimaryBtn, primaryText.c_str());
-
-        EnableWindow(hPathCombo, !busy);
-        EnableWindow(hBrowseBtn, !busy);
-        EnableWindow(hRecheckBtn, !busy);
-        EnableWindow(hRegCheck, !busy);
-        EnableWindow(hPartsBtn, !busy && inspectReady);
-        auto chosen = selection.value_or(inspection.parts);
-        std::wstring label = chosen == ub::parts::Players ? L"What to install (all)..." :
-            L"What to install (" + std::to_wstring(std::popcount(chosen)) + L" of 5)...";
-        SetWindowTextW(hPartsBtn, label.c_str());
-        EnableWindow(hPrimaryBtn, canInstall);
-        EnableWindow(hRepairBtn, canRepair);
-        EnableWindow(hUninstBtn, canUninst);
-        EnableWindow(hCloseBtn, !busy);
-
-        InvalidateRect(hwnd, nullptr, FALSE);
     }
 
-    void StartInspection(const std::wstring& path, bool keepLog = false) {
+    void StartInspection(const std::wstring& dir, bool keepPage = false) {
         if (busy) return;
-        if (!keepLog) ClearLog();
+        if (dir != path) selection.reset();
+        path = dir;
         inspectReady = false;
-        uint64_t gen = ++inspectGen;
-        progressLabel = L"Checking MirrorsEdge.exe checksum...";
-        UpdateButtonStates();
-
+        unsigned generation = ++inspectGen;
+        if (!keepPage || page == Page::Main) Show(Page::Main, Folder);
+        if (preview) return;
         if (worker.joinable()) worker.join();
-        worker = std::thread([this, path, gen]() {
-            auto* res = new GameInspection(InspectGameFolder(path));
-            if (inspectGen.load() == gen && IsWindow(hwnd)) {
-                PostMessageW(hwnd, WM_APP_INSPECT_DONE, static_cast<WPARAM>(gen), reinterpret_cast<LPARAM>(res));
-            } else {
-                delete res;
-            }
+        worker = std::thread([this, dir, generation] {
+            auto result = std::make_unique<GameInspection>(InspectGameFolder(dir));
+            if (inspectGen == generation && PostMessageW(hwnd, WM_APP_INSPECT_DONE, generation,
+                                                        reinterpret_cast<LPARAM>(result.get()))) result.release();
         });
     }
 
-    static INT_PTR CALLBACK LicencesDialog(HWND dialog, UINT msg, WPARAM wp, LPARAM) {
-        if (msg == WM_INITDIALOG) {
-            std::span<const uint8_t> bytes;
-            if (!LoadEmbeddedResource(IDR_PAYLOAD_LICENCES, bytes) || bytes.empty()) {
-                EndDialog(dialog, -1);
-                return TRUE;
-            }
-            const auto source = Utf8ToWide({reinterpret_cast<const char*>(bytes.data()), bytes.size()});
-            std::wstring text;
-            for (auto c : source) {
-                if (c == L'\n' && !text.empty() && text.back() != L'\r') text += L'\r';
-                text += c;
-            }
-            const auto edit = GetDlgItem(dialog, IDC_LICENCE_TEXT);
-            NameControl(edit, L"Licences and credits");
-            if (!SetWindowTextW(edit, text.c_str())) {
-                EndDialog(dialog, -1);
-                return TRUE;
-            }
-            SetFocus(edit);
-            SendMessageW(edit, EM_SETSEL, 0, 0);
-            return FALSE;
-        }
-        if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
-            EndDialog(dialog, LOWORD(wp));
-            return TRUE;
-        }
-        return FALSE;
+    std::wstring Primary() const {
+        if (inspection.interruptedInstall) return L"RESUME INSTALL";
+        return inspection.unboundInstalled ? L"UPDATE" : L"INSTALL";
     }
 
-    static INT_PTR CALLBACK PartsDialog(HWND dialog, UINT msg, WPARAM wp, LPARAM lp) {
-        auto self = reinterpret_cast<InstallerWindow*>(GetWindowLongPtrW(dialog, DWLP_USER));
-        if (msg == WM_INITDIALOG) {
-            self = reinterpret_cast<InstallerWindow*>(lp);
-            SetWindowLongPtrW(dialog, DWLP_USER, lp);
-        }
-        if (!self) return FALSE;
-        constexpr int n = static_cast<int>(std::size(ub::parts::choices));
-        if (msg == WM_INITDIALOG || msg == WM_SETTINGCHANGE) {
-            bool dark = self->theme.dark;
-            ApplyDwmTheme(dialog, dark);
-            for (int i = 0; i < n; ++i)
-                SetWindowTheme(GetDlgItem(dialog, IDC_PART_FIRST + i), dark ? L"" : L"Explorer", dark ? L"" : nullptr);
-            for (int id : {IDC_EVERYTHING, IDOK, IDCANCEL})
-                SetWindowTheme(GetDlgItem(dialog, id), dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-        }
-        if (msg == WM_CTLCOLORDLG) return reinterpret_cast<INT_PTR>(self->bgBrush);
-        if (msg == WM_CTLCOLORSTATIC || msg == WM_CTLCOLORBTN) {
-            auto dc = reinterpret_cast<HDC>(wp);
-            SetTextColor(dc, self->theme.text);
-            SetBkColor(dc, self->theme.bg);
-            return reinterpret_cast<INT_PTR>(self->bgBrush);
-        }
-        if (msg == WM_INITDIALOG || (msg == WM_COMMAND && LOWORD(wp) == IDC_EVERYTHING)) {
-            unsigned mask = msg == WM_INITDIALOG ? self->selection.value_or(self->inspection.parts) : ub::parts::Players;
-            for (int i = 0; i < n; ++i)
-                CheckDlgButton(dialog, IDC_PART_FIRST + i, (mask & ub::parts::choices[i].bit) ? BST_CHECKED : BST_UNCHECKED);
-            return TRUE;
-        }
-        if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
-            if (LOWORD(wp) == IDOK) {
-                unsigned mask = 0;
-                for (int i = 0; i < n; ++i)
-                    if (IsDlgButtonChecked(dialog, IDC_PART_FIRST + i) == BST_CHECKED) mask |= ub::parts::choices[i].bit;
-                self->selection = mask;
-                self->AppendLog(L"Selection for Install or Update: " + PartsList(mask) + L". Repair keeps the current parts.");
-                self->UpdateButtonStates();
-            }
-            EndDialog(dialog, LOWORD(wp));
-            return TRUE;
-        }
-        return FALSE;
+    std::wstring Summary() const {
+        const auto& info = inspection;
+        if (!inspectReady) return L"Checking the game files.";
+        if (info.gameRunning) return L"Mirror's Edge is running. Close it to continue.";
+        if (!info.exeFound) return path.empty() ?
+            L"Setup couldn't find Mirror's Edge. Choose your game folder." :
+            L"Setup couldn't find MirrorsEdge.exe in this folder. Choose another game folder.";
+        if (!info.exeVerified) return info.exeSha256.empty() ?
+            L"Setup couldn't read MirrorsEdge.exe. Check the game folder." :
+            L"This version of Mirror's Edge isn't supported. Install and repair require version 1.0.1.0 on Steam.";
+        if (info.interruptedInstall)
+            return L"Installation was interrupted.\nResume, repair or uninstall Unbound.";
+        std::wstring first = info.unboundInstalled ? L"Unbound" +
+            (info.installedVersion.empty() ? std::wstring() : L" " + info.installedVersion) + L" is installed." :
+            L"Mirror's Edge 1.0.1.0 found.";
+        if (!info.modNotes.empty()) return first + L"\nReview the other mods before continuing.";
+        if (info.needsAdmin) return first + L"\nYou need administrator permission to change this folder.";
+        if (info.unboundInstalled) return first + (launchOpt.resetIni ?
+            L"\nUpdating resets your settings." : L"\nUpdating keeps your settings.");
+        unsigned count = std::popcount(selection.value_or(info.parts) & ub::parts::Players);
+        if (count == partCount) return first + L"\nSetup will install all six parts.";
+        if (!count) return first + L"\nSetup will install only the core files.";
+        return first + L"\nSetup will install " + std::to_wstring(count) + L" of 6 parts.";
     }
 
-    bool RelaunchElevated(ActionKind action) {
+    std::wstring Report() const {
+        const auto& info = inspection;
+        std::wstring text = path.empty() ? L"No Steam, GOG or EA installation found." : path + L"\r\n" + info.exeStatusText;
+        if (info.exeVerified) {
+            text += L"\r\nParts for Install or Update: " + PartsList(selection.value_or(info.parts)) + L".";
+            text += L"\r\nRepair keeps the current parts.";
+        }
+        if (info.unboundInstalled) {
+            text += L"\r\nUnbound " + info.installedVersion + L" is installed.";
+            text += launchOpt.resetIni ? L" Updating resets unbound.ini." : L" Updating keeps your unbound.ini settings.";
+        }
+        if (info.interruptedInstall) text += L"\r\nInstallation was interrupted. Resume, repair or uninstall.";
+        if (info.gameRunning) text += L"\r\nClose the game, then choose Check Again.";
+        if (info.needsAdmin) text += L"\r\nAdministrator permission is needed to write to this folder.";
+        for (const auto& note : info.modNotes) text += L"\r\n\r\n" + note;
+        return text;
+    }
+
+    void UpdateStatus() {
+        if (page == Page::Parts) {
+            if (active >= FirstPart) message = hints[active - FirstPart];
+            else message = L"All six parts are recommended. Repair keeps the current parts.";
+        } else if (page == Page::Working) {
+            bool remove = action == ActionKind::Uninstall;
+            stage = progressPct < 15 ? L"Checking game files" :
+                remove ? (progressPct < 70 ? L"Removing Unbound" : L"Restoring backups") :
+                progressPct < 25 ? L"Checking installed parts" :
+                progressPct < 40 ? L"Backing up files" :
+                progressPct < 90 ? L"Installing files" : L"Finishing installation";
+            message = stage + L" " + std::to_wstring(progressPct) + L"%";
+            CharUpperBuffW(stage.data(), static_cast<DWORD>(stage.size()));
+        }
+        SetWindowTextW(status, message.c_str());
+        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, status, OBJID_CLIENT, CHILDID_SELF);
+    }
+
+    void Focus(int id) {
+        auto item = Find(id);
+        if (!item) return;
+        active = id;
+        if (!preview && GetActiveWindow() == hwnd && GetFocus() != item->window)
+            SetFocus(item->window);
+        UpdateStatus();
+        Refresh();
+    }
+
+    void Move(int direction) {
+        int count = static_cast<int>(items.size());
+        for (int i = 0; i < count; ++i)
+            if (items[i].id == active) {
+                Focus(items[(i + count + direction) % count].id);
+                break;
+            }
+    }
+
+    bool Enabled(int id) const {
+        return id == settings ? draftReg : (draft & ub::parts::choices[id - FirstPart].bit) != 0;
+    }
+
+    std::wstring FolderValue() const {
+        auto value = GetPath();
+        for (size_t i = 0; i < detected.size(); ++i) {
+            const auto& game = detected[i];
+            if (game.rootDir != value) continue;
+            auto source = game.source;
+            CharUpperBuffW(source.data(), static_cast<DWORD>(source.size()));
+            if (source != L"STEAM" && source != L"EA" && source != L"GOG") source = L"FOLDER";
+            if (detected.size() > 1) source += L" " + std::to_wstring(i+1) + L" / " + std::to_wstring(detected.size());
+            return source;
+        }
+        return value.empty() ? L"NONE" : L"CUSTOM";
+    }
+
+    void AnnounceValue(Control& item) {
+        auto value = item.id == Location ? FolderValue() : Enabled(item.id) ? L"ON" : L"OFF";
+        SetWindowTextW(item.window, (item.label + L", " + value).c_str());
+        Describe(item.window, PROPID_ACC_VALUE, value.c_str());
+        Describe(item.window, PROPID_ACC_DESCRIPTION, item.id == Location ?
+                 L"Choose a folder with the left and right arrows." : hints[item.id - FirstPart]);
+        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, item.window, OBJID_CLIENT, CHILDID_SELF);
+        NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, item.window, OBJID_CLIENT, CHILDID_SELF);
+    }
+
+    void Adjust(int id, int direction) {
+        if (id == Location) {
+            auto value = GetPath();
+            int n = static_cast<int>(detected.size());
+            if (!n) { Focus(Path); return; }
+            int current = direction > 0 ? -1 : 0;
+            for (int i = 0; i < n; ++i) if (detected[i].rootDir == value) current = i;
+            SetWindowTextW(pathEdit, detected[(current + direction + n) % n].rootDir.c_str());
+        } else if (id == settings) draftReg = !draftReg;
+        else draft ^= ub::parts::choices[id - FirstPart].bit;
+        AnnounceValue(*Find(id));
+        Refresh();
+    }
+
+    void Add(int id, std::wstring label, RectF r) {
+        HWND child = GetDlgItem(hwnd, id);
+        if (!child) {
+            child = CreateWindowExW(WS_EX_TRANSPARENT, L"BUTTON", nullptr, WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+                                    0, 0, 1, 1, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst, nullptr);
+            SetWindowSubclass(child, ButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
+        }
+        items.push_back({id, child, r, std::move(label)});
+        auto& item = items.back();
+        if (item.row()) AnnounceValue(item);
+        else if (!item.edit()) SetWindowTextW(child, item.label.c_str());
+        Place(child, r);
+    }
+
+    void Buttons(std::initializer_list<std::pair<int, std::wstring>> buttons) {
+        float x = 833;
+        std::vector<Control> row;
+        for (auto it = buttons.end(); it != buttons.begin();) {
+            const auto& [id, label] = *--it;
+            float w = std::max(52.f, 18.f + 12.4f * static_cast<float>(label.size()));
+            x -= w;
+            row.push_back({id, nullptr, {x, 471, w, 28}, label});
+            x -= 20;
+        }
+        for (auto it = row.rbegin(); it != row.rend(); ++it) Add(it->id, it->label, it->rect);
+    }
+
+    void Read(const std::wstring& content, const wchar_t* name, RectF r, bool bottom = false) {
+        Add(Text, L"", r);
+        Describe(reader, PROPID_ACC_NAME, name);
+        SetWindowTextW(reader, content.c_str());
+        FitReader();
+        int caret = bottom ? GetWindowTextLengthW(reader) : 0;
+        SendMessageW(reader, EM_SETSEL, caret, caret);
+        SendMessageW(reader, EM_SCROLLCARET, 0, 0);
+    }
+
+    void Menu() {
+        section = L"MIRROR'S EDGE";
+        title = L"UNBOUND";
+        message = Summary();
+        auto entry = [&](Id id, const std::wstring& name) {
+            Add(id, name, {289, 250 + 37.f * items.size(), 321, 37});
+        };
+        bool canChange = inspectReady && !inspection.gameRunning;
+        bool installed = inspection.unboundInstalled || inspection.interruptedInstall;
+        if (inspectReady && inspection.gameRunning) entry(Check, L"CHECK AGAIN");
+        if (canChange && inspection.exeVerified) entry(Install, Primary());
+        if (inspectReady && inspection.exeVerified) entry(Parts, L"WHAT TO INSTALL");
+        entry(Folder, L"GAME FOLDER");
+        if (canChange && installed && inspection.exeVerified) entry(Repair, L"REPAIR");
+        if (canChange && installed) entry(Uninstall, L"UNINSTALL");
+        entry(Licences, L"LICENCES");
+        entry(Close, L"CLOSE");
+        if (inspectReady) Add(Details, L"DETAILS", {801,532,95,27});
+    }
+
+    void Show(Page next, int focus = 0) {
+        layingOut = true;
+        for (auto& item : items) ShowWindow(item.window, SW_HIDE);
+        items.clear();
+        page = next;
+        section = L"UNBOUND";
+        message.clear();
+        pressed = 0;
+        switch (page) {
+        case Page::Main:
+            Menu();
+            break;
+        case Page::Parts:
+            section = L"OPTIONS";
+            title = L"WHAT TO INSTALL";
+            for (int i = 0; i <= partCount; ++i)
+                Add(FirstPart + i, labels[i], {120, 139.f + i * 32.f, 426, 32});
+            Buttons({{Defaults,L"DEFAULTS"}, {Accept,L"OK"}, {Cancel,L"CANCEL"}});
+            break;
+        case Page::Folder:
+            section = L"OPTIONS";
+            title = L"GAME FOLDER";
+            message = L"Choose the Mirror's Edge folder or its Binaries folder.";
+            Add(Location, L"INSTALLATION", {120,139,426,32});
+            Add(Path, L"", {122,216,714,90});
+            Buttons({{Browse,L"BROWSE"}, {Check,L"CHECK AGAIN"}, {Cancel,L"CANCEL"}});
+            break;
+        case Page::Licences:
+            title = L"LICENCES";
+            Read(reading, L"Licences and credits", {122,143,714,299});
+            Buttons({{Back,L"BACK"}});
+            break;
+        case Page::Review:
+            title = !inspection.exeVerified && !inspection.exeSha256.empty() ? L"UNSUPPORTED VERSION" : L"GAME FILES";
+            Read(Report(), L"Game file checks", {122,143,714,299});
+            Buttons({{Folder,L"GAME FOLDER"}, {Back,L"BACK"}});
+            break;
+        case Page::Mods:
+            title = L"OTHER MODS";
+            message = L"Continue with these changes or cancel to keep your current setup.";
+            Read(reading, L"Other mods in Binaries", {122,192,714,250});
+            Buttons({{Accept,L"CONTINUE"}, {Cancel,L"CANCEL"}});
+            break;
+        case Page::Remove:
+            title = L"UNINSTALL";
+            message = L"Remove Unbound and the prepared maps?\n\n"
+                      L"The maps in %LOCALAPPDATA%\\Unbound\\city take up about 4.4 GB for a full set. "
+                      L"All buildings can prepare them again.\n\n"
+                      L"Setup leaves any folder you chose with CityFolder in unbound.ini untouched.";
+            Buttons({{RemoveMaps,L"REMOVE ALL"}, {KeepMaps,L"KEEP MAPS"}, {Cancel,L"CANCEL"}});
+            break;
+        case Page::Working:
+            title = action == ActionKind::Uninstall ? L"UNINSTALLING" :
+                    action == ActionKind::Repair ? L"REPAIRING" :
+                    inspection.unboundInstalled ? L"UPDATING" : L"INSTALLING";
+            if (details) Read(log, L"Installation log", {122,248,714,191}, true);
+            Buttons({{Details,details ? L"HIDE DETAILS" : L"DETAILS"}});
+            break;
+        case Page::Result:
+            title = failed ? L"FAILED" : L"DONE";
+            message = outcome;
+            if (details) Read(log, L"Installation log", {122,225,714,214}, true);
+            Buttons({{Details,details ? L"HIDE DETAILS" : L"DETAILS"}, {Back,L"BACK"}, {Close,L"CLOSE"}});
+            break;
+        }
+        SetWindowTextW(heading, (section + L" " + title).c_str());
+        PlaceLabels();
+        layingOut = false;
+        Focus(Find(focus) ? focus : items.front().id);
+    }
+
+    void PlaceLabels() {
+        Place(heading, page == Page::Main ? RectF(307,108,295,90) : RectF(112,38,710,80));
+        Place(status, page == Page::Main ? RectF(638,122,292,150) :
+                      page == Page::Parts || page == Page::Folder ? RectF(561,138,277,75) :
+                      RectF(122,144,716,page == Page::Result ? 76.f : 44.f));
+    }
+
+    bool RelaunchElevated(ActionKind requested) {
         std::wstring self = GetSelfExePath();
         std::wstring dir = inspection.gameRoot;
         std::wstring params = L"/elevated-run /dir " + QuoteArg(dir);
-        if (action == ActionKind::Repair) params += L" /repair";
-        else if (action == ActionKind::Uninstall) params += L" /uninstall";
+        if (requested == ActionKind::Repair) params += L" /repair";
+        else if (requested == ActionKind::Uninstall) params += L" /uninstall";
         else params += L" /install";
-        if (selection && action == ActionKind::Install) params += L" /parts " + PartsList(*selection);
+        if (selection && requested == ActionKind::Install) params += L" /parts " + PartsList(*selection);
         if (launchOpt.resetIni) params += L" /reset-ini";
-        if (SendMessageW(hRegCheck, BM_GETCHECK, 0, 0) == BST_CHECKED) {
+        if (registration) {
             params += L" /register-uninstall";
         }
 
@@ -522,658 +525,457 @@ struct InstallerWindow {
         return true;
     }
 
-    void StartAction(ActionKind action) {
-        if (busy || !inspectReady) return;
-        std::wstring dir = GetSelectedPath();
-        if (dir.empty()) {
-            AppendLog(L"Please select a Mirror's Edge folder first.");
-            return;
-        }
 
-        if (!PathEqualsInsensitive(ResolveGameRoot(dir), inspection.gameRoot)) {
-            StartInspection(dir);
+    void StartAction(ActionKind requested, int answer = 0) {
+        if (busy || !inspectReady || preview) return;
+        action = requested;
+        if (path.empty() || !PathEqualsInsensitive(ResolveGameRoot(path), inspection.gameRoot) ||
+            inspection.gameRunning || IsGameProcessRunning(inspection.exePath)) {
+            StartInspection(path);
             return;
         }
-        // Re-check running game quickly before starting.
-        if (inspection.gameRunning || IsGameProcessRunning(inspection.exePath)) {
-            AppendLog(L"Mirror's Edge is currently running. Please close the game first, then click Recheck.");
-            StartInspection(dir);
+        if (action != ActionKind::Uninstall && !inspection.exeVerified) {
+            Show(Page::Review, Back);
             return;
         }
-
-        // Elevate on demand ONLY when the selected folder requires administrator rights.
         if (inspection.needsAdmin && !IsProcessElevated()) {
-            AppendLog(L"This folder requires administrator rights. Requesting elevation...");
-            RelaunchElevated(action);
+            log = L"This folder requires administrator permission.";
+            if (!RelaunchElevated(action)) {
+                failed = details = true;
+                outcome = L"Setup couldn't restart with administrator permission.";
+                Show(Page::Result, Back);
+            }
+            return;
+        }
+        if (!answer && action == ActionKind::Uninstall) {
+            Show(Page::Remove, Cancel);
+            return;
+        }
+        if (!answer && !inspection.modNotes.empty()) {
+            reading.clear();
+            for (const auto& note : inspection.modNotes) reading += note + L"\r\n\r\n";
+            Show(Page::Mods, Cancel);
             return;
         }
 
         ActionOptions opt;
-        if (action == ActionKind::Uninstall) {
-            int answer = MessageBoxW(hwnd,
-                L"Also remove prepared maps from %LOCALAPPDATA%\\Unbound\\city?\n\n"
-                L"This frees about 4.4 GB for a full set. All buildings can prepare them again. "
-                L"A folder of your own from CityFolder in unbound.ini is not touched.",
-                L"Remove prepared maps?", MB_ICONQUESTION | MB_YESNOCANCEL | MB_DEFBUTTON2);
-            if (answer != IDYES && answer != IDNO) return;
-            opt.removeCityCache = answer == IDYES;
-        } else {
-            opt.reviewedMods = inspection.modNotes;
-            if (!inspection.modNotes.empty()) {
-                std::wstring message;
-                for (const auto& note : inspection.modNotes) message += note + L"\n\n";
-                message += L"Press OK to continue or Cancel to keep your current setup.";
-                if (MessageBoxW(hwnd, message.c_str(), L"Other mods in Binaries", MB_ICONINFORMATION | MB_OKCANCEL | MB_DEFBUTTON2) != IDOK)
-                    return;
-            }
-        }
-        busy = true;
-        progressPct = 0;
-        progressLabel = (action == ActionKind::Uninstall) ? L"Uninstalling..." :
-                        (action == ActionKind::Repair)    ? L"Repairing..." : L"Installing...";
-        ClearLog();
-        UpdateButtonStates();
-
-        opt.gameDir           = inspection.gameRoot;
+        opt.action = action;
+        opt.gameDir = inspection.gameRoot;
+        opt.registerUninstall = registration;
+        opt.resetIni = launchOpt.resetIni;
         if (action == ActionKind::Install) opt.parts = selection;
-        opt.action            = action;
-        opt.registerUninstall = (SendMessageW(hRegCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        opt.resetIni          = launchOpt.resetIni;
-
+        if (action == ActionKind::Uninstall) opt.removeCityCache = answer == RemoveMaps;
+        else opt.reviewedMods = inspection.modNotes;
+        busy = true;
+        details = false;
+        progressPct = 0;
+        log.clear();
+        Show(Page::Working, Details);
         if (worker.joinable()) worker.join();
-        worker = std::thread([this, opt]() {
-            ActionResult* res = new ActionResult(ExecuteAction(opt, [this](int pct, const std::wstring& msg) {
-                if (IsWindow(hwnd)) {
-                    auto* copy = new std::wstring(msg);
-                    PostMessageW(hwnd, WM_APP_PROGRESS, static_cast<WPARAM>(pct), reinterpret_cast<LPARAM>(copy));
-                }
+        worker = std::thread([this, opt] {
+            auto result = std::make_unique<ActionResult>(ExecuteAction(opt, [this](int pct, const std::wstring& line) {
+                auto copy = std::make_unique<std::wstring>(line);
+                if (PostMessageW(hwnd, WM_APP_PROGRESS, pct, reinterpret_cast<LPARAM>(copy.get()))) copy.release();
             }));
-            if (IsWindow(hwnd)) {
-                PostMessageW(hwnd, WM_APP_ACTION_DONE, 0, reinterpret_cast<LPARAM>(res));
-            } else {
-                delete res;
-            }
+            if (PostMessageW(hwnd, WM_APP_ACTION_DONE, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
         });
     }
 
-    void Layout() {
-        RECT rc{};
-        GetClientRect(hwnd, &rc);
-        int W = rc.right - rc.left;
-        int H = rc.bottom - rc.top;
-        const bool compact = H < S(490);
-        int pad = S(compact ? 10 : 20);
-        int gap = S(compact ? 6 : 12);
-
-        // Header
-        rcHeader = {0, 0, W, S(68)};
-        MoveWindow(hLicencesBtn, W - S(222), S(18), S(88), S(30), TRUE);
-
-        // Folder card
-        int y = rcHeader.bottom + gap;
-        int folderCardH = S(78);
-        rcFolderCard = {pad, y, W - pad, y + folderCardH};
-
-        int innerX = rcFolderCard.left + S(14);
-        int innerR = rcFolderCard.right - S(14);
-        int btnH = S(30);
-        int browseW = S(88);
-        int recheckW = S(82);
-        int comboY = rcFolderCard.top + S(34);
-        int comboW = std::max(S(160), (innerR - innerX) - browseW - recheckW - S(16));
-
-        MoveWindow(hPathCombo, innerX, comboY, comboW, S(220), TRUE);
-        MoveWindow(hBrowseBtn, innerX + comboW + S(8), comboY, browseW, btnH, TRUE);
-        MoveWindow(hRecheckBtn, innerX + comboW + S(8) + browseW + S(8), comboY, recheckW, btnH, TRUE);
-
-        // Status card
-        y = rcFolderCard.bottom + gap;
-        int statusCardH = S(compact ? 112 : 132);
-        rcStatusCard = {pad, y, W - pad, y + statusCardH};
-
-        // Options row (checkbox)
-        y = rcStatusCard.bottom + S(10);
-        int partsW = S(172);
-        MoveWindow(hPartsBtn, pad, y, partsW, btnH, TRUE);
-        MoveWindow(hRegCheck, pad + partsW + gap, y, W - pad * 2 - partsW - gap, btnH, TRUE);
-
-        // Progress bar
-        y += btnH + gap;
-        rcProgressBar = {pad, y, W - pad, y + S(8)};
-
-        // Footer buttons at bottom
-        int footerBtnH = S(34);
-        int footerY = H - pad - footerBtnH;
-        int closeW = S(92);
-        int uninstW = S(104);
-        int repairW = S(94);
-        int primaryW = S(140);
-
-        MoveWindow(hPrimaryBtn, pad, footerY, primaryW, footerBtnH, TRUE);
-        MoveWindow(hRepairBtn,  pad + primaryW + S(10), footerY, repairW, footerBtnH, TRUE);
-        MoveWindow(hUninstBtn,  pad + primaryW + S(10) + repairW + S(10), footerY, uninstW, footerBtnH, TRUE);
-        MoveWindow(hCloseBtn,   W - pad - closeW, footerY, closeW, footerBtnH, TRUE);
-
-        // Activity log card fills remaining space between progress bar and footer
-        int logTop = rcProgressBar.bottom + gap;
-        int logBottom = footerY - gap;
-        rcLogCard = {pad, logTop, W - pad, logBottom};
-        MoveWindow(hLogEdit, rcLogCard.left + S(8), rcLogCard.top + S(8),
-                   (rcLogCard.right - rcLogCard.left) - S(16),
-                   (rcLogCard.bottom - rcLogCard.top) - S(16), TRUE);
+    void Finish(const ActionResult& result) {
+        busy = false;
+        failed = result.exitCode != kExitOk;
+        bool warnings = !result.warnings.empty();
+        details = details || failed || warnings;
+        outcome = failed ? L"Setup couldn't finish." :
+            warnings ? L"Setup finished with warnings." :
+            action == ActionKind::Uninstall ? L"Unbound has been uninstalled." :
+            action == ActionKind::Repair ? L"Unbound has been repaired." :
+            inspection.unboundInstalled ? (launchOpt.resetIni ? L"Unbound was updated and your settings were reset." :
+                                            L"Unbound was updated and your settings were kept.") :
+            L"Unbound has been installed.";
+        if (!failed && action != ActionKind::Uninstall)
+            outcome += L"\n\nStart the game through Steam, then open Options \u2192 UNBOUND.";
+        if (!result.summary.empty() && log.find(result.summary) == std::wstring::npos) AppendLog(result.summary);
+        selection.reset();
+        Show(Page::Result, Close);
     }
 
-    void DrawOwnerButton(const DRAWITEMSTRUCT* dis) {
-        HDC hdc = dis->hDC;
-        RECT rc = dis->rcItem;
-        int w = rc.right - rc.left;
-        int h = rc.bottom - rc.top;
-        bool isPrimary = (dis->CtlID == IDC_PRIMARY_BTN);
-        bool disabled  = (dis->itemState & ODS_DISABLED) != 0;
-        bool pressed   = (dis->itemState & ODS_SELECTED) != 0;
-        bool focused   = (dis->itemState & ODS_FOCUS) != 0;
-        bool hovered   = (hoverBtnId == static_cast<int>(dis->CtlID)) && !disabled;
-
-        COLORREF bgParent = (dis->CtlID == IDC_BROWSE_BTN || dis->CtlID == IDC_RECHECK_BTN) ? theme.card : theme.bg;
-        COLORREF fill, border, textCol;
-        if (isPrimary) {
-            if (disabled) {
-                fill = theme.btnBg;
-                border = theme.cardBorder;
-                textCol = theme.btnDisabledText;
-            } else {
-                fill = pressed ? theme.accentPress : (hovered ? theme.accentHover : theme.accent);
-                border = fill;
-                textCol = theme.accentText;
+    void OpenLicences() {
+        std::span<const uint8_t> data;
+        reading.clear();
+        if (LoadEmbeddedResource(IDR_PAYLOAD_LICENCES, data)) {
+            auto source = Utf8ToWide({reinterpret_cast<const char*>(data.data()), data.size()});
+            for (auto c : source) {
+                if (c == L'\n' && !reading.empty() && reading.back() != L'\r') reading += L'\r';
+                reading += c;
             }
-        } else {
-            fill = disabled ? theme.card : (pressed ? theme.btnPress : (hovered ? theme.btnHover : theme.btnBg));
-            border = disabled ? theme.cardBorder : (focused ? theme.accent : theme.btnBorder);
-            textCol = disabled ? theme.btnDisabledText : theme.text;
         }
-
-        // Double-buffer button paint to eliminate flicker.
-        HDC mem = CreateCompatibleDC(hdc);
-        HBITMAP bmp = CreateCompatibleBitmap(hdc, w, h);
-        HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(mem, bmp));
-
-        HBRUSH pbr = CreateSolidBrush(bgParent);
-        RECT full{0, 0, w, h};
-        FillRect(mem, &full, pbr);
-        DeleteObject(pbr);
-
-        {
-            Gdiplus::Graphics g(mem);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            Gdiplus::GraphicsPath path;
-            float r = static_cast<float>(S(6));
-            AddRoundedRectPath(path, 0.5f, 0.5f, static_cast<float>(w - 1), static_cast<float>(h - 1), r);
-            Gdiplus::SolidBrush sb(ToGpColor(fill));
-            g.FillPath(&sb, &path);
-            Gdiplus::Pen pen(ToGpColor(border), 1.0f);
-            g.DrawPath(&pen, &path);
-        }
-
-        wchar_t text[128]{};
-        GetWindowTextW(dis->hwndItem, text, static_cast<int>(std::size(text)));
-        SetBkMode(mem, TRANSPARENT);
-        SetTextColor(mem, textCol);
-        HFONT oldF = static_cast<HFONT>(SelectObject(mem, isPrimary ? fontBodyBold : fontBody));
-        DrawTextW(mem, text, -1, &full, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        if (focused) {
-            RECT focus = full;
-            InflateRect(&focus, -S(4), -S(4));
-            DrawFocusRect(mem, &focus);
-        }
-        SelectObject(mem, oldF);
-
-        BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, oldBmp);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        if (reading.empty()) reading = L"Setup couldn't open the included licences.";
+        Show(Page::Licences);
     }
 
-    void Paint(HDC hdc) {
+    void Activate(int id, int direction = 1) {
+        auto item = Find(id);
+        if (!item) return;
+        if (!inspectReady) autoStartPending = false;
+        if (item->row()) {
+            Adjust(id, direction);
+            return;
+        }
+        switch (id) {
+        case Install: StartAction(ActionKind::Install); break;
+        case Repair: StartAction(ActionKind::Repair); break;
+        case Uninstall: StartAction(ActionKind::Uninstall); break;
+        case Parts:
+            draft = selection.value_or(inspection.parts);
+            draftReg = registration;
+            Show(Page::Parts);
+            break;
+        case Defaults:
+            draft = ub::parts::Players;
+            draftReg = false;
+            for (auto& control : items) if (control.row()) AnnounceValue(control);
+            Focus(FirstPart);
+            break;
+        case Accept:
+            if (page == Page::Parts) {
+                selection = draft;
+                registration = draftReg;
+                Show(Page::Main, Parts);
+            } else StartAction(action, id);
+            break;
+        case Folder:
+            SetWindowTextW(pathEdit, path.c_str());
+            Show(Page::Folder);
+            break;
+        case Browse: {
+            auto picked = BrowseForFolder(hwnd, GetPath());
+            if (!picked.empty()) StartInspection(ResolveGameRoot(picked));
+            break;
+        }
+        case Path:
+        case Check: {
+            if (page == Page::Main) {
+                StartInspection(path);
+                break;
+            }
+            auto dir = GetPath();
+            if (dir.empty()) {
+                if (launchOpt.initialDir.empty()) detected = DiscoverGames();
+                if (!detected.empty()) dir = detected.front().rootDir;
+            }
+            StartInspection(dir);
+            break;
+        }
+        case Licences: OpenLicences(); break;
+        case Details:
+            if (page == Page::Main) Show(Page::Review, Back);
+            else {
+                details = !details;
+                Show(page, Details);
+            }
+            break;
+        case KeepMaps:
+        case RemoveMaps:
+            StartAction(ActionKind::Uninstall, id);
+            break;
+        case Back:
+        case Cancel:
+            if (page == Page::Result) StartInspection(path);
+            else Show(Page::Main, page == Page::Parts ? Parts : page == Page::Folder ? Folder :
+                      page == Page::Licences ? Licences : page == Page::Review ? Details :
+                      page == Page::Remove ? Uninstall : action == ActionKind::Repair ? Repair : Install);
+            break;
+        case Close: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
+        }
+    }
+
+    bool Key(int key) {
+        if (key == VK_ESCAPE) {
+            if (page == Page::Main || page == Page::Result) Activate(Close);
+            else if (page == Page::Working) { if (details) Activate(Details); }
+            else Activate(Find(Cancel) ? Cancel : Back);
+            return true;
+        }
+        if (key == VK_TAB) {
+            Move(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+            return true;
+        }
+        auto item = Find(active);
+        if (!item) return false;
+        if (key == VK_RETURN) {
+            if (active != Text) Activate(active);
+            return true;
+        }
+        if (item->edit()) return false;
+        if (key == VK_UP || key == VK_DOWN || key == VK_LEFT || key == VK_RIGHT) {
+            int direction = key == VK_LEFT || key == VK_UP ? -1 : 1;
+            if (item->row() && (key == VK_LEFT || key == VK_RIGHT)) Adjust(active, direction);
+            else Move(direction);
+            return true;
+        }
+        return false;
+    }
+
+    void Draw(Canvas& c) {
+        using namespace Gdiplus;
+        if (page == Page::Main) {
+            auto current = Find(active);
+            c.Slab(current && active != Details ? RectF(284,current->rect.Y,330,current->rect.Height) : RectF());
+            c.Caps(section, Canvas::Slant, 18, {311,124,274,20}, c.paper);
+            c.Caps(title, Canvas::Light, 29, {311,146,274,31}, c.paper);
+            float helpWidth = inspectReady && inspection.gameRunning ? 218.f : 293.f;
+            c.Paragraph(message, {929-helpWidth,123,helpWidth,147}, 17.5f, true);
+            c.Caps(kAppVersion, Canvas::Body, 10, {24,556,140,24}, c.ink);
+        } else {
+            c.Panel();
+            c.Caps(section, Canvas::Slant, 18, {114,63,720,20}, c.paper, StringAlignmentNear, true);
+            c.Caps(title, Canvas::Light, 27, {114,84,720,30}, c.paper, StringAlignmentNear, true);
+            if (page == Page::Parts || page == Page::Folder) {
+                c.Paragraph(message, {565,139,273,243}, 17.5f, true);
+                if (page == Page::Folder)
+                    c.Caps(L"FULL PATH", Canvas::Body, 13, {122,185,302,24}, c.blue);
+            } else if (page == Page::Working) {
+                auto pct = std::to_wstring(progressPct) + L"%";
+                c.Caps(stage, Canvas::Bold, 15, {124,148,610,30}, c.blue);
+                c.Caps(pct, Canvas::Bold, 15, {740,148,94,30}, c.contrast ? c.ink : c.red, StringAlignmentFar);
+                c.Fill(c.blue, {124,191,710,2});
+                c.Fill(c.contrast ? c.selection : c.red, {124,190,7.1f*progressPct,4});
+            } else if (!message.empty()) {
+                c.Paragraph(message, {123,146,708,page == Page::Remove ? 295.f : page == Page::Result ? 76.f : 46.f}, 18);
+            }
+        }
+        for (const auto& item : items) {
+            RectF r = item.rect;
+            bool hot = item.id == active;
+            if (item.edit()) {
+                if (hot) {
+                    r.Inflate(3,3);
+                    c.Frame(c.blue, r);
+                }
+            } else if (page == Page::Main && item.id != Details) {
+                c.Caps(item.label, Canvas::Slant, 13.3f, {311,r.Y,278,r.Height}, hot ? c.selected : c.paper);
+            } else if (item.row()) {
+                if (hot && c.contrast) c.Fill(c.selection, r);
+                auto color = hot ? (c.contrast ? c.selected : c.red) : c.blue;
+                c.Caps(item.label, hot ? Canvas::Bold : Canvas::Body, 13, {122,r.Y,196,r.Height}, color);
+                c.Arrow(344, r.Y+16, true, color);
+                c.Arrow(533, r.Y+16, false, color);
+                c.Caps(item.id == Location ? FolderValue() : Enabled(item.id) ? L"ON" : L"OFF",
+                       Canvas::Bold, 13, {365,r.Y,149,r.Height}, color);
+            } else c.Button(item.label, r, hot, item.id == pressed);
+        }
+    }
+
+    void Paint(HDC dc, bool print) {
+        HDC buffer = CreateCompatibleDC(dc);
+        HBITMAP bitmap = CreateCompatibleBitmap(dc, width, height);
+        auto old = SelectObject(buffer, bitmap);
+        {
+            Canvas canvas(buffer, assets, width, height, page != Page::Main, contrast);
+            Draw(canvas);
+        }
+        for (const auto& item : items) if (item.edit()) {
+            RECT r = Pixels(item.rect);
+            if (print) {
+                int saved = SaveDC(buffer);
+                SetViewportOrgEx(buffer, r.left, r.top, nullptr);
+                IntersectClipRect(buffer, 0, 0, r.right-r.left, r.bottom-r.top);
+                SendMessageW(item.window, WM_PRINT, reinterpret_cast<WPARAM>(buffer), PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND);
+                RestoreDC(buffer, saved);
+            } else ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
+        }
+        BitBlt(dc, 0, 0, width, height, buffer, 0, 0, SRCCOPY);
+        SelectObject(buffer, old);
+        DeleteObject(bitmap);
+        DeleteDC(buffer);
+    }
+
+    void Layout() {
         RECT client{};
         GetClientRect(hwnd, &client);
-        int W = client.right - client.left;
-        int H = client.bottom - client.top;
-
-        HDC mem = CreateCompatibleDC(hdc);
-        HBITMAP bmp = CreateCompatibleBitmap(hdc, W, H);
-        HBITMAP oldBmp = static_cast<HBITMAP>(SelectObject(mem, bmp));
-
-        FillRect(mem, &client, bgBrush);
-
-        {
-            Gdiplus::Graphics g(mem);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-
-            // Header surface + subtle bottom separator + Mirror's Edge red accent bar.
-            Gdiplus::SolidBrush hdrBrush(ToGpColor(theme.card));
-            g.FillRectangle(&hdrBrush, static_cast<INT>(rcHeader.left), static_cast<INT>(rcHeader.top),
-                            static_cast<INT>(rcHeader.right - rcHeader.left), static_cast<INT>(rcHeader.bottom - rcHeader.top));
-            Gdiplus::SolidBrush accentBrush(ToGpColor(theme.accent));
-            g.FillRectangle(&accentBrush, static_cast<INT>(0), static_cast<INT>(0),
-                            static_cast<INT>(S(5)), static_cast<INT>(rcHeader.bottom));
-            Gdiplus::Pen sepPen(ToGpColor(theme.cardBorder), 1.0f);
-            g.DrawLine(&sepPen, static_cast<INT>(0), static_cast<INT>(rcHeader.bottom - 1),
-                       static_cast<INT>(W), static_cast<INT>(rcHeader.bottom - 1));
-
-            auto drawCard = [&](const RECT& r) {
-                Gdiplus::GraphicsPath p;
-                AddRoundedRectPath(p, static_cast<float>(r.left), static_cast<float>(r.top),
-                                   static_cast<float>(r.right - r.left), static_cast<float>(r.bottom - r.top),
-                                   static_cast<float>(S(8)));
-                Gdiplus::SolidBrush cb(ToGpColor(theme.card));
-                Gdiplus::Pen cp(ToGpColor(theme.cardBorder), 1.0f);
-                g.FillPath(&cb, &p);
-                g.DrawPath(&cp, &p);
-            };
-            drawCard(rcFolderCard);
-            drawCard(rcStatusCard);
-            drawCard(rcLogCard);
-
-            // Progress track & fill
-            {
-                float px = static_cast<float>(rcProgressBar.left);
-                float py = static_cast<float>(rcProgressBar.top);
-                float pw = static_cast<float>(rcProgressBar.right - rcProgressBar.left);
-                float ph = static_cast<float>(rcProgressBar.bottom - rcProgressBar.top);
-                Gdiplus::GraphicsPath track;
-                AddRoundedRectPath(track, px, py, pw, ph, ph * 0.5f);
-                Gdiplus::SolidBrush tb(ToGpColor(theme.progressTrack));
-                g.FillPath(&tb, &track);
-
-                int clamped = std::clamp(progressPct, 0, 100);
-                if (clamped > 0) {
-                    float fw = std::max(ph, pw * (static_cast<float>(clamped) / 100.0f));
-                    Gdiplus::GraphicsPath fill;
-                    AddRoundedRectPath(fill, px, py, fw, ph, ph * 0.5f);
-                    Gdiplus::SolidBrush fb(ToGpColor(theme.accent));
-                    g.FillPath(&fb, &fill);
-                }
-            }
+        if (!client.right || !client.bottom) return;
+        width = client.right;
+        height = client.bottom;
+        HIGHCONTRASTW hc{sizeof(hc)};
+        contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
+        if (editBrush) DeleteObject(editBrush);
+        editBrush = CreateSolidBrush(contrast ? GetSysColor(COLOR_WINDOW) : RGB(231,240,251));
+        auto old = editFont;
+        editFont = CreateFontW(-MulDiv(height, 16, 600), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                DEFAULT_PITCH, L"Archivo");
+        for (HWND edit : {pathEdit, reader}) SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(editFont), FALSE);
+        if (old) DeleteObject(old);
+        for (const auto& item : items) Place(item.window, item.rect);
+        if (Find(Text)) FitReader();
+        if (!items.empty()) PlaceLabels();
+        Refresh();
+    }
+    static LRESULT CALLBACK ButtonProc(HWND button, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
+        auto self = reinterpret_cast<InstallerWindow*>(ref);
+        int id = GetDlgCtrlID(button);
+        // The parent paints labels and buttons together. Keep the stock hit testing and MSAA providers.
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_PAINT) {
+            ValidateRect(button, nullptr);
+            return 0;
         }
-
-        SetBkMode(mem, TRANSPARENT);
-
-        // Header text
-        {
-            HFONT old = static_cast<HFONT>(SelectObject(mem, fontTitle));
-            SetTextColor(mem, theme.text);
-            RECT rTitle{S(20), S(12), W - S(230), S(40)};
-            DrawTextW(mem, kAppTitle, -1, &rTitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            SelectObject(mem, fontSubtitle);
-            SetTextColor(mem, theme.textMuted);
-            RECT rSub{S(20), S(40), W - S(230), S(60)};
-            DrawTextW(mem, kAppSubtitle, -1, &rSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-
-            RECT rVer{W - S(128), S(18), W - S(20), S(48)};
-            std::wstring verText = std::wstring(L"v") + kAppVersion;
-            if (IsProcessElevated()) verText += L" (Admin)";
-            DrawTextW(mem, verText.c_str(), -1, &rVer, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(mem, old);
+        if (msg == WM_LBUTTONDOWN) {
+            self->arrowDirection = id == Location && GET_X_LPARAM(lp) < self->width * 240 / 960 ? -1 : 1;
+        } else if (msg == WM_SETFOCUS || msg == WM_MOUSEMOVE) {
+            if (!self->layingOut && self->active != id && GetActiveWindow() == self->hwnd &&
+                (msg == WM_SETFOCUS || (GetFocus() != self->reader && GetFocus() != self->pathEdit)))
+                self->Focus(id);
+        } else if (msg == BM_SETSTATE) {
+            self->pressed = wp ? id : 0;
+            self->Refresh();
         }
-
-        // Folder card label
-        {
-            HFONT old = static_cast<HFONT>(SelectObject(mem, fontSection));
-            SetTextColor(mem, theme.text);
-            RECT r{rcFolderCard.left + S(14), rcFolderCard.top + S(10), rcFolderCard.right - S(14), rcFolderCard.top + S(30)};
-            DrawTextW(mem, L"Game Folder", -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(mem, old);
-        }
-
-        // Status card contents
-        {
-            int x = rcStatusCard.left + S(14);
-            int rEdge = rcStatusCard.right - S(14);
-            int y = rcStatusCard.top + S(10);
-
-            HFONT old = static_cast<HFONT>(SelectObject(mem, fontSection));
-            SetTextColor(mem, theme.text);
-            RECT rHdr{x, y, rEdge, y + S(20)};
-            DrawTextW(mem, L"Status and verification", -1, &rHdr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            y += S(24);
-
-            auto drawLine = [&](const std::wstring& txt, COLORREF col, bool bold = false) {
-                if (y >= rcStatusCard.bottom - S(8)) return;
-                SelectObject(mem, bold ? fontBodyBold : fontBody);
-                SetTextColor(mem, col);
-                RECT rl{x, y, rEdge, rcStatusCard.bottom - S(8)};
-                int drawnH = DrawTextW(mem, txt.c_str(), -1, &rl, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
-                y += drawnH + S(4);
-            };
-
-            if (!inspectReady) {
-                drawLine(progressLabel, theme.textMuted);
-            } else {
-                // 1. Exe verification
-                if (inspection.exeVerified) {
-                    drawLine(L"\u2714 " + inspection.exeStatusText, theme.okColor, true);
-                } else {
-                    drawLine(L"\u2716 " + inspection.exeStatusText, theme.errColor, true);
-                }
-
-                // 2. Installation state
-                if (inspection.exeFound) {
-                    if (inspection.interruptedInstall) {
-                        drawLine(L"\u26A0 Previous installation was interrupted. Click Resume Install, Repair, or Uninstall.", theme.warnColor);
-                    } else if (inspection.unboundInstalled) {
-                        drawLine(L"\u2022 Mirror's Edge Unbound is installed (v" +
-                                 (inspection.installedVersion.empty() ? std::wstring(kAppVersion) : inspection.installedVersion) +
-                                 L"). Update keeps your unbound.ini settings.", theme.text);
-                    } else if (inspection.exeVerified) {
-                        drawLine(L"\u2022 Ready to install. Choose parts below or install everything.", theme.textMuted);
-                    }
-                }
-
-                if (!inspection.modNotes.empty())
-                    drawLine(L"\u26A0 Other mods found. Review the notes below before installing.", theme.warnColor);
-
-                // Game running / Admin required
-                if (inspection.gameRunning) {
-                    drawLine(L"\u26A0 Mirror's Edge is running. Close the game and click Recheck.", theme.errColor, true);
-                } else if (inspection.needsAdmin) {
-                    drawLine(L"\u26E8 Administrator permission is needed to write to this folder.", theme.warnColor);
-                }
-            }
-            SelectObject(mem, old);
-        }
-
-        BitBlt(hdc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, oldBmp);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        return DefSubclassProc(button, msg, wp, lp);
     }
 
-    static LRESULT CALLBACK ButtonSubclassProc(HWND btn, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR ref) {
-        auto* self = reinterpret_cast<InstallerWindow*>(ref);
-        if (msg == WM_MOUSEMOVE) {
-            int id = GetDlgCtrlID(btn);
-            if (self->hoverBtnId != id) {
-                self->hoverBtnId = id;
-                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, btn, 0};
-                TrackMouseEvent(&tme);
-                InvalidateRect(btn, nullptr, FALSE);
-            }
-        } else if (msg == WM_MOUSELEAVE) {
-            if (self->hoverBtnId == GetDlgCtrlID(btn)) {
-                self->hoverBtnId = 0;
-                InvalidateRect(btn, nullptr, FALSE);
-            }
-        }
-        return DefSubclassProc(btn, msg, wp, lp);
-    }
-
-    HWND CreateModernButton(int id, const wchar_t* text) {
-        HWND b = CreateWindowExW(0, L"BUTTON", text,
-                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                                 0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst, nullptr);
-        SetWindowSubclass(b, ButtonSubclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
-        return b;
-    }
-
-    void OnCreate() {
-        dpi = GetDpiForWindow(hwnd);
-        if (dpi == 0) dpi = 96;
-
-        hLicencesBtn = CreateModernButton(IDC_LICENCES_BTN, L"Licences");
-        NameControl(hLicencesBtn, L"Licences");
-        hPathCombo  = CreateWindowExW(0, L"COMBOBOX", nullptr,
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | CBS_AUTOHSCROLL,
-                                      0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_PATH_COMBO)), hInst, nullptr);
-        hBrowseBtn  = CreateModernButton(IDC_BROWSE_BTN, L"Browse...");
-        hRecheckBtn = CreateModernButton(IDC_RECHECK_BTN, L"Recheck");
+    void Create() {
+        assets.Load();
         selection = launchOpt.parts;
-        hPartsBtn   = CreateModernButton(IDC_PARTS_BTN, L"What to install...");
-        hRegCheck   = CreateWindowExW(0, L"BUTTON", L"Add uninstall entry in Windows Settings (optional)",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX,
-                                      0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_REG_CHECK)), hInst, nullptr);
-        hLogEdit    = CreateWindowExW(0, L"EDIT", nullptr,
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
-                                      0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LOG_EDIT)), hInst, nullptr);
-        hPrimaryBtn = CreateModernButton(IDC_PRIMARY_BTN, L"Install");
-        hRepairBtn  = CreateModernButton(IDC_REPAIR_BTN, L"Repair");
-        hUninstBtn  = CreateModernButton(IDC_UNINST_BTN, L"Uninstall");
-        hCloseBtn   = CreateModernButton(IDC_CLOSE_BTN, L"Close");
-        NameControl(hPathCombo, L"Game folder");
-        COMBOBOXINFO box{sizeof(box)};
-        if (GetComboBoxInfo(hPathCombo, &box)) NameControl(box.hwndItem, L"Game folder");
-        NameControl(hLogEdit, L"Verification and installation log");
-
-        if (launchOpt.registerUninstall) {
-            SendMessageW(hRegCheck, BM_SETCHECK, BST_CHECKED, 0);
-        }
-
-        RebuildFonts();
-        ApplyTheme(DetectSystemDarkMode());
+        registration = launchOpt.registerUninstall;
+        auto child = [&](LPCWSTR type, int id, DWORD flags) {
+            return CreateWindowExW(0, type, nullptr, WS_CHILD | flags, 0, 0, 1, 1, hwnd,
+                                   reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst, nullptr);
+        };
+        heading = child(L"STATIC", 1, SS_OWNERDRAW);
+        status = child(L"STATIC", 2, SS_OWNERDRAW);
+        for (auto label : {heading, status})
+            SetWindowSubclass(label, ButtonProc, 1, reinterpret_cast<DWORD_PTR>(this));
+        DWORD edit = WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL;
+        pathEdit = child(L"EDIT", Path, edit);
+        reader = child(L"EDIT", Text, edit | ES_READONLY | WS_VSCROLL);
+        Describe(pathEdit, PROPID_ACC_NAME, L"Full game folder path");
+        SendMessageW(reader, EM_SETLIMITTEXT, 0, 0);
         Layout();
-
-        // An explicit /dir (also passed through elevation) already selects
-        // the target. Avoid probing unrelated installations in that case.
+        if (preview) return;
+        // An explicit folder also carries the target across elevation.
         if (launchOpt.initialDir.empty()) detected = DiscoverGames();
-        for (const auto& d : detected) {
-            SendMessageW(hPathCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(d.rootDir.c_str()));
-        }
-
-        std::wstring initial = launchOpt.initialDir;
-        if (initial.empty() && !detected.empty()) {
-            initial = detected.front().rootDir;
-        }
-        if (!initial.empty()) {
-            SetWindowTextW(hPathCombo, initial.c_str());
+        path = launchOpt.initialDir;
+        if (path.empty() && !detected.empty()) path = detected.front().rootDir;
+        if (!path.empty()) {
             autoStartPending = launchOpt.autoStartAction;
-            StartInspection(initial);
+            StartInspection(path);
         } else {
             inspectReady = true;
-            inspection.exeStatusText = L"Mirror's Edge was not found automatically. Click Browse to choose your game folder.";
-            AppendLog(L"No Steam, GOG, or EA installation detected automatically. Choose your Mirror's Edge folder.");
-            UpdateButtonStates();
+            Show(Page::Main);
         }
+    }
+
+    static RECT Bounds(UINT dpi, RECT area, const RECT* at = nullptr) {
+        RECT frame{};
+        AdjustWindowRectExForDpi(&frame, style, FALSE, 0, dpi);
+        int dx = frame.right-frame.left, dy = frame.bottom-frame.top;
+        int w = std::min({MulDiv(960, dpi, 96), static_cast<int>(area.right-area.left)-dx,
+                          MulDiv(area.bottom-area.top-dy, 960, 600)});
+        int h = MulDiv(w, 600, 960) + dy;
+        w += dx;
+        LONG x = at ? at->left : (area.left + area.right - w) / 2;
+        LONG y = at ? at->top : (area.top + area.bottom - h) / 2;
+        x = std::clamp(x, area.left, area.right-w);
+        y = std::clamp(y, area.top, area.bottom-h);
+        return {x, y, x+w, y+h};
     }
 
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
-            case WM_CREATE:
-                OnCreate();
-                return 0;
-
-            case WM_SIZE:
-                Layout();
-                InvalidateRect(hwnd, nullptr, FALSE);
-                return 0;
-
-            case WM_GETMINMAXINFO: {
-                auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
-                mmi->ptMinTrackSize.x = S(560);
-                mmi->ptMinTrackSize.y = S(462);
-                return 0;
+        case WM_CREATE: Create(); return 0;
+        case WM_ACTIVATE:
+            if (LOWORD(wp) != WA_INACTIVE && inspectReady && inspection.gameRunning)
+                StartInspection(path, true);
+            break;
+        case WM_SETFOCUS: if (!preview && !layingOut) Focus(active); return 0;
+        case WM_DPICHANGED: {
+            SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(SetupIcon(hInst, SM_CXICON, HIWORD(wp))));
+            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(SetupIcon(hInst, SM_CXSMICON, HIWORD(wp))));
+            auto suggested = reinterpret_cast<RECT*>(lp);
+            MONITORINFO info{sizeof(info)};
+            GetMonitorInfoW(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST), &info);
+            auto r = Bounds(HIWORD(wp), info.rcWork, suggested);
+            SetWindowPos(hwnd, nullptr, r.left, r.top, r.right-r.left, r.bottom-r.top, SWP_NOACTIVATE | SWP_NOZORDER);
+            return 0;
+        }
+        case WM_SIZE:
+        case WM_SETTINGCHANGE:
+        case WM_SYSCOLORCHANGE:
+            if (reader && !IsIconic(hwnd)) Layout();
+            return 0;
+        case WM_DRAWITEM: return TRUE; // Child controls share the parent's back buffer.
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(hwnd, &ps);
+            Paint(dc, false);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_PRINTCLIENT: Paint(reinterpret_cast<HDC>(wp), true); return 0;
+        case WM_CTLCOLOREDIT:
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = reinterpret_cast<HDC>(wp);
+            SetTextColor(dc, contrast ? GetSysColor(COLOR_WINDOWTEXT) : RGB(8,32,58));
+            SetBkColor(dc, contrast ? GetSysColor(COLOR_WINDOW) : RGB(231,240,251));
+            return reinterpret_cast<LRESULT>(editBrush);
+        }
+        case WM_COMMAND: {
+            if (layingOut) return 0;
+            int id = LOWORD(wp);
+            auto item = Find(id);
+            if (!item) return 0;
+            if (HIWORD(wp) == EN_SETFOCUS && item->edit()) Focus(id);
+            if (id == Path && HIWORD(wp) == EN_CHANGE) {
+                AnnounceValue(*Find(Location));
+                Refresh();
             }
-
-            case WM_DPICHANGED: {
-                dpi = HIWORD(wp);
-                const RECT* suggested = reinterpret_cast<const RECT*>(lp);
-                SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
-                             suggested->right - suggested->left, suggested->bottom - suggested->top,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-                RebuildFonts();
-                Layout();
-                InvalidateRect(hwnd, nullptr, TRUE);
-                return 0;
+            if (!item->edit() && HIWORD(wp) == BN_CLICKED) {
+                int direction = arrowDirection;
+                arrowDirection = 1;
+                Activate(id, direction);
             }
-
-            case WM_SETTINGCHANGE: {
-                if (lp && wcscmp(reinterpret_cast<const wchar_t*>(lp), L"ImmersiveColorSet") == 0) {
-                    ApplyTheme(DetectSystemDarkMode());
-                }
-                return 0;
+            return 0;
+        }
+        case WM_APP_INSPECT_DONE: {
+            std::unique_ptr<GameInspection> result(reinterpret_cast<GameInspection*>(lp));
+            if (inspectGen != wp) return 0;
+            inspection = std::move(*result);
+            inspectReady = true;
+            if (page == Page::Main) Show(Page::Main);
+            else if (page == Page::Review) Show(Page::Review, active);
+            if (autoStartPending) {
+                autoStartPending = false;
+                StartAction(launchOpt.initialAction);
             }
-
-            case WM_ERASEBKGND:
-                return 1;
-
-            case WM_PAINT: {
-                PAINTSTRUCT ps{};
-                HDC hdc = BeginPaint(hwnd, &ps);
-                Paint(hdc);
-                EndPaint(hwnd, &ps);
-                return 0;
-            }
-
-            case WM_DRAWITEM: {
-                auto* dis = reinterpret_cast<const DRAWITEMSTRUCT*>(lp);
-                if (dis->CtlType == ODT_BUTTON) {
-                    DrawOwnerButton(dis);
-                    return TRUE;
-                }
-                break;
-            }
-
-            case WM_CTLCOLORSTATIC:
-            case WM_CTLCOLORBTN: {
-                HDC hdc = reinterpret_cast<HDC>(wp);
-                HWND ctrl = reinterpret_cast<HWND>(lp);
-                if (ctrl == hLogEdit) {
-                    SetTextColor(hdc, theme.text);
-                    SetBkColor(hdc, theme.editBg);
-                    return reinterpret_cast<LRESULT>(editBrush);
-                }
-                SetTextColor(hdc, theme.text);
-                SetBkColor(hdc, theme.bg);
-                return reinterpret_cast<LRESULT>(bgBrush);
-            }
-
-            case WM_CTLCOLOREDIT:
-            case WM_CTLCOLORLISTBOX: {
-                HDC hdc = reinterpret_cast<HDC>(wp);
-                SetTextColor(hdc, theme.text);
-                SetBkColor(hdc, theme.editBg);
-                return reinterpret_cast<LRESULT>(editBrush);
-            }
-
-            case WM_COMMAND: {
-                int id = LOWORD(wp);
-                int code = HIWORD(wp);
-                if (id == IDC_LICENCES_BTN && code == BN_CLICKED) {
-                    if (DialogBoxW(hInst, MAKEINTRESOURCEW(IDD_LICENCES), hwnd, LicencesDialog) == -1)
-                        MessageBoxW(hwnd, L"Could not open the embedded licences.", L"Licences", MB_ICONERROR);
-                    return 0;
-                }
-                if (id == IDC_PARTS_BTN && code == BN_CLICKED) {
-                    DialogBoxParamW(hInst, MAKEINTRESOURCEW(IDD_PARTS), hwnd, PartsDialog, reinterpret_cast<LPARAM>(this));
-                    return 0;
-                }
-                if (id == IDC_PATH_COMBO && code == CBN_EDITCHANGE) {
-                    selection.reset();
-                    inspectReady = false;
-                    progressLabel = L"Click Recheck to verify this game folder.";
-                    ++inspectGen;
-                    UpdateButtonStates();
-                    return 0;
-                }
-                if (id == IDC_BROWSE_BTN && code == BN_CLICKED) {
-                    std::wstring picked = BrowseForFolder(hwnd, GetSelectedPath());
-                    if (!picked.empty()) {
-                        std::wstring resolved = ResolveGameRoot(picked);
-                        selection.reset();
-                        SetWindowTextW(hPathCombo, resolved.c_str());
-                        StartInspection(resolved);
-                    }
-                    return 0;
-                }
-                if (id == IDC_RECHECK_BTN && code == BN_CLICKED) {
-                    StartInspection(GetSelectedPath());
-                    return 0;
-                }
-                if (id == IDC_PATH_COMBO && code == CBN_SELCHANGE) {
-                    selection.reset();
-                    int idx = static_cast<int>(SendMessageW(hPathCombo, CB_GETCURSEL, 0, 0));
-                    if (idx >= 0) {
-                        int len = static_cast<int>(SendMessageW(hPathCombo, CB_GETLBTEXTLEN, idx, 0));
-                        if (len > 0) {
-                            std::wstring s(static_cast<size_t>(len), L'\0');
-                            SendMessageW(hPathCombo, CB_GETLBTEXT, idx, reinterpret_cast<LPARAM>(s.data()));
-                            StartInspection(s);
-                        }
-                    }
-                    return 0;
-                }
-                if (id == IDC_PRIMARY_BTN && code == BN_CLICKED) {
-                    StartAction(ActionKind::Install);
-                    return 0;
-                }
-                if (id == IDC_REPAIR_BTN && code == BN_CLICKED) {
-                    StartAction(ActionKind::Repair);
-                    return 0;
-                }
-                if (id == IDC_UNINST_BTN && code == BN_CLICKED) {
-                    StartAction(ActionKind::Uninstall);
-                    return 0;
-                }
-                if (id == IDC_CLOSE_BTN && code == BN_CLICKED) {
-                    PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                    return 0;
-                }
-                break;
-            }
-
-            case WM_APP_INSPECT_DONE: {
-                auto* res = reinterpret_cast<GameInspection*>(lp);
-                if (static_cast<uint64_t>(wp) == inspectGen.load()) {
-                    inspection = std::move(*res);
-                    inspectReady = true;
-                    if (!GetWindowTextLengthW(hLogEdit)) {
-                        AppendLog(inspection.exeStatusText);
-                        for (const auto& note : inspection.modNotes) AppendLog(note);
-                        if (inspection.gameRunning) AppendLog(L"Close the game and click Recheck.");
-                        if (inspection.interruptedInstall) AppendLog(L"Interrupted installation. Resume, repair or uninstall.");
-                        if (inspection.exeVerified) AppendLog(L"Parts: " + PartsList(selection.value_or(inspection.parts)));
-                    }
-                    progressLabel = L"Ready";
-                    UpdateButtonStates();
-                    if (autoStartPending) {
-                        autoStartPending = false;
-                        if (inspection.exeVerified || launchOpt.initialAction == ActionKind::Uninstall) {
-                            StartAction(launchOpt.initialAction);
-                        }
-                    }
-                }
-                delete res;
-                return 0;
-            }
-
-            case WM_APP_PROGRESS: {
-                auto* msgPtr = reinterpret_cast<std::wstring*>(lp);
-                int pct = static_cast<int>(wp);
-                if (pct > 0) progressPct = pct;
-                AppendLog(*msgPtr);
-                InvalidateRect(hwnd, &rcProgressBar, FALSE);
-                delete msgPtr;
-                return 0;
-            }
-
-            case WM_APP_ACTION_DONE: {
-                auto* res = reinterpret_cast<ActionResult*>(lp);
-                busy = false;
-                progressPct = (res->exitCode == kExitOk) ? 100 : 0;
-                selection.reset();
-                delete res;
-                // Keep the action log visible while refreshing the buttons.
-                StartInspection(GetSelectedPath(), true);
-                return 0;
-            }
-
-            case WM_CLOSE:
-                if (busy) return 0; // Do not close mid-transaction.
-                DestroyWindow(hwnd);
-                return 0;
-
-            case WM_DESTROY:
-                PostQuitMessage(0);
-                return 0;
+            return 0;
+        }
+        case WM_APP_PROGRESS: {
+            std::unique_ptr<std::wstring> line(reinterpret_cast<std::wstring*>(lp));
+            progressPct = std::clamp(static_cast<int>(wp), progressPct, 100);
+            AppendLog(*line);
+            UpdateStatus();
+            Refresh();
+            return 0;
+        }
+        case WM_APP_ACTION_DONE: {
+            std::unique_ptr<ActionResult> result(reinterpret_cast<ActionResult*>(lp));
+            Finish(*result);
+            return 0;
+        }
+        case WM_CLOSE:
+            if (!busy) DestroyWindow(hwnd);
+            return 0;
+        case WM_DESTROY: {
+            ++inspectGen;
+            if (worker.joinable()) worker.join();
+            MSG pending{};
+            while (PeekMessageW(&pending, hwnd, WM_APP_INSPECT_DONE, WM_APP_INSPECT_DONE, PM_REMOVE))
+                delete reinterpret_cast<GameInspection*>(pending.lParam);
+            if (!preview) PostQuitMessage(0);
+            return 0;
+        }
         }
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -1192,72 +994,54 @@ struct InstallerWindow {
     }
 };
 
+
+constexpr wchar_t windowClass[] = L"MirrorsEdgeUnboundInstallerWnd";
+
+struct Runtime {
+    ULONG_PTR token{};
+    Runtime(HINSTANCE instance) {
+        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        INITCOMMONCONTROLSEX common{sizeof(common), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
+        InitCommonControlsEx(&common);
+        Gdiplus::GdiplusStartupInput input;
+        Gdiplus::GdiplusStartup(&token, &input, nullptr);
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = InstallerWindow::WndProc;
+        wc.hInstance = instance;
+        wc.hIcon = SetupIcon(instance, SM_CXICON, GetDpiForSystem());
+        wc.hIconSm = SetupIcon(instance, SM_CXSMICON, GetDpiForSystem());
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = windowClass;
+        RegisterClassExW(&wc);
+    }
+    ~Runtime() {
+        Gdiplus::GdiplusShutdown(token);
+        CoUninitialize();
+    }
+};
+
 } // namespace
 
 int RunGui(HINSTANCE hInst, const GuiLaunchOptions& launchOpt) {
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
-    InitCommonControlsEx(&icc);
-
-    Gdiplus::GdiplusStartupInput gdipIn;
-    ULONG_PTR gdipToken = 0;
-    Gdiplus::GdiplusStartup(&gdipToken, &gdipIn, nullptr);
-
-    static constexpr wchar_t kClassName[] = L"MirrorsEdgeUnboundInstallerWnd";
-    WNDCLASSEXW wc{};
-    wc.cbSize        = sizeof(wc);
-    wc.style         = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc   = InstallerWindow::WndProc;
-    wc.hInstance     = hInst;
-    wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = kClassName;
-    RegisterClassExW(&wc);
-
-    auto win = std::make_unique<InstallerWindow>();
-    win->hInst = hInst;
-    win->launchOpt = launchOpt;
-
-    // Initial DPI-scaled window size centered on primary monitor work area.
-    HDC screenDc = GetDC(nullptr);
-    int initDpi = screenDc ? GetDeviceCaps(screenDc, LOGPIXELSX) : 96;
-    if (screenDc) ReleaseDC(nullptr, screenDc);
-
-    int w = MulDiv(680, initDpi, 96);
-    int h = MulDiv(590, initDpi, 96);
-    RECT workArea{};
-    SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-    w = std::min(w, static_cast<int>(workArea.right - workArea.left));
-    h = std::min(h, static_cast<int>(workArea.bottom - workArea.top));
-    int x = workArea.left + ((workArea.right - workArea.left) - w) / 2;
-    int y = workArea.top  + ((workArea.bottom - workArea.top) - h) / 2;
-
-    HWND hwnd = CreateWindowExW(
-        0, kClassName, kAppTitle,
-        WS_OVERLAPPEDWINDOW,
-        x, y, w, h,
-        nullptr, nullptr, hInst, win.get());
-
-    if (!hwnd) {
-        Gdiplus::GdiplusShutdown(gdipToken);
-        CoUninitialize();
-        return kExitError;
-    }
-
+    Runtime runtime(hInst);
+    InstallerWindow win;
+    win.hInst = hInst;
+    win.launchOpt = launchOpt;
+    RECT area{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &area, 0);
+    auto r = InstallerWindow::Bounds(GetDpiForSystem(), area);
+    HWND hwnd = CreateWindowExW(0, windowClass, kAppTitle, style, r.left, r.top, r.right-r.left, r.bottom-r.top,
+                                nullptr, nullptr, hInst, &win);
+    if (!hwnd) return kExitError;
     ShowWindow(hwnd, SW_SHOWNORMAL);
     UpdateWindow(hwnd);
-
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (!IsDialogMessageW(hwnd, &msg)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        if (msg.message == WM_KEYDOWN && (msg.hwnd == hwnd || IsChild(hwnd, msg.hwnd)) &&
+            win.Key(static_cast<int>(msg.wParam))) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
-
-    win.reset();
-    Gdiplus::GdiplusShutdown(gdipToken);
-    CoUninitialize();
     return kExitOk;
 }
 

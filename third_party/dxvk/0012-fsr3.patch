@@ -1,0 +1,982 @@
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index b4abc37..394bd21 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -176,6 +176,7 @@ namespace dxvk {
+ 
+     m_dxvkDevice->waitForIdle(); // Sync Device
+     delete m_city;
++    delete m_fsr;
+   }
+ 
+ 
+@@ -203,6 +204,21 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    if (riid == __uuidof(IUbFsrSupport)) {
++      if (!D3D9Fsr::supported(this))
++        return E_NOINTERFACE;
++      *ppvObject = ref(this);
++      return S_OK;
++    }
++
++    if (riid == __uuidof(IUbFsr)) {
++      D3D9DeviceLock lock = LockDevice();
++      if (!m_fsr)
++        return E_NOINTERFACE;
++      *ppvObject = ref(m_fsr);
++      return S_OK;
++    }
++
+     if (riid == __uuidof(IUbCity)) {
+       D3D9DeviceLock lock = LockDevice();
+ 
+@@ -9323,6 +9339,9 @@ namespace dxvk {
+       }
+     }
+ 
++    // Prepare before the first scene. Reset also covers size and HDR changes.
++    D3D9Fsr::reset(this, pPresentationParameters);
++
+     return D3D_OK;
+   }
+ 
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index c1b52fd..eecffb1 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -21,6 +21,7 @@
+ 
+ #include "d3d9_interop.h"
+ #include "d3d9_city.h"
++#include "d3d9_fsr.h"
+ #include "d3d9_on_12.h"
+ 
+ #include <cstdint>
+@@ -233,6 +234,7 @@ namespace dxvk {
+     friend class DxvkLegacyD3DDeviceBridge;
+     friend D3D9VkInteropDevice;
+     friend class D3D9City;
++    friend class D3D9Fsr;
+ 
+     using CbvIndex = D3D9ShaderResourceMapping::CbvIndex;
+   public:
+@@ -1755,6 +1757,7 @@ namespace dxvk {
+ 
+     // Reflections of the static city. Last, so that no other member moves
+     D3D9City*                       m_city = nullptr;
++    D3D9Fsr*                        m_fsr = nullptr;
+   };
+ 
+ }
+diff --git a/src/d3d9/d3d9_fsr.cpp b/src/d3d9/d3d9_fsr.cpp
+new file mode 100644
+index 0000000..686554c
+--- /dev/null
++++ b/src/d3d9/d3d9_fsr.cpp
+@@ -0,0 +1,767 @@
++#include "d3d9_device.h"
++#include "d3d9_texture.h"
++#include "d3d9_fsr.h"
++
++#include <FidelityFX/host/ffx_fsr3upscaler.h>
++#include <chrono>
++#include <cfloat>
++#include "../util/util_env.h"
++#include <cmath>
++
++namespace dxvk {
++  namespace {
++    static_assert(sizeof(VkImage) == 8);
++    static_assert(sizeof(void*) != 4 || sizeof(FfxConstantBuffer) == 8);
++    constexpr uint32_t Slots = 12;
++    constexpr uint32_t Stride = 1024;
++    constexpr uint32_t Inputs = 5;
++    constexpr uint32_t MaxImages = 32;
++    constexpr uint32_t FirstInput = MaxImages - Inputs;
++    constexpr auto General = VK_IMAGE_LAYOUT_GENERAL;
++    constexpr auto Aspect = VK_IMAGE_ASPECT_COLOR_BIT;
++    constexpr uint32_t Passes = FFX_FSR3UPSCALER_PASS_COUNT;
++    constexpr uint32_t Active = 8;
++    using Clock = std::chrono::steady_clock;
++    using Images = std::array<Rc<DxvkImage>, Inputs + 1>;
++
++    struct Binding { uint32_t slot; const wchar_t* name; };
++    struct Shader {
++      uint32_t pass, half;
++      const uint32_t* code;
++      size_t size;
++      Binding bindings[20];
++    };
++    #include <fsr3_shaders.h>
++
++    // Pass-local image indices are independent of the SDK's logical (ping-pong)
++    // resource identifiers. VkImage is a 64-bit non-dispatchable handle on x86.
++    struct Image {
++      FfxResourceDescription desc = {};
++      VkImage image = {};
++      VkDeviceMemory memory = {};
++      VkImageView read = {};
++      VkImageView write[6] = {};
++      bool upload = false;
++    };
++    struct Pipeline {
++      VkPipeline pipeline = {};
++      VkPipelineLayout layout = {};
++      VkDescriptorSetLayout bindings = {};
++      VkDescriptorSet set[Slots] = {};
++    };
++    VkFormat format(FfxSurfaceFormat f) {
++      switch (f) {
++        case FFX_SURFACE_FORMAT_R8_UNORM: return VK_FORMAT_R8_UNORM;
++        case FFX_SURFACE_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_UNORM;
++        case FFX_SURFACE_FORMAT_R16_FLOAT: return VK_FORMAT_R16_SFLOAT;
++        case FFX_SURFACE_FORMAT_R16_SNORM: return VK_FORMAT_R16_SNORM;
++        case FFX_SURFACE_FORMAT_R16G16_FLOAT: return VK_FORMAT_R16G16_SFLOAT;
++        case FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
++        case FFX_SURFACE_FORMAT_R32_FLOAT: return VK_FORMAT_R32_SFLOAT;
++        case FFX_SURFACE_FORMAT_R32_UINT: return VK_FORMAT_R32_UINT;
++        case FFX_SURFACE_FORMAT_R32G32_FLOAT: return VK_FORMAT_R32G32_SFLOAT;
++        case FFX_SURFACE_FORMAT_R32G32B32A32_FLOAT: return VK_FORMAT_R32G32B32A32_SFLOAT;
++        default: return VK_FORMAT_UNDEFINED;
++      }
++    }
++    constexpr FfxSurfaceFormat Formats[] = {
++      FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT, FFX_SURFACE_FORMAT_R32_FLOAT,
++      FFX_SURFACE_FORMAT_R16G16_FLOAT, FFX_SURFACE_FORMAT_R8_UNORM,
++      FFX_SURFACE_FORMAT_R8_UNORM, FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT };
++
++    void check(VkResult result) {
++      if (result != VK_SUCCESS)
++        throw DxvkError(str::format("Vulkan error ", result));
++    }
++    void verify(bool ok, const char* reason) {
++      if (!ok)
++        throw DxvkError(reason);
++    }
++
++    // One ticket per in-flight invocation. The command list drops it only on
++    // retirement, so descriptors and constants can never wrap onto live work.
++    struct Ticket final : RcObject {
++      explicit Ticket(std::atomic<bool>& busy) : busy(busy) { }
++      ~Ticket() { if (owner) busy.store(false); }
++      std::atomic<bool>& busy;
++      Rc<FsrPass> owner;
++    };
++  }
++
++  // A single-context Vulkan backend for the MIT upscaler. Only the CS thread
++  // touches the SDK after creation. No global SDK state, swap chain or queue.
++  class FsrPass final : public RcObject {
++  public:
++    explicit FsrPass(DxvkDevice* device)
++    : device(device), vk(device->vkd()), dev(vk->device()) { }
++    ~FsrPass();
++    void init(uint32_t w, uint32_t h, uint32_t mode);
++    void record(DxvkContext* ctx, const Images& images, const UbFsrFrame& frame);
++    UbFsrInfo info = {};
++    std::atomic<bool> failed = false;
++    std::atomic<uint32_t> frames = 0, gpuSamples = 0, gpuUs = 0, recordUs = 0;
++  private:
++    DxvkDevice* device;
++    Rc<vk::DeviceFn> vk;
++    VkDevice dev;
++    alignas(16) FfxFsr3UpscalerContext sdk = {};
++    bool created = false, first = true, scaled = false;
++    VkDeviceSize allocated = 0;
++    Image image[MaxImages] = {};
++    uint32_t next = 1;
++    Pipeline pipelines[Passes] = {};
++    VkSampler samplers[2] = {};
++    VkDescriptorPool pool = {};
++    VkBuffer buffer = {};
++    VkDeviceMemory memory = {};
++    char* data = nullptr;
++    VkQueryPool queries = {};
++    bool stamped[Slots] = {};
++    std::atomic<bool> busy[Slots] = {};
++    uint32_t slot = 0, offset = 0;
++    VkCommandBuffer cmd = {};
++    FfxResourceInternal dilated = {}, vectors = {}, previous = {}, output = {};
++
++    static FsrPass& get(FfxInterface* iface) {
++      return *static_cast<FsrPass*>(iface->device);
++    }
++    FfxInterface backend();
++    void allocate(VkMemoryRequirements req, VkMemoryPropertyFlags flags, VkDeviceMemory& out);
++    void create(const FfxCreateResourceDescription& d, FfxResourceInternal& out);
++    void pipeline(uint32_t pass, FfxPipelineState& out);
++    void dispatch(const FfxComputeJobDescription& job);
++    void job(const FfxGpuJobDescription& job);
++    void barrier();
++    void initializeImages();
++    void run(const UbFsrFrame& f);
++    FfxResource resource(int id);
++  };
++
++  FsrPass::~FsrPass() {
++    if (created)
++      ffxFsr3UpscalerContextDestroy(&sdk);
++    vk->vkDestroyQueryPool(dev, queries, nullptr);
++    vk->vkDestroyDescriptorPool(dev, pool, nullptr);
++    for (auto& p : pipelines) {
++      vk->vkDestroyPipeline(dev, p.pipeline, nullptr);
++      vk->vkDestroyPipelineLayout(dev, p.layout, nullptr);
++      vk->vkDestroyDescriptorSetLayout(dev, p.bindings, nullptr);
++    }
++    for (auto sampler : samplers)
++      vk->vkDestroySampler(dev, sampler, nullptr);
++    for (uint32_t i = 1; i < next; ++i) {
++      auto& r = image[i];
++      vk->vkDestroyImageView(dev, r.read, nullptr);
++      for (auto v : r.write)
++        vk->vkDestroyImageView(dev, v, nullptr);
++      vk->vkDestroyImage(dev, r.image, nullptr);
++      vk->vkFreeMemory(dev, r.memory, nullptr);
++    }
++    if (data)
++      vk->vkUnmapMemory(dev, memory);
++    vk->vkDestroyBuffer(dev, buffer, nullptr);
++    vk->vkFreeMemory(dev, memory, nullptr);
++  }
++
++  void FsrPass::allocate(VkMemoryRequirements req, VkMemoryPropertyFlags flags, VkDeviceMemory& out) {
++    const auto& props = device->adapter()->memoryProperties();
++    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
++      if ((req.memoryTypeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & flags) == flags) {
++        VkMemoryAllocateInfo a = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++        a.allocationSize = req.size;
++        a.memoryTypeIndex = i;
++        check(vk->vkAllocateMemory(dev, &a, nullptr, &out));
++        allocated += req.size;
++        return;
++      }
++    }
++    throw DxvkError("memory type unavailable");
++  }
++
++  void FsrPass::create(const FfxCreateResourceDescription& d, FfxResourceInternal& out) {
++    verify(next < FirstInput, "image count");
++    out.internalIndex = next++;
++    auto& r = image[out.internalIndex];
++    r.desc = d.resourceDescription;
++    const bool storage = (r.desc.usage & FFX_RESOURCE_USAGE_UAV) != 0;
++    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    ci.imageType = VK_IMAGE_TYPE_2D;
++    ci.extent = {r.desc.width, r.desc.height, 1};
++    ci.format = format(r.desc.format);
++    ci.mipLevels = r.desc.mipCount ? r.desc.mipCount : 6; // SPD generates six levels
++    ci.arrayLayers = 1;
++    ci.samples = VK_SAMPLE_COUNT_1_BIT;
++    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    if (storage)
++      ci.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
++    ci.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++    verify(ci.format && ci.mipLevels <= 6, "unsupported SDK resource");
++    check(vk->vkCreateImage(dev, &ci, nullptr, &r.image));
++    VkMemoryRequirements req;
++    vk->vkGetImageMemoryRequirements(dev, r.image, &req);
++    allocate(req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, r.memory);
++    check(vk->vkBindImageMemory(dev, r.image, r.memory, 0));
++    r.desc.mipCount = ci.mipLevels;
++    VkImageViewCreateInfo view = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++    view.image = r.image;
++    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    view.format = ci.format;
++    view.subresourceRange = {Aspect, 0, ci.mipLevels, 0, 1};
++    check(vk->vkCreateImageView(dev, &view, nullptr, &r.read));
++    if (storage) {
++      for (uint32_t m = 0; m < ci.mipLevels; ++m) {
++        view.subresourceRange = {Aspect, m, 1, 0, 1};
++        check(vk->vkCreateImageView(dev, &view, nullptr, &r.write[m]));
++      }
++    }
++    if (d.initData.type == FFX_RESOURCE_INIT_DATA_TYPE_BUFFER) {
++      verify(d.initData.size <= Stride, "initial upload size");
++      memcpy(data + (Slots + out.internalIndex) * Stride, d.initData.buffer, d.initData.size);
++      r.upload = true;
++    } else if (d.initData.type == FFX_RESOURCE_INIT_DATA_TYPE_VALUE) {
++      verify(!d.initData.value, "nonzero SDK initializer");
++    }
++  }
++
++  void FsrPass::pipeline(uint32_t pass, FfxPipelineState& out) {
++    // Fixed size for a device generation. The SDK also asks for permutations
++    // that cannot run in this configuration (including optional debug passes).
++    if (pass == FFX_FSR3UPSCALER_PASS_DEBUG_VIEW || pass == FFX_FSR3UPSCALER_PASS_GENERATE_REACTIVE ||
++        (scaled && pass == FFX_FSR3UPSCALER_PASS_ACCUMULATE) ||
++        (!scaled && (pass == FFX_FSR3UPSCALER_PASS_ACCUMULATE_SHARPEN || pass == FFX_FSR3UPSCALER_PASS_RCAS)))
++      return;
++    const bool half = info.fp16 && pass != FFX_FSR3UPSCALER_PASS_RCAS &&
++      pass != FFX_FSR3UPSCALER_PASS_LUMA_PYRAMID && pass != FFX_FSR3UPSCALER_PASS_SHADING_CHANGE_PYRAMID;
++    const Shader* shader = nullptr;
++    for (const auto& s : shaders)
++      if (s.pass == pass && s.half == uint32_t(half)) shader = &s;
++    verify(shader != nullptr, "missing permutation");
++
++    verify(pass < Passes, "invalid pass");
++    auto& p = pipelines[pass];
++    out.pipeline = &p;
++    out.passId = pass;
++    VkDescriptorSetLayoutBinding layout[20] = {};
++    uint32_t n = 0;
++    for (const auto& b : shader->bindings) {
++      if (!b.name) break;
++      auto& l = layout[n++];
++      l.binding = b.slot;
++      l.descriptorCount = 1;
++      l.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
++      FfxResourceBinding* binding = nullptr;
++      if (b.slot == 1000 || b.slot == 1001) {
++        l.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
++        l.pImmutableSamplers = &samplers[b.slot - 1000];
++        continue;
++      } else if (b.name[0] == L'c') {
++        l.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
++        verify(out.constCount < FFX_MAX_NUM_CONST_BUFFERS, "CB count");
++        binding = &out.constantBufferBindings[out.constCount++];
++      } else if (b.name[1] == L'w') {
++        l.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++        verify(out.uavTextureCount < FFX_MAX_NUM_UAVS, "UAV count");
++        binding = &out.uavTextureBindings[out.uavTextureCount++];
++      } else {
++        l.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
++        verify(out.srvTextureCount < FFX_MAX_NUM_SRVS, "SRV count");
++        binding = &out.srvTextureBindings[out.srvTextureCount++];
++      }
++      binding->slotIndex = b.slot;
++      wcscpy_s(binding->name, b.name);
++    }
++    VkDescriptorSetLayoutCreateInfo sl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++    sl.bindingCount = n;
++    sl.pBindings = layout;
++    check(vk->vkCreateDescriptorSetLayout(dev, &sl, nullptr, &p.bindings));
++    VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++    pl.setLayoutCount = 1;
++    pl.pSetLayouts = &p.bindings;
++    check(vk->vkCreatePipelineLayout(dev, &pl, nullptr, &p.layout));
++    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++    ai.descriptorPool = pool;
++    ai.descriptorSetCount = 1;
++    ai.pSetLayouts = &p.bindings;
++    for (auto& set : p.set)
++      check(vk->vkAllocateDescriptorSets(dev, &ai, &set));
++
++    VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++    sm.codeSize = shader->size;
++    sm.pCode = shader->code;
++    VkShaderModule module;
++    check(vk->vkCreateShaderModule(dev, &sm, nullptr, &module));
++    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
++    ci.layout = p.layout;
++    ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
++    ci.stage.module = module;
++    ci.stage.pName = "main";
++    auto result = vk->vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p.pipeline);
++    vk->vkDestroyShaderModule(dev, module, nullptr);
++    check(result);
++  }
++
++  FfxInterface FsrPass::backend() {
++    FfxInterface api = {};
++    api.device = this;
++    api.fpGetSDKVersion = [](FfxInterface*) -> FfxVersionNumber { return FFX_SDK_MAKE_VERSION(1, 1, 4); };
++    api.fpGetEffectGpuMemoryUsage = [](FfxInterface* i, uint32_t, FfxEffectMemoryUsage* out) -> FfxErrorCode {
++      *out = {get(i).allocated, 0};
++      return FFX_OK;
++    };
++    api.fpGetDeviceCapabilities = [](FfxInterface* i, FfxDeviceCapabilities* out) -> FfxErrorCode {
++      *out = {};
++      out->fp16Supported = get(i).info.fp16 != 0;
++      out->waveLaneCountMin = out->waveLaneCountMax = get(i).device->properties().vk11.subgroupSize;
++      return FFX_OK;
++    };
++    api.fpCreateBackendContext = [](FfxInterface*, FfxEffect, FfxEffectBindlessConfig*, uint32_t* id) -> FfxErrorCode {
++      *id = 0;
++      return FFX_OK;
++    };
++    api.fpCreateResource = [](FfxInterface* i, const FfxCreateResourceDescription* d, uint32_t,
++                              FfxResourceInternal* out) -> FfxErrorCode {
++      get(i).create(*d, *out);
++      return FFX_OK;
++    };
++    api.fpCreatePipeline = [](FfxInterface* i, FfxEffect, FfxPass pass, uint32_t, const FfxPipelineDescription*,
++                              uint32_t, FfxPipelineState* out) -> FfxErrorCode {
++      get(i).pipeline(pass, *out);
++      return FFX_OK;
++    };
++    api.fpRegisterResource = [](FfxInterface* i, const FfxResource* r, uint32_t, FfxResourceInternal* out) -> FfxErrorCode {
++      out->internalIndex = r->resource ? int(static_cast<Image*>(r->resource) - get(i).image) : 0;
++      return FFX_OK;
++    };
++    api.fpGetResourceDescription = [](FfxInterface* i, FfxResourceInternal r) { return get(i).image[r.internalIndex].desc; };
++    api.fpStageConstantBufferDataFunc = [](FfxInterface* i, void* src, uint32_t size, FfxConstantBuffer* out) -> FfxErrorCode {
++      auto& p = get(i);
++      verify(size <= 256 && p.offset < Stride, "constant range");
++      out->num32BitEntries = size / 4;
++      out->data = reinterpret_cast<uint32_t*>(p.data + p.slot * Stride + p.offset);
++      memcpy(out->data, src, size);
++      p.offset += 256;
++      return FFX_OK;
++    };
++    // Each schedule call records immediately in order on the same command
++    // buffer. Storage belongs to the pass and is freed together upon retirement.
++    api.fpScheduleGpuJob = [](FfxInterface* i, const FfxGpuJobDescription* j) -> FfxErrorCode {
++      get(i).job(*j);
++      return FFX_OK;
++    };
++    api.fpExecuteGpuJobs = [](FfxInterface*, FfxCommandList, uint32_t) -> FfxErrorCode { return FFX_OK; };
++    api.fpUnregisterResources = api.fpExecuteGpuJobs;
++    api.fpDestroyResource = [](FfxInterface*, FfxResourceInternal, uint32_t) -> FfxErrorCode { return FFX_OK; };
++    api.fpDestroyPipeline = [](FfxInterface*, FfxPipelineState*, uint32_t) -> FfxErrorCode { return FFX_OK; };
++    api.fpDestroyBackendContext = [](FfxInterface*, uint32_t) -> FfxErrorCode { return FFX_OK; };
++    return api;
++  }
++
++  static bool supportsFsr(DxvkDevice* device) {
++    const auto& props = device->properties();
++    constexpr VkSubgroupFeatureFlags wave = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
++      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
++    return device->features().core.features.shaderStorageImageExtendedFormats &&
++      (props.vk11.subgroupSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
++      (props.vk11.subgroupSupportedOperations & wave) == wave && props.vk11.subgroupSize >= 32;
++  }
++
++  bool D3D9Fsr::supported(D3D9DeviceEx* parent) {
++    return supportsFsr(parent->GetDXVKDevice().ptr());
++  }
++
++  void FsrPass::init(uint32_t w, uint32_t h, uint32_t mode) {
++    const auto& props = device->properties();
++    verify(supportsFsr(device), "required storage or wave operations unavailable");
++    info.fp16 = device->features().vk12.shaderFloat16 && device->features().core.features.shaderInt16;
++    info.outputWidth = w;
++    info.outputHeight = h;
++    scaled = mode != 0;
++    if (mode > 3) {
++      // A custom scene size in ten-thousandths. Round both axes independently.
++      info.width = uint32_t((uint64_t(w) * mode + 5000) / 10000);
++      info.height = uint32_t((uint64_t(h) * mode + 5000) / 10000);
++    } else {
++      verify(ffxFsr3UpscalerGetRenderResolutionFromQualityMode(&info.width, &info.height, w, h,
++        FfxFsr3UpscalerQualityMode(mode)) == FFX_OK, "invalid preset");
++    }
++    verify(info.width >= 64 && info.height >= 64, "invalid size");
++    info.phases = ffxFsr3UpscalerGetJitterPhaseCount(info.width, w);
++
++    VkBufferCreateInfo b = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++    b.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
++    b.size = (Slots + MaxImages) * Stride;
++    check(vk->vkCreateBuffer(dev, &b, nullptr, &buffer));
++    VkMemoryRequirements req;
++    vk->vkGetBufferMemoryRequirements(dev, buffer, &req);
++    allocate(req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, memory);
++    check(vk->vkBindBufferMemory(dev, buffer, memory, 0));
++    check(vk->vkMapMemory(dev, memory, 0, VK_WHOLE_SIZE, 0, reinterpret_cast<void**>(&data)));
++
++    for (uint32_t i = 0; i < 2; ++i) {
++      VkSamplerCreateInfo s = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++      s.magFilter = s.minFilter = i ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
++      s.addressModeU = s.addressModeV = s.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++      s.maxLod = VK_LOD_CLAMP_NONE;
++      check(vk->vkCreateSampler(dev, &s, nullptr, &samplers[i]));
++    }
++    constexpr uint32_t sets = Slots * Active;
++    VkDescriptorPoolSize sizes[] = {
++      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 12 * sets}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 12 * sets},
++      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 * sets}, {VK_DESCRIPTOR_TYPE_SAMPLER, 2 * sets},
++    };
++    VkDescriptorPoolCreateInfo poolInfo = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++    poolInfo.maxSets = sets;
++    poolInfo.poolSizeCount = 4;
++    poolInfo.pPoolSizes = sizes;
++    check(vk->vkCreateDescriptorPool(dev, &poolInfo, nullptr, &pool));
++
++    FfxFsr3UpscalerContextDescription d = {};
++    d.flags = FFX_FSR3UPSCALER_ENABLE_HIGH_DYNAMIC_RANGE | FFX_FSR3UPSCALER_ENABLE_DEPTH_INFINITE |
++              FFX_FSR3UPSCALER_ENABLE_AUTO_EXPOSURE;
++    d.maxRenderSize = {info.width, info.height};
++    d.maxUpscaleSize = {w, h};
++    d.backendInterface = backend();
++    verify(ffxFsr3UpscalerContextCreate(&sdk, &d) == FFX_OK, "SDK initialization");
++    created = true;
++    FfxFsr3UpscalerSharedResourceDescriptions shared = {};
++    verify(ffxFsr3UpscalerGetSharedResourceDescriptions(&sdk, &shared) == FFX_OK, "SDK shared images");
++    create(shared.dilatedDepth, dilated);
++    create(shared.dilatedMotionVectors, vectors);
++    create(shared.reconstructedPrevNearestDepth, previous);
++    auto target = shared.dilatedDepth;
++    target.resourceDescription.width = w;
++    target.resourceDescription.height = h;
++    target.resourceDescription.format = Formats[Inputs];
++    create(target, output);
++    FfxEffectMemoryUsage usage = {};
++    verify(ffxFsr3UpscalerContextGetGpuMemoryUsage(&sdk, &usage) == FFX_OK, "SDK memory usage");
++    info.memoryKiB = uint32_t((usage.totalUsageInBytes + 1023) / 1024);
++    if (props.core.properties.limits.timestampComputeAndGraphics && !env::getEnvVar("DXVK_UNBOUND_FSR_TIMINGS").empty()) {
++      VkQueryPoolCreateInfo q = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++      q.queryType = VK_QUERY_TYPE_TIMESTAMP;
++      q.queryCount = 2 * Slots;
++      check(vk->vkCreateQueryPool(dev, &q, nullptr, &queries));
++    }
++    Logger::info(str::format("FSR 3.1.4 ", info.width, "x", info.height, " -> ", w, "x", h,
++      " phases ", info.phases, " FP16 ", info.fp16, " device allocations ", info.memoryKiB, " KiB"));
++  }
++
++  void FsrPass::barrier() {
++    VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++    constexpr VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
++    vk->vkCmdPipelineBarrier(cmd, stages, stages, 0, 1, &b, 0, nullptr, 0, nullptr);
++  }
++
++  void FsrPass::initializeImages() {
++    VkImageMemoryBarrier barriers[MaxImages] = {};
++    for (uint32_t i = 1; i < next; ++i) {
++      auto& b = barriers[i - 1];
++      b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++      b.newLayout = General;
++      b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++      b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++      b.image = image[i].image;
++      b.subresourceRange = {Aspect, 0, image[i].desc.mipCount, 0, 1};
++    }
++    vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++      0, 0, nullptr, 0, nullptr, next - 1, barriers);
++    for (uint32_t i = 1; i < next; ++i) {
++      const auto& r = image[i];
++      if (r.upload) {
++        VkBufferImageCopy c = {};
++        c.bufferOffset = (Slots + i) * Stride;
++        c.imageSubresource = {Aspect, 0, 0, 1};
++        c.imageExtent = {r.desc.width, r.desc.height, 1};
++        vk->vkCmdCopyBufferToImage(cmd, buffer, r.image, General, 1, &c);
++      } else {
++        VkClearColorValue zero = {};
++        vk->vkCmdClearColorImage(cmd, r.image, General, &zero, 1, &barriers[i-1].subresourceRange);
++      }
++    }
++    barrier();
++  }
++
++  void FsrPass::dispatch(const FfxComputeJobDescription& j) {
++    const auto& state = j.pipeline;
++    auto* p = static_cast<Pipeline*>(state.pipeline);
++    verify(p && p->pipeline, "unexpected dispatch");
++    auto set = p->set[slot];
++    VkWriteDescriptorSet writes[20] = {};
++    VkDescriptorImageInfo views[20] = {};
++    VkDescriptorBufferInfo constants[3] = {};
++    uint32_t n = 0;
++    auto write = [&](uint32_t binding, VkDescriptorType type) -> VkWriteDescriptorSet& {
++      auto& w = writes[n++];
++      w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++      w.dstSet = set;
++      w.dstBinding = binding;
++      w.descriptorType = type;
++      w.descriptorCount = 1;
++      return w;
++    };
++    for (uint32_t i = 0; i < state.srvTextureCount; ++i) {
++      auto& view = views[n];
++      view.imageView = image[j.srvTextures[i].resource.internalIndex].read;
++      view.imageLayout = General;
++      verify(view.imageView != VK_NULL_HANDLE, "missing sampled image");
++      write(state.srvTextureBindings[i].slotIndex, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE).pImageInfo = &view;
++    }
++    for (uint32_t i = 0; i < state.uavTextureCount; ++i) {
++      auto& view = views[n];
++      const auto& u = j.uavTextures[i];
++      verify(u.mip < 6, "invalid mip");
++      view.imageView = image[u.resource.internalIndex].write[u.mip];
++      view.imageLayout = General;
++      verify(view.imageView != VK_NULL_HANDLE, "missing storage image");
++      write(state.uavTextureBindings[i].slotIndex, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE).pImageInfo = &view;
++    }
++    for (uint32_t i = 0; i < state.constCount; ++i) {
++      const auto& cb = j.cbs[i];
++      constants[i] = {buffer, VkDeviceSize(reinterpret_cast<const char*>(cb.data) - data), 256};
++      write(state.constantBufferBindings[i].slotIndex, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER).pBufferInfo = &constants[i];
++    }
++    vk->vkUpdateDescriptorSets(dev, n, writes, 0, nullptr);
++    vk->vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipeline);
++    vk->vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1, &set, 0, nullptr);
++    vk->vkCmdDispatch(cmd, j.dimensions[0], j.dimensions[1], j.dimensions[2]);
++  }
++
++  void FsrPass::job(const FfxGpuJobDescription& j) {
++    if (j.jobType == FFX_GPU_JOB_DISCARD)
++      return; // Private allocations never alias.
++    barrier();
++    if (j.jobType == FFX_GPU_JOB_CLEAR_FLOAT) {
++      const auto& clear = j.clearJobDescriptor;
++      auto& r = image[clear.target.internalIndex];
++      VkClearColorValue value;
++      memcpy(&value, clear.color, sizeof(value));
++      VkImageSubresourceRange range = {Aspect, 0, r.desc.mipCount, 0, 1};
++      vk->vkCmdClearColorImage(cmd, r.image, General, &value, 1, &range);
++    } else if (j.jobType == FFX_GPU_JOB_COMPUTE) {
++      dispatch(j.computeJobDescriptor);
++    } else {
++      throw DxvkError("unsupported SDK job");
++    }
++  }
++
++  FfxResource FsrPass::resource(int id) {
++    FfxResource r = {};
++    r.resource = &image[id];
++    r.description = image[id].desc;
++    r.state = id >= int(FirstInput) ? FFX_RESOURCE_STATE_COMPUTE_READ : FFX_RESOURCE_STATE_UNORDERED_ACCESS;
++    return r;
++  }
++
++  void FsrPass::run(const UbFsrFrame& f) {
++    if (first)
++      initializeImages();
++    offset = 0;
++    FfxFsr3UpscalerDispatchDescription d = {};
++    d.commandList = cmd;
++    d.color = resource(FirstInput);
++    d.depth = resource(FirstInput + 1);
++    d.motionVectors = resource(FirstInput + 2);
++    if (image[FirstInput + 3].read) d.reactive = resource(FirstInput + 3);
++    if (image[FirstInput + 4].read) d.transparencyAndComposition = resource(FirstInput + 4);
++    d.dilatedDepth = resource(dilated.internalIndex);
++    d.dilatedMotionVectors = resource(vectors.internalIndex);
++    d.reconstructedPrevNearestDepth = resource(previous.internalIndex);
++    d.output = resource(output.internalIndex);
++    d.jitterOffset = {f.jitterX, f.jitterY};
++    d.motionVectorScale = {1.f, 1.f};
++    d.renderSize = {info.width, info.height};
++    d.upscaleSize = {info.outputWidth, info.outputHeight};
++    d.enableSharpening = scaled;
++    d.sharpness = 0.f;
++    d.frameTimeDelta = f.elapsedMs;
++    d.preExposure = 1.f;
++    d.reset = first || f.reset;
++    d.cameraNear = f.nearPlane;
++    d.cameraFar = FLT_MAX;
++    d.cameraFovAngleVertical = f.fovY;
++    d.viewSpaceToMetersFactor = 0.02f;
++    verify(ffxFsr3UpscalerContextDispatch(&sdk, &d) == FFX_OK, "SDK dispatch");
++    first = false;
++  }
++
++  void FsrPass::record(DxvkContext* ctx, const Images& src, const UbFsrFrame& f) {
++    auto start = queries ? Clock::now() : Clock::time_point{};
++    auto dest = src[Inputs];
++    // Never expose the private storage image to D3D9. The only write to its
++    // output is a complete copy, or a current-picture blit on a late error.
++    for (uint32_t i = 0; i < Inputs; ++i)
++      if (src[i] && (i != 4 || src[i] != src[3]))
++        ctx->transformImage(src[i], src[i]->getAvailableSubresources(), src[i]->info().layout, General);
++    ctx->transformImage(dest, dest->getAvailableSubresources(), dest->info().layout, General);
++    auto list = ctx->beginExternalRendering();
++    cmd = list->externalBuffer();
++    for (uint32_t i = 0; i < Inputs; ++i)
++      if (src[i]) list->track(src[i], DxvkAccess::Read);
++    list->track(dest, DxvkAccess::Write);
++    list->track(Rc<FsrPass>(this));
++
++    bool ok = false;
++    if (!failed) {
++      try {
++        slot = (slot + 1) % Slots;
++        Rc<Ticket> ticket = new Ticket(busy[slot]);
++        verify(!busy[slot].exchange(true), "no retired descriptors");
++        ticket->owner = this;
++        list->track(ticket);
++        if (queries) {
++          uint64_t stamps[2] = {};
++          if (stamped[slot] && vk->vkGetQueryPoolResults(dev, queries, 2*slot, 2, sizeof(stamps),
++              stamps, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
++            gpuUs += uint32_t((stamps[1] - stamps[0]) * device->properties().core.properties.limits.timestampPeriod * 0.001);
++            ++gpuSamples;
++          }
++          vk->vkCmdResetQueryPool(cmd, queries, 2*slot, 2);
++          // Use the same stage at both boundaries to exclude earlier draws.
++          vk->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 2*slot);
++        }
++        for (uint32_t i = 0; i < Inputs; ++i) {
++          auto& r = image[FirstInput + i];
++          r.read = {};
++          if (!src[i]) continue;
++          r.desc = {FFX_RESOURCE_TYPE_TEXTURE2D, Formats[i], info.width, info.height, 1, 1,
++                    FFX_RESOURCE_FLAGS_NONE, FFX_RESOURCE_USAGE_READ_ONLY};
++          DxvkImageViewKey key = {};
++          key.viewType = VK_IMAGE_VIEW_TYPE_2D;
++          key.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++          key.format = format(Formats[i]);
++          key.aspects = Aspect;
++          key.mipCount = 1;
++          key.layerCount = 1;
++          key.layout = General;
++          r.read = src[i]->createView(key)->handle();
++          verify(r.read != VK_NULL_HANDLE, "input view unavailable");
++        }
++        run(f);
++        barrier();
++        VkImageCopy copy = {};
++        copy.srcSubresource = copy.dstSubresource = {Aspect, 0, 0, 1};
++        copy.extent = {info.outputWidth, info.outputHeight, 1};
++        vk->vkCmdCopyImage(cmd, image[output.internalIndex].image, General, dest->handle(), General, 1, &copy);
++        if (queries) {
++          vk->vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 2*slot+1);
++          stamped[slot] = true;
++        }
++        ok = true;
++      } catch (const DxvkError& e) {
++        failed = true;
++        Logger::warn(str::format("FSR 3.1 fallback: ", e.message()));
++      } catch (const std::exception& e) {
++        failed = true;
++        Logger::warn(str::format("FSR 3.1 fallback: ", e.what()));
++      }
++    }
++    if (!ok) {
++      barrier();
++      VkImageBlit blit = {};
++      blit.srcSubresource = blit.dstSubresource = {Aspect, 0, 0, 1};
++      blit.srcOffsets[1] = {int(info.width), int(info.height), 1};
++      blit.dstOffsets[1] = {int(info.outputWidth), int(info.outputHeight), 1};
++      vk->vkCmdBlitImage(cmd, src[0]->handle(), General, dest->handle(), General, 1, &blit, VK_FILTER_LINEAR);
++    }
++    VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++    vk->vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++      0, 1, &b, 0, nullptr, 0, nullptr);
++    list->invalidateDescriptorHeapBinding();
++    for (uint32_t i = 0; i < Inputs; ++i)
++      if (src[i] && (i != 4 || src[i] != src[3]))
++        ctx->transformImage(src[i], src[i]->getAvailableSubresources(), General, src[i]->info().layout);
++    ctx->transformImage(dest, dest->getAvailableSubresources(), General, dest->info().layout);
++    if (queries) recordUs += uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
++    ++frames;
++  }
++
++  D3D9Fsr::D3D9Fsr(D3D9DeviceEx* parent) : m_parent(parent) { }
++  D3D9Fsr::~D3D9Fsr() = default;
++
++  void D3D9Fsr::reset(D3D9DeviceEx* parent, const D3DPRESENT_PARAMETERS* params) {
++    auto setting = env::getEnvVar("DXVK_UNBOUND_FSR31");
++    if (parent->m_fsr) parent->m_fsr->m_pass = nullptr;
++    uint32_t mode;
++    if (setting.size() == 1 && setting[0] >= '1' && setting[0] <= '4') {
++      mode = uint32_t(setting[0] - '1');
++    } else if (setting.size() == 5 && setting[0] == 's') {
++      mode = 0;
++      for (unsigned i=1; i<5; ++i) {
++        if (setting[i] < '0' || setting[i] > '9') return;
++        mode = mode*10 + uint32_t(setting[i]-'0');
++      }
++      if (mode <= 3) return;
++    } else return;
++    try {
++      if (!parent->m_fsr) parent->m_fsr = new D3D9Fsr(parent);
++      Rc<FsrPass> pass = new FsrPass(parent->GetDXVKDevice().ptr());
++      pass->init(params->BackBufferWidth, params->BackBufferHeight, mode);
++      parent->m_fsr->m_pass = pass;
++    } catch (const DxvkError& e) {
++      Logger::warn(str::format("FSR 3.1 unavailable: ", e.message()));
++    } catch (const std::exception& e) {
++      Logger::warn(str::format("FSR 3.1 unavailable: ", e.what()));
++    }
++  }
++
++  ULONG STDMETHODCALLTYPE D3D9Fsr::AddRef() { return m_parent->AddRef(); }
++  ULONG STDMETHODCALLTYPE D3D9Fsr::Release() { return m_parent->Release(); }
++  HRESULT STDMETHODCALLTYPE D3D9Fsr::QueryInterface(REFIID iid, void** result) {
++    return m_parent->QueryInterface(iid, result);
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D9Fsr::GetInfo(UbFsrInfo* info) {
++    if (!info || info->version != UbFsrVersion || info->bytes != sizeof(*info)) return E_INVALIDARG;
++    D3D9DeviceLock lock = m_parent->LockDevice();
++    if (!m_pass || m_pass->failed) return D3DERR_NOTAVAILABLE;
++    *info = m_pass->info;
++    info->frames = m_pass->frames;
++    info->gpuSamples = m_pass->gpuSamples;
++    info->gpuUs = m_pass->gpuUs;
++    info->recordUs = m_pass->recordUs;
++    return D3D_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D9Fsr::Resolve(const UbFsrFrame* frame) {
++    if (!frame || frame->version != UbFsrVersion || frame->bytes != sizeof(*frame)) return E_INVALIDARG;
++    D3D9DeviceLock lock = m_parent->LockDevice();
++    if (!m_pass || m_pass->failed) return D3DERR_NOTAVAILABLE;
++    auto f = *frame;
++    const auto& size = m_pass->info;
++    if (f.width != size.width || f.height != size.height || f.outputWidth != size.outputWidth ||
++        f.outputHeight != size.outputHeight || !(f.nearPlane > 0.f && std::isfinite(f.nearPlane)) ||
++        !(f.fovY > 0.f && f.fovY < 3.142f) || !(f.elapsedMs >= 0.f && std::isfinite(f.elapsedMs)) ||
++        !(std::abs(f.jitterX) <= 1 && std::abs(f.jitterY) <= 1)) return E_INVALIDARG;
++    Images images;
++    IDirect3DTexture9* textures[] = {f.color, f.depth, f.motion, f.reactive, f.composition, f.output};
++    for (uint32_t i = 0; i <= Inputs; ++i) {
++      if (!textures[i]) {
++        if (i == 3 || i == 4) continue;
++        return E_INVALIDARG;
++      }
++      IDirect3DDevice9* owner = nullptr;
++      if (FAILED(textures[i]->GetDevice(&owner))) return E_INVALIDARG;
++      owner->Release();
++      if (owner != m_parent) return E_INVALIDARG;
++      images[i] = static_cast<D3D9Texture2D*>(textures[i])->GetCommonTexture()->GetImage();
++      if (!images[i]) return E_INVALIDARG;
++      const auto& d = images[i]->info();
++      const bool dest = i == Inputs;
++      if (d.format != format(Formats[i]) || d.sampleCount != VK_SAMPLE_COUNT_1_BIT ||
++          d.extent.width != (dest ? f.outputWidth : f.width) || d.extent.height != (dest ? f.outputHeight : f.height) ||
++          !(d.usage & (dest ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_SAMPLED_BIT)))
++        return E_INVALIDARG;
++    }
++    if (images[0] == images[Inputs]) return E_INVALIDARG;
++    f.color = f.depth = f.motion = f.reactive = f.composition = f.output = nullptr;
++    m_parent->EmitCs([pass = m_pass, images, f] (DxvkContext* ctx) {
++      pass->record(ctx, images, f);
++    });
++    return D3D_OK;
++  }
++}
+diff --git a/src/d3d9/d3d9_fsr.h b/src/d3d9/d3d9_fsr.h
+new file mode 100644
+index 0000000..166f562
+--- /dev/null
++++ b/src/d3d9/d3d9_fsr.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include "d3d9_include.h"
++#include "d3d9_fsr_api.h"
++#include "../util/rc/util_rc_ptr.h"
++
++namespace dxvk {
++  class D3D9DeviceEx;
++  class FsrPass;
++
++  class D3D9Fsr final : public IUbFsr {
++  public:
++    static bool supported(D3D9DeviceEx* parent);
++    static void reset(D3D9DeviceEx* parent, const D3DPRESENT_PARAMETERS* params);
++    explicit D3D9Fsr(D3D9DeviceEx* parent);
++    ~D3D9Fsr();
++    ULONG STDMETHODCALLTYPE AddRef() final;
++    ULONG STDMETHODCALLTYPE Release() final;
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** result) final;
++    HRESULT STDMETHODCALLTYPE GetInfo(UbFsrInfo* info) final;
++    HRESULT STDMETHODCALLTYPE Resolve(const UbFsrFrame* frame) final;
++  private:
++    D3D9DeviceEx* m_parent;
++    Rc<FsrPass> m_pass;
++  };
++}
+diff --git a/src/d3d9/d3d9_fsr_api.h b/src/d3d9/d3d9_fsr_api.h
+new file mode 100644
+index 0000000..f2d0be8
+--- /dev/null
++++ b/src/d3d9/d3d9_fsr_api.h
+@@ -0,0 +1,38 @@
++#pragma once
++
++#include <cstdint>
++#include <d3d9.h>
++
++// Private, local x86 ABI. All texture references are borrowed for Resolve only.
++// Pixel axes are right and down. Motion is unjittered previous - current.
++// Capability-only query. Does not create an upscaler or allocate any targets.
++MIDL_INTERFACE("ce0ed143-255c-42fb-ae64-6e64f9c9108a")
++IUbFsrSupport : public IUnknown {};
++
++constexpr uint32_t UbFsrVersion = 1;
++struct UbFsrFrame {
++    uint32_t version = UbFsrVersion, bytes = sizeof(UbFsrFrame);
++    IDirect3DTexture9* color = nullptr;
++    IDirect3DTexture9* depth = nullptr;
++    IDirect3DTexture9* motion = nullptr;
++    IDirect3DTexture9* reactive = nullptr;
++    IDirect3DTexture9* composition = nullptr;
++    IDirect3DTexture9* output = nullptr;
++    uint32_t width = 0, height = 0, outputWidth = 0, outputHeight = 0;
++    float jitterX = 0, jitterY = 0, fovY = 0, nearPlane = 0, elapsedMs = 0;
++    uint32_t reset = 1;
++};
++struct UbFsrInfo {
++    uint32_t version = UbFsrVersion, bytes = sizeof(UbFsrInfo);
++    uint32_t width = 0, height = 0, outputWidth = 0, outputHeight = 0;
++    uint32_t phases = 0, fp16 = 0, memoryKiB = 0;
++    uint32_t frames = 0, gpuSamples = 0, gpuUs = 0, recordUs = 0;
++};
++static_assert(sizeof(void*) != 4 || sizeof(UbFsrFrame) == 72);
++static_assert(sizeof(UbFsrInfo) == 52);
++
++MIDL_INTERFACE("8a78d2a9-a09f-42ec-afd8-26af164db473")
++IUbFsr : public IUnknown {
++    virtual HRESULT STDMETHODCALLTYPE GetInfo(UbFsrInfo* info) = 0;
++    virtual HRESULT STDMETHODCALLTYPE Resolve(const UbFsrFrame* frame) = 0;
++};
+diff --git a/src/d3d9/meson.build b/src/d3d9/meson.build
+index 8626c81..09a8574 100644
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -55,6 +55,7 @@ d3d9_src = [
+   'd3d9_on_12.cpp',
+   'd3d9_bridge.cpp',
+   'd3d9_city.cpp',
++  'd3d9_fsr.cpp',
+   'd3d9_shader_analysis.cpp',
+ ]
+ 
+@@ -66,9 +67,21 @@ if platform != 'windows'
+   d3d9_link_depends += files('d3d9.sym')
+ endif
+ 
++# Staged by tools/build_dxvk.py, including glslang-generated SPIR-V.
++fsr_inc = include_directories('../fsr3/include', '../fsr3/src/shared', '../fsr3')
++fsr_lib = static_library('fsr31',
++  '../fsr3/src/components/fsr3upscaler/ffx_fsr3upscaler.cpp',
++  '../fsr3/src/shared/ffx_object_management.cpp',
++  '../fsr3/src/shared/ffx_assert.cpp',
++  '../fsr3/src/shared/ffx_message.cpp',
++  include_directories : fsr_inc,
++  override_options : ['warning_level=0'],
++)
++
+ d3d9_dll = shared_library(dxvk_name_prefix+'d3d9', d3d9_src, glsl_generator.process(d3d9_shaders), d3d9_res,
+   dependencies        : [ dxbc_spirv_dep, dxvk_dep ],
+-  include_directories : dxvk_include_path,
++  include_directories : [ dxvk_include_path, fsr_inc ],
++  link_with : fsr_lib,
+   install             : true,
+   vs_module_defs      : 'd3d9'+def_spec_ext,
+   link_args           : d3d9_ld_args,
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index de3f0e6..c490dee 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -1357,6 +1357,9 @@ namespace dxvk {
+       return true;
+     }
+ 
++    // Only valid between beginExternalRendering and the next DXVK command.
++    VkCommandBuffer externalBuffer() const { return getCmdBuffer(); }
++
+     void invalidateDescriptorHeapBinding() {
+       // Re-bind heaps on next draw/dispatch
+       m_descriptorHeapInvalidated = true;
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index 67a3f9a..686a0bd 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -894,6 +894,7 @@ namespace dxvk {
+       ENABLE_FEATURE(core.features, shaderFloat64, false),
+       ENABLE_FEATURE(core.features, shaderImageGatherExtended, true),
+       ENABLE_FEATURE(core.features, shaderInt16, true),
++      ENABLE_FEATURE(core.features, shaderStorageImageExtendedFormats, false),
+       ENABLE_FEATURE(core.features, shaderInt64, true),
+       ENABLE_FEATURE(core.features, shaderUniformBufferArrayDynamicIndexing, false),
+       ENABLE_FEATURE(core.features, shaderSampledImageArrayDynamicIndexing, true),

@@ -8,6 +8,7 @@
 namespace ub {
 void Log(const char*, ...) {}
 bool CfgBool(const char*, const char*, bool def) { return def; }
+bool Same(uintptr_t, const void*, size_t, const char*) { return false; }
 bool HookFn(uintptr_t, void*, void**, const char*, size_t, const char*) { return true; }
 bool PatchCall(uintptr_t, uintptr_t, void*, const char*) { return true; }
 void* FindObject(const char*, const char*) { return nullptr; }
@@ -34,6 +35,7 @@ static void CheckBool(const char* what, bool got, bool want) {
 struct Res { const char* name; float w, h; float wantEffH; };
 
 int main() {
+    CheckBool("Unknown centered-text code disables custom measurement", ResolveStringSize() == nullptr, true);
     const Res modes[] = {
         { "720p 16:9",  1280,  720,  720 },
         { "1080p 16:9", 1920, 1080, 1080 },
@@ -255,6 +257,37 @@ int main() {
         Check("ComputeHUDPos OutParmRec writes caller X", callerOut.x, 3440.0 - 448.0, 1e-3);
         Check("ComputeHUDPos OutParmRec writes caller Y", callerOut.y, 110.0, 1e-3);
         Check("ComputeHUDPos OutParmRec leaves locals untouched", loc.dummyLocalOut.x, -1.0, 1e-4);
+    }
+
+    // 12. CentreDot (0 = hidden, 100 = today, 200 = double) & SubtitleSize/SubtitleBox hooks
+    {
+        static int tileCalls = 0;
+        static float lastW = 0.0f, lastH = 0.0f, lastCx = 0.0f, lastCy = 0.0f;
+        struct FakeTex { uint8_t pad[0xD0]; } chTex{};
+        struct FakeSpHud { void* ch; } spHud{ &chTex };
+        struct FakeUCanvas { uint8_t pad[0x48]; float clipX, clipY; } ucanvas{};
+        ucanvas.clipX = 1920.0f; ucanvas.clipY = 1080.0f;
+        g_offSpUnarmedCH = 0; g_offSpReactionCH = -1; g_offSpWeaponCH = -1;
+        oUCanvasDrawTile = [](void*, void*, void*, float x, float y, float xl, float yl, float, float, float, float, void*) {
+            ++tileCalls; lastW = xl; lastH = yl; lastCx = x + 0.5f * xl; lastCy = y + 0.5f * yl;
+        };
+        g_hud.mode = DrawScope::Crosshair; g_hud.hud = &spHud;
+
+        g_centreDot.store(100); tileCalls = 0;
+        HookUCanvasDrawTile(&ucanvas, nullptr, &chTex, 952.0f, 532.0f, 16.0f, 16.0f, 0, 0, 16, 16, nullptr);
+        Check("CentreDot 100% calls", tileCalls, 1.0, 1e-4);
+        Check("CentreDot 100% size @ 1080p", lastW, 24.0, 1e-4);
+
+        g_centreDot.store(0); tileCalls = 0;
+        HookUCanvasDrawTile(&ucanvas, nullptr, &chTex, 952.0f, 532.0f, 16.0f, 16.0f, 0, 0, 16, 16, nullptr);
+        Check("CentreDot 0% hidden", tileCalls, 0.0, 1e-4);
+
+        g_centreDot.store(200); tileCalls = 0;
+        HookUCanvasDrawTile(&ucanvas, nullptr, &chTex, 952.0f, 532.0f, 16.0f, 16.0f, 0, 0, 16, 16, nullptr);
+        Check("CentreDot 200% double @ 1080p", lastW, 48.0, 1e-4);
+        Check("CentreDot 200% centered X", lastCx, 960.0, 1e-3);
+        Check("CentreDot 200% centered Y", lastCy, 540.0, 1e-3);
+        g_centreDot.store(100); g_hud = {};
     }
 
     printf("%d failures\n", g_fails);

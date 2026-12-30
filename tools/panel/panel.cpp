@@ -47,13 +47,24 @@ IDirect3D9* WINAPI Create9(UINT sdk) {
     static const bool ready = (Ready(), true);
     IDirect3D9* d = oCreate9(sdk); if (d && !oCreateDevice) ub::HookSlot(*(uintptr_t*)d, 16 * 4, 0, (void*)CreateDevice, (void**)&oCreateDevice, ""); return d;
 }
-bool HookGame() {
-    char* b = (char*)GetModuleHandleA(nullptr); auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
-    for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(b + nt->OptionalHeader.DataDirectory[1].VirtualAddress); d->Name; ++d) {
+bool HookGame(char* b = (char*)GetModuleHandleA(nullptr)) {
+    auto nt = (IMAGE_NT_HEADERS*)(b + ((IMAGE_DOS_HEADER*)b)->e_lfanew);
+    DWORD impRva = nt->OptionalHeader.DataDirectory[1].VirtualAddress, size = nt->OptionalHeader.SizeOfImage;
+    if (!impRva) return false;
+    HMODULE d3d = GetModuleHandleA("d3d9.dll");
+    uintptr_t resolved = d3d ? (uintptr_t)GetProcAddress(d3d, "Direct3DCreate9") : 0;
+    for (auto d = (IMAGE_IMPORT_DESCRIPTOR*)(b + impRva); d->Name; ++d) {
         if (_stricmp(b + d->Name, "d3d9.dll")) continue;
-        auto n = (IMAGE_THUNK_DATA*)(b + d->OriginalFirstThunk), f = (IMAGE_THUNK_DATA*)(b + d->FirstThunk);
-        for (; n->u1.AddressOfData; ++n, ++f) if (!IMAGE_SNAP_BY_ORDINAL(n->u1.Ordinal) && !strcmp(((IMAGE_IMPORT_BY_NAME*)(b + n->u1.AddressOfData))->Name, "Direct3DCreate9"))
-            return ub::HookSlot((uintptr_t)&f->u1.Function, 0, 0, (void*)Create9, (void**)&oCreate9, "");
+        auto n = (IMAGE_THUNK_DATA*)(b + (d->OriginalFirstThunk ? d->OriginalFirstThunk : d->FirstThunk));
+        auto f = (IMAGE_THUNK_DATA*)(b + d->FirstThunk);
+        for (; n->u1.AddressOfData; ++n, ++f) {
+            bool hit = d->OriginalFirstThunk
+                ? (!IMAGE_SNAP_BY_ORDINAL(n->u1.Ordinal) && !strcmp(((IMAGE_IMPORT_BY_NAME*)(b + n->u1.AddressOfData))->Name, "Direct3DCreate9"))
+                : ((resolved && f->u1.Function == resolved) ||
+                   (!IMAGE_SNAP_BY_ORDINAL(n->u1.Ordinal) && n->u1.AddressOfData < size &&
+                    !strcmp(((IMAGE_IMPORT_BY_NAME*)(b + n->u1.AddressOfData))->Name, "Direct3DCreate9")));
+            if (hit) return ub::HookSlot((uintptr_t)&f->u1.Function, 0, 0, (void*)Create9, (void**)&oCreate9, "");
+        }
     }
     return false;
 }

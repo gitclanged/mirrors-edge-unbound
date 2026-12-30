@@ -1,6 +1,7 @@
 @echo off
 rem Builds and runs every tests\*_test.cpp after build.bat, then compares every patch with the original game file.
 rem A test that needs the game file is skipped without one. Use --headless to omit the tests that need a graphics card.
+rem With names it runs only those tests: test.bat sound_test menu_test
 setlocal enabledelayedexpansion
 cd /d "%~dp0.."
 set "FIRSTPATH=%PATH%"
@@ -12,7 +13,15 @@ call "%VS%\VC\Auxiliary\Build\vcvarsall.bat" x86 >nul 2>&1 || exit /b 1
 if not exist build\tests mkdir build\tests
 cl /nologo /std:c++20 /O2 /EHsc /c tests\stubs.cpp /Fobuild\tests\stubs.obj || exit /b 1
 set /a passed=0,skipped=0,failed=0
+set "ONLY=%~1"
+if defined ONLY if not "!ONLY:~0,2!"=="--" (
+  for %%n in (%*) do call :test %%n
+  echo !passed! passed, !skipped! skipped, !failed! failed
+  if !failed! neq 0 exit /b 1
+  exit /b 0
+)
 for %%f in (tests\*_test.cpp) do call :test %%~nf "%~1"
+call :test installer_look
 call :release
 rem The x86 compiler environment can hide Git or Python from check.py.
 set "PATH=%FIRSTPATH%"
@@ -26,6 +35,11 @@ if !failed! neq 0 exit /b 1
 exit /b 0
 
 :test
+if "%1"=="installer_look" (
+  call tests\installer_look.bat
+  call :result installer_look !errorlevel!
+  exit /b 0
+)
 set "linkopt="
 for /f "tokens=2* delims= " %%a in ('findstr /b /c:"// link:" tests\%1.cpp') do set "linkopt=%%b"
 cl /nologo /std:c++20 /O2 /EHsc /W4 /wd4100 /wd4505 /arch:SSE2 /D_CRT_SECURE_NO_WARNINGS tests\%1.cpp build\tests\stubs.obj /Fobuild\tests\ /Febuild\tests\%1.exe /link /FORCE:MULTIPLE !linkopt! >build\tests\%1.log 2>&1

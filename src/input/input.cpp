@@ -7,16 +7,32 @@ namespace {
 // ---- which device was used last
 using namespace ub::viewport;
 double g_mouse, g_mouseAt;
-enum { Follow, Keyboard, Controller, Stock } g_prompts;    // which button pictures to show
-void SetPrompts(const char* v) { g_prompts = !_stricmp(v, "keyboard") ? Keyboard : !_stricmp(v, "controller") ? Controller : !_stricmp(v, "stock") ? Stock : Follow; }
-bool PadPrompts() { return g_prompts == Controller || (g_prompts == Follow && ub::Shared().padLast && ub::Shared().active >= 0); }
+enum { Follow, Keyboard, Controller, PlayStation, Stock } g_prompts;
+WORD (*padVendor)(int);
+bool (*padSony)(int);
+void (*showSony)(bool);
+bool PadPrompts() {
+    return g_prompts == Controller || g_prompts == PlayStation ||
+        (g_prompts == Follow && ub::Shared().padLast && ub::Shared().active >= 0);
+}
+void RefreshPictures() {
+    if (!showSony) return;
+    const int slot = ub::Shared().active;
+    const bool sony = slot >= 0 && (padSony ? padSony(slot) : (padVendor && padVendor(slot) == 0x054C));
+    showSony(g_prompts == PlayStation || (g_prompts == Follow && ub::Shared().padLast && sony));
+}
+void SetPrompts(const char* v) {
+    g_prompts = !_stricmp(v, "keyboard") ? Keyboard : !_stricmp(v, "controller") ? Controller :
+                !_stricmp(v, "playstation") ? PlayStation : !_stricmp(v, "stock") ? Stock : Follow;
+    RefreshPictures();
+}
 int __fastcall HookKey(void* self, void* edx, void* vp, int id, FName key, int ev, float amount, int pad) {
-    if (ub::Shared().blockInput) return 1;
+    if (ub::Blocked(pad)) return 1;
     if (!pad && ev == 0) InterlockedExchange(&ub::Shared().padLast, 0);
     return ub::Shared().originalKey(self, edx, vp, id, key, ev, amount, pad);
 }
 int __fastcall HookAxis(void* self, void* edx, void* vp, int id, FName key, float d, float dt, int pad) {
-    if (ub::Shared().blockInput) return 1;
+    if (ub::Blocked(pad)) return 1;
     if (!pad && d != 0) {                                  // a bumped mouse is not a used mouse
         double now = ub::Now();
         if (now - g_mouseAt > 0.25) g_mouse = 0;
@@ -38,6 +54,7 @@ int* LocalControllerId() {                                 // GEngine->GamePlaye
 using DevTick_t = void(__fastcall*)(void*, void*, float);
 DevTick_t oDevTick;
 void __fastcall HookDevTick(void* self, void* edx, float dt) {
+    RefreshPictures();
     char* j = ub::Global<char*>(kJoysticks); int n = ub::Global<int>(kJoysticks + 4);
     if (!j || n < 4 || g_prompts == Stock) return oDevTick(self, edx, dt);
     int keep[4];
@@ -61,6 +78,10 @@ bool Early() {
     return ok;
 }
 void Ready() {
+    padVendor = (decltype(padVendor))ub::Want("XInput.PadVendor");
+    padSony = (decltype(padSony))ub::Want("XInput.PadSony");
+    showSony = (decltype(showSony))ub::Want("SharpHUD.ShowSony");
+    RefreshPictures();
     ub::RegisterMenuSetting("Input", "ButtonPrompts", SetPrompts);
 }
 } // namespace

@@ -768,8 +768,11 @@ void SayTally() {
 
 // ---- pieces that disappear while they are still visible, and why. This must stay at 0.
 bool g_layingDown; int g_popped, g_poppedLying;
+constexpr float kLastMoment = 0.9999f;               // shrunk to nothing, and gone with the next effects step
+double g_cleared;                                     // when that was. Without effects physics no step ever comes
+int g_clear;                                         // a restart takes every piece with it: 1 = asked for, 2 = until the next effects step has passed
 void Popped(DebrisSetState& st, void* set, int i) {
-    if (g_layingDown || !st.isMesh || !st.isDebris || !st.slots || i < 0 || i >= st.capacity || !st.slots[i].hasCached) return;
+    if (g_layingDown || g_clear || !st.isMesh || !st.isDebris || !st.slots || i < 0 || i >= st.capacity || !st.slots[i].hasCached) return;
     const uint8_t* p = ub::At<uint8_t*>(set, 0x08) + (size_t)i * (size_t)ub::At<int>(set, 0x04); const float* t = st.flatTransforms + (size_t)i * 12u;
     float drawn = std::sqrt(t[3]*t[3] + t[4]*t[4] + t[5]*t[5]), full = std::fabs(ub::At<float>(p, 0x34)); if (full <= 0 || drawn < .25f * full) return;
     static int said; float inv = ub::At<float>(p, 0x08), rel = ub::At<float>(p, 0x0C); const float* v = st.slots[i].lastPos;
@@ -795,6 +798,10 @@ void ProtectKeepers(char* wi) {
     Protect(line, n, [](const void* c) { for (int i = 0; i < g_setTop; ++i) if (g_sets[i].set && g_sets[i].keeper == c && !g_sets[i].laid.empty()) return true; return false; });
 }
 
+void ForgetLaid(DebrisSetState& st) {
+    g_sleepers -= st.positions.count; st.laid.clear(); st.laidFull.clear(); st.laidDrawn.clear(); st.positions = {}; st.poses.clear(); st.laidBox = {}; st.dirty = true;
+}
+
 // Lying pieces are drawn by an effect of their kind. Is there still one? A sleeping one counts: it wakes up as soon as it is in the picture.
 void CountOrphans() {
     for (int i = 0; i < g_setTop; ++i) if (auto& st = g_sets[i]; st.set && !st.laid.empty() && ub::Shared().glideClock - st.ticked > .25) {
@@ -802,7 +809,7 @@ void CountOrphans() {
         for (int k = 0; all && k < ub::At<int>(render, 0x0C); ++k) if (void* c = all[k] ? ub::At<void*>(all[k], 0x08) : nullptr) sleeps |= (ub::At<uint32_t>(c, 0x1E4) & (kIsActive | kAsleep)) == (kIsActive | kAsleep);
         if (sleeps) continue;
         PoppedLying(st, "no effect of their kind runs any more");
-        g_sleepers -= st.positions.count; st.laid.clear(); st.laidFull.clear(); st.laidDrawn.clear(); st.positions = {}; st.poses.clear(); st.laidBox = {}; st.dirty = true;
+        ForgetLaid(st);
     }
 }
 
@@ -1516,6 +1523,8 @@ void __fastcall HookPreUpdate(void* inst, void* edx, float dt, int param2) {
     uint8_t* data = ub::At<uint8_t*>(inst, 0x30);
     if (!indices || !data || active <= 0) return;
 
+    if (g_clear == 2 && kind != 4) for (int k = 0; k < active; ++k)               // a restart; paper and leaves of the level stay
+        ub::At<float>(data + (size_t)indices[k] * (size_t)stride, 0x0C) = kLastMoment;
     int n = std::min(active, kMaxSavedParticles);
     g_cpuRemap.activeOwner = inst;
     g_cpuRemap.savedCount = n;
@@ -1643,6 +1652,7 @@ void UpdateFracturedParts() {
             continue;
         }
         float& rem = ub::At<float>(e.actor, 0xA0);
+        if (e.totalLife == 0) { rem = 0.001f; setDrawScale(e.actor, nullptr, 0.001f); g_fracParts[i] = g_fracParts[--g_fracCount]; continue; }      // restart
         if (rem > 0 && rem < g_fadeSeconds && rem + 0.1f > g_fadeSeconds && g_fracCount < 128 && g_sight.Sees(&ub::At<float>(e.actor, 0xE8), 25)) rem = g_fadeSeconds;      // not while somebody looks
         float s = FadeScale(rem, g_fadeSeconds, e.totalLife);
         if (s < 1.0f) {
@@ -1663,8 +1673,49 @@ constexpr int kMaxCandidates = 16384;
 EvictCand g_cands[kMaxCandidates];
 int g_mostPieces, g_mostLaid, g_early; float g_youngest = 1e9f;                    // for the log
 
+// Puts a flying piece at this point of its life and on the list of those that leave.
+void Expire(DebrisSetState& st, int idx, float newRel) {
+    uint8_t* p = ub::At<uint8_t*>(st.set, 0x08) + (size_t)idx * (size_t)ub::At<int>(st.set, 0x04);
+    ub::At<float>(p, 0x0C) = newRel;
+    ((int(__fastcall*)(void*, void*, int))0x10AD160)(st.set, nullptr, idx);
+    ub::At<uint32_t>(p, 0x10) |= 2u; // FIFO-evicted flag (matches 0x10AD2D0)
+    // Mirror bumped RelativeTime into FBaseParticle for PhysX sprite debris so shrink begins immediately.
+    if (!st.isMesh) {
+        void* em = ub::At<void*>(st.set, 0x44);
+        if (em && idx < ub::At<int>(em, 0xC4)) {
+            uint16_t* indices = ub::At<uint16_t*>(em, 0x34);
+            uint8_t* data = ub::At<uint8_t*>(em, 0x30);
+            if (indices && data) {
+                uint8_t* bp = data + (size_t)indices[idx] * (size_t)ub::At<int>(em, 0xC0);
+                ub::At<float>(bp, 0x0C) = newRel;
+            }
+        }
+    }
+    st.dirty = true;
+}
+
+// A restart from a checkpoint reloads the script levels, and the windows in them are whole again. In the original the few pieces of the last try are
+// gone by then. Ours fly longer and lie for minutes, beside a new window. So everything from before the restart goes with it.
+void ClearPieces() {
+    if (g_clear != 1) return;
+    g_clear = 2; g_stepped = 0; g_cleared = ub::Now();
+    int lying = 0, flying = 0;
+    for (int s = 0; s < g_setTop; ++s) {
+        auto& st = g_sets[s];
+        if (!st.set) continue;
+        if (!st.laid.empty()) { lying += (int)st.laid.size(); ForgetLaid(st); }
+        const uint8_t* particles = ub::At<const uint8_t*>(st.set, 0x08);
+        if (!st.isDebris || !particles) continue;
+        const int n = ub::At<int>(st.set, 0x10), stride = ub::At<int>(st.set, 0x04);
+        for (int i = 0; i < n; ++i) if (ub::At<float>(particles + (size_t)i * (size_t)stride, 0x0C) < kLastMoment) { Expire(st, i, kLastMoment); ++flying; }
+    }
+    for (int i = 0; i < g_fracCount; ++i) g_fracParts[i].totalLife = 0;          // UpdateFracturedParts knows whether they still exist
+    if (lying || flying) ub::Log("debris: restart, %d lying and %d flying pieces go with it", lying, flying);
+}
+
 void EnforceDebrisCap() {
     const float dt = g_stepped; g_stepped = 0;
+    if (g_clear == 2 && (dt > 0 || ub::Now() - g_cleared > .5)) g_clear = 0;
     if (g_debrisMax <= 0 || dt <= 0) return;                                  // nothing has changed since the last time
 
     int totalNonFading = 0;
@@ -1745,30 +1796,13 @@ void EnforceDebrisCap() {
     std::nth_element(g_cands, g_cands + toEvict, g_cands + candCount,
                      [](const EvictCand& a, const EvictCand& b) { return a.score > b.score; });
 
-    auto moveToDeathRow = (int(__fastcall*)(void*, void*, int))0x10AD160;
     for (int k = 0; k < toEvict; ++k) {
         auto& st = g_sets[g_cands[k].setIdx];
         int idx = g_cands[k].renderIdx;
         uint8_t* p = ub::At<uint8_t*>(st.set, 0x08) + (size_t)idx * (size_t)ub::At<int>(st.set, 0x04);
         float invLife = ub::At<float>(p, 0x08);
         if (invLife > 0) { if (st.isMesh && st.flatTransforms) Tally(FlyingLimit, st.set, st.flatTransforms + (size_t)idx * 12u); ++g_early; g_youngest = std::min(g_youngest, ub::At<float>(p, 0x0C) / invLife); }
-        float newRel = EvictRelativeTime(ub::At<float>(p, 0x0C), invLife, std::min(g_fadeSeconds, 1.0f));
-        ub::At<float>(p, 0x0C) = newRel;
-        moveToDeathRow(st.set, nullptr, idx);
-        ub::At<uint32_t>(p, 0x10) |= 2u; // FIFO-evicted flag (matches 0x10AD2D0)
-        // Mirror bumped RelativeTime into FBaseParticle for PhysX sprite debris so shrink begins immediately.
-        if (!st.isMesh) {
-            void* em = ub::At<void*>(st.set, 0x44);
-            if (em && idx < ub::At<int>(em, 0xC4)) {
-                uint16_t* indices = ub::At<uint16_t*>(em, 0x34);
-                uint8_t* data = ub::At<uint8_t*>(em, 0x30);
-                if (indices && data) {
-                    uint8_t* bp = data + (size_t)indices[idx] * (size_t)ub::At<int>(em, 0xC0);
-                    ub::At<float>(bp, 0x0C) = newRel;
-                }
-            }
-        }
-        st.dirty = true;
+        Expire(st, idx, EvictRelativeTime(ub::At<float>(p, 0x0C), invLife, std::min(g_fadeSeconds, 1.0f)));
     }
 }
 
@@ -2034,7 +2068,7 @@ void PreTick(float) {
 
 #define WAYS(k) g_ways[k], g_ways[k] ? g_waySpeed[k] / g_ways[k] : 0
 void PostTick(float) {
-    EnforceDebrisCap(); CountOrphans();
+    EnforceDebrisCap(); ClearPieces(); CountOrphans();
     if (g_wakes) {
         g_collect = 1 - g_collect; g_loose[g_collect].count = 0;
         if (g_wakeLog) ReportProbes();
@@ -2052,6 +2086,10 @@ void PostTick(float) {
         SayTally(); said = now; g_mostPieces = g_early = 0; g_youngest = 1e9f;
     }
 }
+
+using ReloadFn = void(__fastcall*)(void*, void*);
+ReloadFn oReload;
+void __fastcall HookReload(void* ecx, void* edx) { g_clear = 1; oReload(ecx, edx); }
 
 bool Early() {
     g_lifetimeFactor = std::max(0.1f, ub::CfgFloat("Physics", "DebrisLifetime", 4.0f));
@@ -2079,6 +2117,7 @@ bool Early() {
                      "\x55\x8B\xEC\x83\xE4\xF0\x6A\xFF", 8, "debris fade apply");
     ok &= ub::HookFn(0xE86F20, (void*)HookParSysCtor, (void**)&oParSysCtor,
                      "\x55\x8B\xEC\x83\xE4\xC0", 6, "debris PhysX buffer cap");
+    ok &= ub::HookFn(0x11C6360, (void*)HookReload, (void**)&oReload, "\x55\x8B\xEC\x83\xE4\xF8", 6, "pieces go with a restart");
     ok &= ub::HookFn(0xBB8420, (void*)HookSpawnPartMulti, (void**)&oSpawnPartMulti,
                      "\x55\x8B\xEC\x83\xE4\xF0", 6, "debris fractured parts");
 

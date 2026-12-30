@@ -2,6 +2,7 @@
 rem Builds the single-file native Win32 C++20 installer (UnboundSetup.exe, x64).
 rem Usage:
 rem   installer\build.bat <dinput8.dll> <dxvk_d3d9.dll> [unbound.ini] [output.exe] [city.exe]
+rem   Build the separate sound library first. See tools/openal/README.md.
 rem   city.exe defaults to the one beside dinput8.dll.
 rem Defaults:
 rem   unbound.ini -> repo root unbound.ini
@@ -51,18 +52,23 @@ if not exist "%OBJ_DIR%" mkdir "%OBJ_DIR%"
 if not exist "%OUT_DIR%\symbols" mkdir "%OUT_DIR%\symbols"
 
 if not defined UNBOUND_PYTHON set "UNBOUND_PYTHON=python"
-"%UNBOUND_PYTHON%" "%REPO_DIR%\tools\notices.py" "%OBJ_DIR%\LICENSES.txt" || exit /b 1
+set "TEST_INPUT="
+if /i "%~6"=="test" set "TEST_INPUT=test"
+"%UNBOUND_PYTHON%" "%REPO_DIR%\tools\notices.py" "%OBJ_DIR%\LICENSES.txt" %TEST_INPUT% || exit /b 1
 
 rem Escape backslashes for rc.exe string literals.
 set "RC_DINPUT8=%P_DINPUT8:\=\\%"
 set "RC_DXVK=%P_DXVK:\=\\%"
 set "RC_CITY=%P_CITY:\=\\%"
 set "RC_INI=%P_INI:\=\\%"
+set "RC_INST=%INST_DIR:\=\\%"
 set "RC_OBJ=%OBJ_DIR:\=\\%"
 
 > "%OBJ_DIR%\payload.rc" (
     echo IDR_PAYLOAD_DINPUT8 RCDATA "!RC_DINPUT8!"
     echo IDR_PAYLOAD_DXVK    RCDATA "!RC_DXVK!"
+    echo IDR_PAYLOAD_SOUND   RCDATA "!RC_OBJ!\\OpenAL32.dll"
+    echo IDR_PAYLOAD_CONFIG  RCDATA "!RC_INST!\\sound.conf"
     echo IDR_PAYLOAD_CITY    RCDATA "!RC_CITY!"
     echo IDR_PAYLOAD_INI     RCDATA "!RC_INI!"
     echo IDR_PAYLOAD_LICENCES RCDATA "!RC_OBJ!\\LICENSES.txt"

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <utility>
 
 namespace ub {
 bool IsA(const void*, const void*) { return false; }
@@ -315,7 +316,51 @@ static void RepeatedUse() {
     }
     ub::simulate = nullptr;
 }
+// Presses as (start, end) in ms before a landing. The original looks at the key once per 62 Hz tick; compare its verdict over all phases with ours,
+// which also has the immediate look of the short tick.
+static double Rolls(double hz, std::initializer_list<std::pair<double, double>> presses, bool ours) {
+    const double dt = hz == 62 ? ub::kStockDt : 1/hz; int made = 0; const int phases = 97;
+    for (int k = 0; k < phases; ++k) {
+        RollPress seen; bool held = false; double at = -10, t = -1.5 - dt*k/phases;
+        for (;; t += dt) {
+            bool down = false; for (auto& p : presses) down |= t*1000 >= -p.first && t*1000 < -p.second;
+            if (!down) held = false; else if (!held) { held = true; if (at + .6 < t) at = t; }
+            if (t + dt > 0) break;                                      // the landing is inside this tick, whose look at the key was just now
+            if (ours) seen.Poll(player, down, float(t + 100), dt);
+        }
+        made += at + .2 > t || (ours && seen.Fresh(float(t + 100)));
+    }
+    return double(made)/phases;
+}
+static void RollPresses() {
+    for (double hz : {144., 500., 1000., 3000.}) {
+        for (double early = 10; early < 400; early += 5) {
+            const double stock = Rolls(62, {{early, -50}}, false), now = Rolls(hz, {{early, -50}}, true);
+            if (early < 200) assert(now == 1);                          // every press the original can count
+            if (early > 211 + 2000/hz) assert(now == 0);                // and not much earlier ones
+            assert(stock <= 1);
+        }
+        const double step = 1000/hz;
+        for (double brush : {4., 8., 14.}) if (brush > step) {          // brushed 400 ms before, pulled at 120: at 62 Hz luck, here always
+            assert(Rolls(hz, {{400, 400 - brush}, {120, -50}}, true) == 1);
+            assert(Rolls(hz, {{400, 400 - brush}, {120, -50}}, false) == 0);
+            if (brush + step < 20) assert(Rolls(hz, {{400, 400 - brush}, {380, 380 - brush}, {350, 350 - brush}, {120, -50}}, true) == 1);
+        }
+        assert(Rolls(hz, {{300, 234}, {100, -50}}, true) == 0 && Rolls(62, {{300, 234}, {100, -50}}, false) == 0);     // mashing does not help
+        assert(Rolls(hz, {{500, -50}}, true) == 0);                     // nor does holding it all the way
+    }
+}
+static void RollInTheLandingTick() {                          // brushed, then pulled in the very tick of the landing: the look comes before the end of the tick
+    int who; RollPress r; float t = 100;
+    auto tick = [&](bool key) { r.Poll(&who, key, t, .002); t += .002f; };
+    for (int i = 0; i < 5; ++i) tick(false);
+    tick(true); tick(true); for (int i = 0; i < 125; ++i) tick(false);
+    assert(!r.Fresh(t)); r.Poll(&who, true, t, 0); assert(r.Fresh(t));
+    tick(true); for (int i = 0; i < 9; ++i) tick(true); tick(false); assert(r.Fresh(t));      // and it stays a whole press
+}
 int main() {
+    RollPresses();
+    RollInTheLandingTick();
     RepeatedUse();
     Timing();
     ClipTimes();

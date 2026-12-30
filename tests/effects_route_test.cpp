@@ -10,7 +10,9 @@ bool steps::Stock(bool) { return true; }
 bool IsA(const void*,const void*) { return false; }
 void* FindObject(const char*,const char*) { return nullptr; }
 void PreviewTurn(float,float,double,int&,int&) {}
-bool OriginalMouseSmoothing() { return false; }
+bool OriginalMouseSmoothing(bool) { return false; }
+void MouseWorldMode(bool) {}
+void AnalogWorldMode(bool) {}
 }
 namespace engine62::scene {
 void Begin(void*,void*) {}

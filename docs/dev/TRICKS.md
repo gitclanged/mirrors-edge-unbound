@@ -1,7 +1,7 @@
 # Speedrun tricks on PC
 
 **Game engine = Original 62 a second is the reference for runs.**
-With **Every frame** (`[Rate] EngineRate=0`), `[Rate] StockWindows=1` (default `1`, `unbound.ini` only, restart required; `0` or `[Modules] StockWindows=0` turns it off) matches stock 62 Hz timing for side jumps, wall boosts, airborne animation exits and repeated use at any frame rate, while unlocked rates can still change the odds or the route. It rests automatically when `EngineRate=62` runs original world steps. Speeds use game units per second.
+With **Every frame** (`[Rate] EngineRate=0`), `[Rate] StockWindows=1` (default `1`, `unbound.ini` only, restart required; `0` or `[Modules] StockWindows=0` turns it off) matches stock 62 Hz timing for side jumps, wall boosts, rolls after a light trigger brush, airborne animation exits and repeated use at any frame rate, while unlocked rates can still change the odds or the route. It rests automatically when `EngineRate=62` runs original world steps. Speeds use game units per second.
 The side jump speeds are at 0.2, 0.5 and 1 s. “Repaired” applies to the named action.
 
 | Trick | How to do it | 62 Hz | 144 Hz | 500 Hz |
@@ -48,6 +48,8 @@ A test build of `Harness.Play` set the approach and sent timed key edges on
 PC 1.0.1.0, 2560 × 1440, in fully loaded TT_EdgeA01_p unless named.
 Launch speed is from SetMove and travel from the nearest samples.
 Bursts use key edges. No physical wheel was tested.
+
+In test builds only, `src/harness/play.cpp` also supports `pad <stick x> <stick y> <L2> <R2> [buttons]` (using `Harness.ControllerProbe=3`), `place <x> <y> <z> <yaw>`, `lift <units>`, `speed <vx> <vy> <vz>`, `slopes <x> <y> <half> <step> <top> <bottom>` and `heights <x> <y> <half> <step> <top> <bottom>`.
 
 ### Side jumps
 
@@ -317,12 +319,36 @@ the drop in move 28. Exit speed was 533 / 540 / 541 and travel over
 the input ended. TdMove_IntoZipLine also prevents reuse for 3 s.
 
 The roll used a nominal 330-unit drop and the still kick a 600-unit drop.
-The engine counted 298–299 and 602–603. TdPawn.CanSkillRoll checks 200 ms
-after duck input. TdMove_MeleeAir zeroes vertical velocity once at low
+The engine counted 298–299 and 602–603. A roll does not depend on the press
+alone: `TdPawn.CanSkillRoll` checks 200 ms after crouch went down, and
+`TdPlayerPawn.Tick` ignores further crouch presses for 0.6 s after any press.
+At 62 Hz a brief brush of the trigger before the real pull usually falls
+between ticks; at 500 Hz it is seen and uses up the 0.6 s lock. `RollPress` in
+`src/rate/stock_windows.cpp` ignores touches shorter than one stock tick for
+that lock and keeps a valid press fresh for 13 stock ticks (0.21 s), only ever
+adding rolls alongside the game's own check. Measured in the game with a light
+trigger brush before the pull: 9 of 9 rolls (before: 0, original: 7 of 9).
+Clean presses already had the same window before: jump 880 to 1080 ms after the
+start at 500 Hz, 880 to 1070 at 62 Hz; plain fall, drop off a ledge and jump
+off a ledge give the same result at both rates.
+
+TdMove_MeleeAir zeroes vertical velocity once at low
 horizontal speed. An attack at 600 or 800 ms skipped the hard landing.
 TdPlayerPawn.TakeFallingDamage still took 15 health, the same as no attack.
 The quoted roll and attack endpoints are the successful polls in narrow
 1 ms sweeps at each edge.
+
+## Move timers and other step-counted decisions
+
+`src/rate/move_timing.cpp` (`MoveTiming` module, off in Original 62 via
+`step_hooks.cpp`) converts seven remaining step-counted player decisions to
+elapsed time: the uncontrolled-fall cutoff on the last rollable sweep,
+`TdMove.Timer` charges and vault animation seek, folded grab pull-up release,
+the short walking-tap stop cutoff, speed-history ring bins (springboard and
+air-kick damage), AirBarge upward boost budget, and ladder slow-to-fast descent
+promotion. Details and replay scripts are in [MOVES_AUDIT.md](MOVES_AUDIT.md).
+Verified in offline tests only (`tests/move_timing_test.cpp`); game results
+follow.
 
 ## Long steps and controls
 

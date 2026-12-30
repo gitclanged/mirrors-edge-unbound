@@ -122,6 +122,20 @@ int main() {
     Check("search: too early", !SearchNow(50, 60, 5)); Check("search: still", SearchNow(55, 60, 2.1)); Check("search: only a short stop", !SearchNow(55, 60, 1.5)); Check("search: due anyway", !SearchNow(61, 60, 5)); Check("search: switched off in the game", !SearchNow(50, 0, 5));
     const unsigned long long much = 1500ull << 20; Check("search later: moving", SearchLater(59.9f, 60, .2, 0, much)); Check("search later: not yet due", !SearchLater(58, 60, .2, 0, much)); Check("search later: not when still", !SearchLater(59.9f, 60, 3, 0, much));
     Check("search later: not for ever", !SearchLater(59.9f, 60, .2, 121, much)); Check("search later: not without memory", !SearchLater(59.9f, 60, .2, 0, 600ull << 20)); Check("search later: switched off in the game", !SearchLater(59.9f, 0, .2, 0, much));
+    // The game asks for a search itself: a part of the level has left and the script waits for that before it loads the next one.
+    Check("asked by the game", Asked(61, 60) && !Asked(60, 60) && !Asked(61, 0)); Check("a request never waits", !SearchLater(61, 60, 0, 0, much) && !SearchLater(61.2f, 60, .5, 10, much) && !SearchNow(61, 60, 5));
+    { auto run = [&](float start, int askAt, bool still, int frames) {
+          float since = start, before = -1; double waited = 0; int asked = -1; const float interval = 60, dt = .002f;
+          for (int i = 0; i < frames; ++i) {                    // Offer, the game's step with its own check, TakeBack; the request comes after the step, as in the game
+              before = -1;
+              if (SearchNow(since, interval, still ? 5 : 0)) { before = since; since = interval + kOffer; }
+              else if (since > interval * .99f && SearchLater(since, interval, still ? 5 : 0, waited, much)) { waited += since - interval * .98f; since = interval * .98f; }
+              since += dt; if (since > interval) { since = 0; if (asked >= 0) return i - asked; }
+              if (i == askAt) { since = interval + 1; asked = i; }
+              if (before >= 0 && since > before && since < interval + kAsked) since = before + dt;
+          }
+          return -1; };
+      for (float start : { 0.f, 30.f, 53.9f, 58.8f, 59.39f, 59.99f }) for (bool still : { false, true }) Check("a request runs in the very next step", run(start, 100, still, 2000) == 1); }
     // the way Offer uses it: moving all the time at 500 Hz, the search comes after three intervals
     float since = 0; double waited = 0, clock = 0; while (since <= 60 && clock < 1000) { if (SearchLater(since, 60, 0, waited, much)) { waited += since - 60 * .98f; since = 60 * .98f; } since += .002f; clock += .002; } Check("search later: three intervals", std::abs(clock - 180) < 3);
     // The real walk over the threads, on this test itself.

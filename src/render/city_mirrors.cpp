@@ -39,6 +39,7 @@ struct Wish {
     void* scene = nullptr;              // of the world it belongs to: a picture of any other world shows no city
     Name map{};
     std::vector<Name> parts;
+    std::vector<Name> drawn;            // of those the ones the game can draw already: their level is there
 };
 SRWLOCK wishLock = SRWLOCK_INIT;
 std::shared_ptr<const Wish> wish;                                           // under wishLock; never changed once it is there
@@ -77,8 +78,10 @@ void Think() {
     const int count = info ? At<int>(info, 0xBF0) : 0;
     // on the screen, or about to be: bIsVisible, bShouldBeVisible
     auto shown = [&](int i) { return list[i] && At<unsigned>(list[i], 0x60) & 0x101; };
+    // and its level is loaded (LoadedLevel): the game may be adding its objects to the scene already
+    auto drawn = [&](int i) { return shown(i) && At<void*>(list[i], 0x44); };
     now.hash = 2166136261u;
-    if (list) for (int i = 0; i < count; ++i) now.hash = (now.hash ^ (shown(i) ? At<int>(list[i], 0x3C) : 0)) * 16777619u;
+    if (list) for (int i = 0; i < count; ++i) now.hash = (now.hash ^ (shown(i) ? At<int>(list[i], 0x3C) * 2 + drawn(i) : 0)) * 16777619u;
     if (!memcmp(&now, &last, sizeof now)) return;
     const auto made = std::make_shared<Wish>();
     Wish& w = *made;
@@ -86,10 +89,12 @@ void Think() {
         w.scene = now.scene;
         Text((const char*)now.package + 0x2C, w.map);
         w.parts.push_back(w.map);                                           // the map that is always there holds things too
+        w.drawn.push_back(w.map);
         if (list) for (int i = 0; i < count; ++i) if (list[i]) {
             Name n;
             Text((const char*)list[i] + 0x3C, n);
             if (shown(i) && n.s[0]) w.parts.push_back(n);
+            if (drawn(i) && n.s[0]) w.drawn.push_back(n);
             if (tell > 1) Log("city: the game's part %d %s flags %X, level %p", i, n.s, At<unsigned>(list[i], 0x60), At<void*>(list[i], 0x44));
         }
         const size_t n = strlen(w.map.s);
@@ -161,6 +166,16 @@ Progress::Phase Result(DWORD code) {
     }
 }
 
+// The helper's cores: up to eight the game does not use. Where the game has them all, only the first, which the frame's threads avoid already (smooth.cpp).
+// On the game's own eight cores its eight threads halved the frame rate even at idle priority, with pauses of 30 to 60 ms: a thread the picture waits
+// for stood behind one of them for a whole time slice of Windows. On one of these cores nothing of that is left, the maps only take longer.
+DWORD_PTR HelperCores(DWORD_PTR ours, DWORD_PTR all) {
+    DWORD_PTR spare = all & ~ours, use = 0;
+    if (!spare) return all & (~all + 1);
+    for (unsigned i = 0; spare && i < 8; ++i) { use |= spare & (~spare + 1); spare &= spare - 1; }
+    return use;
+}
+
 // All process, pipe and log I/O is here, never in a game or render tick. Create the
 // process already in the kill-on-close job, even if the game exits during launch.
 // said: its last line that is no progress. Empty when every map was up to date.
@@ -212,10 +227,11 @@ Progress::Phase RunTool(const Task& run, char (&said)[256]) {
     Handle process{ p.hProcess }, thread{ p.hThread }, log{ PrepareLog() };
     write.close();
     DWORD_PTR ours = 0, all = 0;
-    if (GetProcessAffinityMask(GetCurrentProcess(), &ours, &all) && (all & ~ours)) {
-        DWORD_PTR spare = all & ~ours, use = 0;
-        for (unsigned i = 0; spare && i < 8; ++i) { use |= spare & (~spare + 1); spare &= spare - 1; }
-        SetProcessAffinityMask(process.h, use);
+    if (GetProcessAffinityMask(GetCurrentProcess(), &ours, &all)) {
+#ifndef UB_RELEASE
+        if (static const bool none = GetEnvironmentVariableW(L"UNBOUND_Harness_CityNoSpare", nullptr, 0) > 0; none) all = ours;             // as on a PC with only as many cores as the game uses
+#endif
+        SetProcessAffinityMask(process.h, HelperCores(ours, all));
     }
     if (run.serial != generation) return Progress::Idle;                   // job closes while still suspended
     if (ResumeThread(thread.h) == DWORD(-1)) return Progress::Failed;
@@ -457,7 +473,7 @@ void Wake(const std::shared_ptr<File>& f) {
 struct PartState {
     uint32_t id = 0;                                                        // of the renderer, 0 none
     uint32_t stream = 0, element = 0, open = 0;                             // what is ordered next, blocks still on their way
-    bool wanted = false, finished = false;
+    bool wanted = false, finished = false, drawn = false;                   // drawn: the game may have its objects on the screen
     double left = 0;                                                        // when it was last wanted
 };
 struct Shown {
@@ -478,6 +494,9 @@ struct Shown {
     void* asked = nullptr;                                                  // the main view that has not drawn its base pass yet
     const void* renderer = nullptr;                                         // of the main view whose glass gets the picture now
     double started = 0, readyAt = 0, again = 0;                             // again: when to look for the file once more, 0 never
+    bool joining = false;                                                   // a part is finished, the renderer may not show it yet
+    double heldSince = 0;                                                   // no picture since then: a part on the screen is not in it
+    const char* heldFor = "";
 } g;
 float fadeStart = 40, fadeEnd = 80;
 int lines;                                                                  // of rays; 0: half of the picture's
@@ -496,6 +515,8 @@ void Leave() {                                                              // t
     g.begun = false;
     g.readyAt = 0;                                                          // the next one is not shown either before all of it is there
     g.texturesOrdered = g.texturesDone = 0;
+    g.joining = false;
+    g.heldSince = 0;
 }
 void ClearCity() {
     if (!tell) return g.city->Clear();
@@ -578,12 +599,14 @@ void Follow() {                                                             // t
         Look();
     }
     if (g.parts.empty()) return;                                            // filled when the file is open, see Open()
-    for (auto& p : g.parts) p.wanted = false;
+    for (auto& p : g.parts) p.wanted = p.drawn = false;
     for (auto& n : w.parts) {
         bool known = false;
         for (size_t i = 0; i < g.parts.size(); ++i) if (!strncmp(n.s, g.file->t.parts[i].name, sizeof n.s)) g.parts[i].wanted = known = true;
         if (tell && !known) Log("city: part %s is not in the file", n.s);
     }
+    for (auto& n : w.drawn)
+        for (size_t i = 0; i < g.parts.size(); ++i) if (!strncmp(n.s, g.file->t.parts[i].name, sizeof n.s)) g.parts[i].drawn = true;
 }
 
 bool Open() {                                                               // the file is there: textures and materials get their places
@@ -691,6 +714,7 @@ bool Give(Slot& s, double end) {
         const HRESULT hr = g.city->FinishPart(p.id);
         if (FAILED(hr)) { Refuse("a level part was refused", hr); return false; }
         p.finished = true;
+        g.joining = true;
         if (tell) Log("city: part %s there after %.3f s", f.parts[s.part].name, ub::Now() - g.started);
     }
     return true;
@@ -781,12 +805,34 @@ void Draw(void* renderer, IDirect3DDevice9* d) {
     const HRESULT hr = g.city->Render(&v, g.target.tex);
     if (FAILED(hr)) return Refuse("the renderer could not draw it", hr);
     if (hr != D3D_OK) { ub::cityReady = false; return; }
-    if (!g.readyAt) {                                                       // the first time not before everything is there that should be
+    // The picture goes into every lit surface that reads a cube, by its place on the screen; only the city's own walls keep the glass behind them
+    // out of it. A level part the game draws but the city does not have yet has no walls in the picture, and its doors and metal show the glass
+    // of the city behind them like a portal. So no picture while such a part is on its way, or finished but not yet in the renderer's tree.
+    uint32_t wanted = 0, there = 0, finished = 0;
+    const char* missing = nullptr;
+    for (size_t i = 0; i < g.parts.size(); ++i) {
+        const PartState& p = g.parts[i];
+        wanted += p.wanted, there += p.wanted && p.finished, finished += p.finished;
+        if (p.drawn && !p.finished && !missing) missing = g.file->t.parts[i].name;
+    }
+    if (!missing && (g.joining || !g.readyAt)) {
         UbCityTimes t{};
         g.city->GetTimes(&t, FALSE);
-        uint32_t wanted = 0, there = 0;
-        for (auto& p : g.parts) wanted += p.wanted, there += p.wanted && p.finished;
-        if (there < wanted || t.joining || t.parts < there) return;
+        if (t.joining || t.parts < finished) missing = "(the renderer's tree)";
+        else g.joining = false;
+    }
+    if (g.readyAt) {                                                        // said once it is over: how long the glass went without the city
+        if (missing && !g.heldSince) g.heldSince = ub::Now(), g.heldFor = missing;
+        if (!missing && g.heldSince) {
+            Log("GlassReflections: no city in the glass for %.3f s, waiting for part %s", ub::Now() - g.heldSince, g.heldFor);
+            g.heldSince = 0;
+        }
+    }
+    if (missing) return;
+    if (!g.readyAt) {                                                       // the first time not before everything is there that should be
+        if (there < wanted) return;
+        UbCityTimes t{};
+        g.city->GetTimes(&t, FALSE);
         g.readyAt = ub::Now();
         Log("GlassReflections: all buildings of %s after %.2f s, %u parts, %ux%u rays, %.0f MiB video memory", g.map.s, g.readyAt - g.started, t.parts, v.raysWidth, v.raysHeight, t.videoMemory / 1048576.);
     }

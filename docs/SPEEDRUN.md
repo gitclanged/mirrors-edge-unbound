@@ -7,6 +7,12 @@ Open **Options → UNBOUND** from the main menu or while paused. Set **Group** t
 | `0` | **Every frame** | Default. Runs one real game step per rendered frame with rate-independent movement fixes and `[Rate] StockWindows=1` trick windows. |
 | `62` | **Original (62 Hz)** | Reference for speedruns. Advances the world in original 1/62 s (16.13 ms) steps while keeping the renderer's frame limit independent. |
 
+**Exact chapter clock** (`[Rate] ExactClock=1`) corrects rounding in chapter race time and distance. It can change the recorded result. Time trials use the separate level clock. **Original 62** keeps the original chapter clock. See [Chapter race clock](dev/EXACT_CLOCK.md).
+
+**For a reference run, choose Original (62 Hz) and set Mouse smoothing to Automatic.** This follows the game's own setting. Upgrading keeps a saved Off, even if it was the old default. With the same inputs on the same steps, [all 5,622 recorded player steps](dev/EXACT62.md) matched the game on two time trial segments, a side jump sequence and a story segment. Enemy positions and race clocks still differed. The tests did not cover a full race or guarantee when live input reaches a step. Check your category rules before submitting a run.
+
+[Practice](PRACTICE.md) is off in Original 62. In Every frame its displays can remain visible during timed runs. Saving spots, loading them and slow motion require offline story play. The [shorter countdown](COUNTDOWN.md) applies only to offline time trials in Every frame. [Open all races](UNLOCK_TRIALS.md) affects offline selection without changing your profile unlocks.
+
 Engineering details and test setups are in [dev/ENGINE62.md](dev/ENGINE62.md) and [dev/TRICKS.md](dev/TRICKS.md).
 
 ## Original 62 steps per second (`EngineRate=62`)
@@ -14,7 +20,7 @@ Engineering details and test setups are in [dev/ENGINE62.md](dev/ENGINE62.md) an
 When `EngineRate=62` is active:
 
 - **Simulation:** The world steps in increments of 1/62 s using the game's original movement, AI, physics-rate and animation paths (`StockWindows` rests automatically). If 5 or more steps fall behind during a hitch, a single catch-up call consumes the full elapsed interval (up to the game's 0.4 s clamp after time dilation).
-- **Rendering and look:** Frames draw between steps at the limit you set under **Presets and frame rate → Frame rate limit** (`[Rate] Limit`). Free look previews accumulated mouse counts and the right stick on every rendered frame (measured mouse-to-finished-picture delay: `2.79 ms` average, 95% below `3.17 ms` at 2560×1440 on Ryzen 9 7950X3D + Radeon RX 7900 XTX). Aim assistance, mouse smoothing and view-constraining moves can limit the preview.
+- **Rendering and look:** Frames draw between steps at the limit you set under **Presets and frame rate → Frame rate limit** (`[Rate] Limit`). Free look can preview mouse and stick turns between steps. Smoothing, aim assistance and some moves can limit this preview. With the game's smoothing enabled, synthetic mouse input took 6.55 ms on average to reach a finished picture at 2560×1440 (95th percentile 11.67 ms).
 - **Movement latency:** Movement keys take effect on the next 1/62 s step, adding up to one step (16.13 ms) of wait (measured synthetic strafe-to-finished-picture delay: `10.33 ms` average, 95% below `17.64 ms`), and the drawn body position trails the simulation by up to one step.
 - **Frame rate:** In Escape `ChaseFlyby` (Frames preset, 2560×1440 HDR, uncapped, Anti-Lag 2 active, seconds 11–59, paired runs), `EngineRate=0` averaged `1114.53` FPS (`606.96` 1% low, `0.897 ms` mean, `3.59 ms` worst) and `EngineRate=62` averaged `1148.50` FPS (`467.63` 1% low, `0.871 ms` mean, `6.12 ms` worst).
 - **Known limits:** The mode is experimental. While scripted movement replays on `TT_EdgeA01_p` and `TT_CranesD01_p` matched original 1/62 s movement routines step for step, complete time trials, saved times, ghosts, physical controller runs, Alt-Tab, cutscene skips, lift rides and extended play still need verification. Special PhysX sprites, trail history and untracked or rebuilt particle emitter components advance only on world steps.
@@ -23,7 +29,7 @@ To remove the mode and its menu row at startup, set `[Modules] Engine62=0` and r
 
 ## Tricks at any frame rate (`EngineRate=0`, `StockWindows=1`)
 
-In **Every frame** mode (`EngineRate=0`), the goal is to keep distance, height and timing within 1% of the 62 Hz game. [Tests at 144, 500 and 1000 Hz](dev/FINDINGS.md#movement-at-any-simulation-rate) met that goal for the measured runs, jumps, wall climbs, wall runs, slides, stairs and curbs. Some tricks [differ by more](#remaining-differences-and-unverified-tricks).
+In **Every frame** mode (`EngineRate=0`), the goal is to keep distance, height and timing within 1% of the 62 Hz game. [Tests at 144, 500 and 1000 Hz](dev/FINDINGS.md#movement-at-any-simulation-rate) met that goal for the measured runs, jumps, wall climbs, wall runs, slides, steep roofs, stairs and curbs. Move timers and several other step-counted decisions are handled in `MoveTiming` ([dev/MOVES_AUDIT.md](dev/MOVES_AUDIT.md), offline tests only so far; game results follow). Some tricks [differ by more](#remaining-differences-and-unverified-tricks).
 
 At 30 FPS, a 60° wall hit slowed the player 13% less than at 62 Hz. Long ramps slowed the player 2.4% more. A single step lasts longer than the engine's interval between contacts. The unmodded game behaved the same way at 30 FPS.
 
@@ -31,6 +37,7 @@ Some tricks give you one game step (16.13 ms at 62 Hz) to press a button or chan
 
 - Turning side jumps (`TdMove_DodgeJump` / `LandNormal` remainder acceleration)
 - Instant wall boosts (`TdMove_WallrunJump` initial auto-turn impulse over 1/62 s)
+- Rolls after a light trigger brush before the real pull (ignoring touches shorter than one 62 Hz tick for the 0.6 s crouch lock while keeping clean presses unchanged)
 - Airborne animation exits where root motion or a custom animation briefly sets `Walking` over a drop (`wall kick jump`, `right wall kick`, `double kick`, `side step` or `slide` out of a kick, `weapon switch` after a kick, `roll off a ledge`, `barbed-wire stumble jump`), including during Reaction Time time dilation
 - Crouched, sliding or coiling double-use skips on valves (`SeqEvent_TdUsed` repeat window kept across 16.13 ms of real time)
 

@@ -333,6 +333,36 @@ void WakeRoundTrip(bool wind) {
 
 #include "fail_alloc.h"
 static void __fastcall RemoveLast(void* set, void*, int, void*) { --ub::At<int>(set, 0x10); }
+// A restart takes lying and flying pieces with it, inside and outside PhysX, and nothing that is broken afterwards.
+static int g_rows;
+static int __fastcall DeathRow(void*, void*, int) { return ++g_rows; }
+static void Restart() {
+    game::Jump(0x10AD160, (void*)DeathRow);
+    alignas(8) char solid[0x50]{}, smoke[0x50]{};
+    char pieces[3][0x40]{}, puffs[2][0x40]{};
+    for (auto& p : pieces) ub::At<float>(p, 0x08) = .1f, ub::At<float>(p, 0x0C) = .25f;
+    ub::At<float>(pieces[2], 0x0C) = 1.5f;                                    // this one is leaving anyway
+    for (auto& p : puffs) ub::At<float>(p, 0x08) = .1f, ub::At<float>(p, 0x0C) = .25f;
+    ub::At<void*>(solid, 0x08) = pieces; ub::At<int>(solid, 0x04) = 0x40; ub::At<int>(solid, 0x10) = 3;
+    ub::At<void*>(smoke, 0x08) = puffs;  ub::At<int>(smoke, 0x04) = 0x40; ub::At<int>(smoke, 0x10) = 2;
+    auto& a = *GetOrCreateSetState(solid); auto& b = *GetOrCreateSetState(smoke);
+    a.isMesh = a.isDebris = true; b.isDebris = false;
+    a.laid.resize(5); a.laidFull.resize(60); a.laidDrawn.resize(60);
+    g_clear = 0; ClearPieces();
+    Check("no restart, all stay", 0, a.laid.size() == 5 && !g_rows, 1, 0);
+    oReload = [](void*, void*) -> void { Check("asked for before the level goes", 0, g_clear, 1, 0); };
+    HookReload(nullptr, nullptr);
+    g_stepped = 1; EnforceDebrisCap(); ClearPieces();
+    Check("lying pieces gone", 0, a.laid.empty() && a.laidFull.empty() && a.laidDrawn.empty() && a.dirty, 1, 0);
+    Check("flying pieces at their end", 0, g_rows == 2 && ub::At<float>(pieces[0], 0x0C) == kLastMoment && ub::At<float>(pieces[2], 0x0C) == 1.5f, 1, 0);
+    Check("smoke stays", 0, ub::At<float>(puffs[0], 0x0C), .25, 0);
+    ClearPieces(); Check("only once", 0, g_rows, 2, 0);
+    EnforceDebrisCap(); Check("until an effects step has passed", 0, g_clear, 2, 0);
+    g_stepped = 1; EnforceDebrisCap(); Check("then new pieces stay", 0, g_clear, 0, 0);
+    g_clear = 1; ClearPieces(); EnforceDebrisCap(); Check("no effects step yet", 0, g_clear, 2, 0);
+    g_cleared -= 1; EnforceDebrisCap(); Check("effects physics off: over after half a second", 0, g_clear, 0, 0);
+    FreeSetState(a); FreeSetState(b);
+}
 int main() {
     // A failed growth leaves an uncached tail. Swapping it into a cached slot
     // must discard the old occupant, including its drawn pose and sleep state.
@@ -699,6 +729,7 @@ int main() {
     WakeRoundTrip(false);
     WakeRoundTrip(true);
     WindHook();
+    Restart();
     printf("debris: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails != 0;
 }

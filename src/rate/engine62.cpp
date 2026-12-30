@@ -11,7 +11,9 @@
 
 namespace ub {
 void PreviewTurn(float turn, float look, double scale, int& yaw, int& pitch);
-bool OriginalMouseSmoothing();
+bool OriginalMouseSmoothing(bool game);
+void MouseWorldMode(bool fixed);
+void AnalogWorldMode(bool fixed);
 }
 namespace engine62 {
 namespace {
@@ -23,6 +25,12 @@ auto const tick = (Tick)0xB5B830;
 auto const paint = (Paint)0xB421C0;
 void *playerClass, *padClass, *pawnClass, *gameClass, *menuClass, *consoleInput, *hudClass;
 bool enabled, wanted, drawing;
+void (*adjustMouse)(float&, float&, bool);
+bool Original62() { return enabled; }
+bool Early() {
+    // Optional modules need the mode actually applied, including after Cancel or a failed switch.
+    return ub::Offer("Original62", (void*)Original62);
+}
 struct Player {
     void *world, *info, *pc, *pawn, *camera, *input;
     bool operator==(const Player&) const = default;
@@ -77,19 +85,22 @@ Rot Preview(const Player& p, float yaw, float pitch, bool consumed) {
     void* in = p.input;
     float x = At<float>(in,0x108), y = At<float>(in,0x10C);
     unsigned flags = At<unsigned>(in,0xE4), options = At<unsigned>(in,0x170);
-    if (consumed || ((flags&0x800) && ub::OriginalMouseSmoothing())) x = y = 0;
+    if (consumed || ub::OriginalMouseSmoothing((flags&0x800)!=0)) x = y = 0;
     if (!x && !y && !yaw && !pitch) return {};
     float scale = At<float>(in,0x180)*step;
     float sensitivity = At<float>(in,0xF8);
     float fov = ((At<unsigned>(p.camera,0x1D0)&1) ? At<float>(p.camera,0x1D4) : p.cache().fov)*.01111f;
     float mobility = ((float(__thiscall*)(void*))ub::VT(p.pawn,0x420))(p.pawn);
     if (options&2) mobility *= At<float>(in,0x184);
-    yaw = (yaw*scale*At<float>(in,0x14C)+x*sensitivity)*fov*mobility;
-    pitch = (pitch*scale*At<float>(in,0x150)+y*sensitivity)*(fov*1.78f)*mobility;
-    if (flags&2) pitch=-pitch;
-    if ((flags&1) && (options&4)) pitch=-pitch;
     int aim = angle(At<int>(p.pc,0xF4));
     bool slow = std::abs(angle(aim-At<int>(p.pawn,0xF4))) >= 11469;
+    x *= sensitivity;
+    y *= sensitivity;
+    if (adjustMouse) adjustMouse(x, y, slow);
+    yaw = (yaw*scale*At<float>(in,0x14C)+x)*fov*mobility;
+    pitch = (pitch*scale*At<float>(in,0x150)+y)*(fov*1.78f)*mobility;
+    if (flags&2) pitch=-pitch;
+    if ((flags&1) && (options&4)) pitch=-pitch;
     Rot r{};
     if (!(std::abs(yaw)<1000000 && std::abs(pitch)<1000000)) return {};
     ub::PreviewTurn(yaw,pitch,slow ? .4 : 1.,r.yaw,r.pitch);
@@ -325,7 +336,7 @@ bool Classes() {
     ub::Log("SKIP Engine62: missing player classes");
     return false;
 }
-UB_MODULE(engine62, "Engine62", nullptr, Ready, nullptr, nullptr);
+UB_MODULE(engine62, "Engine62", Early, Ready, nullptr, nullptr);
 void Apply(float) {
     engine62_module.postTick=nullptr;
     const double begin=ub::Now();
@@ -340,6 +351,8 @@ void Apply(float) {
     ub::Shared().pictureDelta.store(0,std::memory_order_relaxed);
     scene::Clear(enabled && s.player.world && s.player==Current());
     s={}; next=0; enabled=wanted;
+    ub::MouseWorldMode(enabled);
+    ub::AnalogWorldMode(enabled);
     RouteSteps(enabled);
     costs[0]=costs[1]={};
     ub::Log("Engine62: %s, switch %.2f ms",enabled ? "62 world steps per second" : "every frame",
@@ -350,6 +363,7 @@ void Request(const char* value) {
     engine62_module.postTick=Apply;
 }
 void Ready() {
+    adjustMouse = (decltype(adjustMouse))ub::Want("AdjustMouse");
     ub::RegisterMenuSetting("Rate","EngineRate",Request);
     if (ub::CfgInt("Rate","EngineRate",0)==62) Request("62");
 }

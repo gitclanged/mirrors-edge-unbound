@@ -401,7 +401,7 @@ def nothing_is_lost(work: str, verified_exe: str, v1: tuple, v2: tuple, cache: s
     print("PASS 17: prepared maps can be removed later, nothing stays without a word")
 
 
-PART_NAMES = ("FrameRate", "Performance", "Graphics", "Glass", "Interface")
+PART_NAMES = ("FrameRate", "Performance", "Graphics", "Glass", "Interface", "Sound")
 PART_INI = b"[Parts]\r\n" + b"".join(name.encode() + b"=1\r\n" for name in PART_NAMES) + b"\r\n"
 
 
@@ -419,7 +419,11 @@ def parts_tests(work: str, verified_exe: str, setup: str, update: str) -> None:
         assert r.returncode == expect, (args, r.returncode, r.stdout, r.stderr)
         return r.stdout + r.stderr
 
+    stock = os.path.join(bins, "OpenAL32.dll")
+    write_bytes(stock, b"original router")
+
     def verify(mask, custom=False):
+        assert read_bytes(stock) == b"original router"
         m = load_manifest(bins)
         assert m["installed"] and m["parts"] == mask and not os.path.exists(pending)
         values = configparser.ConfigParser(interpolation=None)
@@ -428,12 +432,14 @@ def parts_tests(work: str, verified_exe: str, setup: str, update: str) -> None:
             assert values.getint("Parts", name) == ((mask >> i) & 1), (mask, name)
         assert values.getint("Rate", "Limit") == (165 if custom else 0)
         expected = {"dinput8.dll", "unbound.ini", "unbound/LICENSES.txt"}
+        if mask & 32:
+            expected.update(("unbound/OpenAL32.dll", "unbound/sound.conf"))
         if mask & 4:
             expected.add("city.exe")
         if mask & (1 | 2 | 4 | 16):
             expected.add("unbound/d3d9.dll")
         assert {f["path"] for f in m["installed_files"]} == expected
-        for name in ("city.exe", "unbound/d3d9.dll"):
+        for name in ("city.exe", "unbound/d3d9.dll", "unbound/OpenAL32.dll", "unbound/sound.conf"):
             assert os.path.exists(os.path.join(bins, name)) == (name in expected)
         for f in m["installed_files"]:
             if not custom or f["path"] != "unbound.ini":
@@ -452,7 +458,7 @@ def parts_tests(work: str, verified_exe: str, setup: str, update: str) -> None:
     assert read_bytes(ini) == truncated and not os.path.exists(pending)
     assert not os.path.exists(os.path.join(bins, "dinput8.dll"))
     os.remove(ini)
-    for mask in range(32):
+    for mask in range(1 << len(PART_NAMES)):
         selected = ",".join(n.lower() for i, n in enumerate(PART_NAMES) if mask & (1 << i)) or "none"
         run("/install", "/parts", selected)
         verify(mask)
@@ -464,10 +470,22 @@ def parts_tests(work: str, verified_exe: str, setup: str, update: str) -> None:
     run("/install", exe=update)
     verify(8)
     run("/parts", "all", exe=update)
-    verify(31)
+    verify(63)
     run("/uninstall")
     assert not os.path.exists(ini)
-    print("PASS 18: all 32 choices, invalid lists, update, repair without INI and clean uninstall")
+    assert read_bytes(stock) == b"original router"
+    companion = os.path.join(bins, "unbound", "OpenAL32.dll")
+    write_bytes(companion, b"prior library")
+    run("/parts", "Sound")
+    os.remove(companion)
+    run("/repair")
+    verify(32)
+    run("/parts", "none")
+    assert read_bytes(companion) == b"prior library"
+    run("/uninstall")
+    assert read_bytes(stock) == b"original router" and read_bytes(companion) == b"prior library"
+    os.remove(companion)
+    print("PASS 18: all 64 choices, invalid lists, update, repair without INI and clean uninstall")
 
     run()
     old = load_manifest(bins)
@@ -477,13 +495,13 @@ def parts_tests(work: str, verified_exe: str, setup: str, update: str) -> None:
     write_bytes(ini, read_bytes(ini).replace(PART_INI, b"").replace(b"Limit=0", b"Limit=165"))
     assert b"[Parts]" not in read_bytes(ini)
     assert "downgrade" not in run("/install", exe=update).lower()
-    verify(31, True)
+    verify(63, True)
     assert load_manifest(bins)["installer_version"] != old["installer_version"]
     write_bytes(ini, read_bytes(ini).replace(b"Graphics=1", b"Graphics=0"))
     run("/repair")
-    verify(27, True)
+    verify(59, True)
     run("/install", "/reset-ini")
-    verify(27)
+    verify(59)
     run("/uninstall")
     print("PASS 19: pre-Parts update, manual choice, Repair and reset")
 
@@ -507,7 +525,7 @@ def parts_tests(work: str, verified_exe: str, setup: str, update: str) -> None:
     run("/parts", "glass")
     paused(update, "/install", game, 40, "/parts", "all").kill()
     run("/repair", exe=update)
-    verify(31)
+    verify(63)
     with held(renderer):
         run("/parts", "glass", expect=1, exe=update)
         assert os.path.exists(pending)
@@ -526,11 +544,31 @@ def notice_tests(work, verified_exe, setup, update):
     sys.path.insert(0, str(root / "tools"))
     try:
         from notices import licence_files, licence_text
-        from release import package
+        from public_check import SETUP_ASSETS, plain_icon, plain_png
+        from release import inspect, package
     finally:
         sys.path.pop(0)
     sources = [root / "LICENSE", root / "CREDITS.md", *sorted((root / "LICENSES").glob("*.txt"))]
+    for name, expected in SETUP_ASSETS.items():
+        data = (root / name).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == expected, name
+        if name.endswith((".png", ".ico")):
+            check = plain_png if name.endswith(".png") else plain_icon
+            assert check(data) and not check(data + b"trailing data"), name
+            assert not check(data.replace(b"IDAT", b"tEXt", 1)), name
+        else:
+            assert data in read_bytes(setup), name
+    # A pair of adjacent HIGHLOW relocations can resemble a drive prefix.
+    inspect('proxy.dll', b'MZ' + bytes.fromhex('43 3a 5c 3a'))
+    for path in [b'C:\\', b'c:\\private', b'C:\\folder', 'C:\\file'.encode('utf-16-le')]:
+        try:
+            inspect('proxy.dll', b'MZ' + path)
+        except ValueError as error:
+            assert 'drive path' in str(error)
+        else:
+            raise AssertionError('missed a local path')
     files = licence_files()
+    assert b"Copyright 2020 The Archivo Project Authors" in files["LICENSES/Archivo.txt"]
     text = licence_text(files)
     assert files["CREDITS.md"] == sources[1].read_bytes()
     assert all(source.read_bytes() in text for source in sources)
@@ -816,7 +854,7 @@ def main() -> int:
         m = load_manifest(b_fresh)
         assert m["installed"] is True
         assert m["game_exe"]["sha256"] == VERIFIED_SHA256
-        assert len(m["installed_files"]) == 5
+        assert len(m["installed_files"]) == 7
         assert any(f["path"] == "city.exe" for f in m["installed_files"])
         for rec in m["installed_files"]:
             assert rec["path"] and rec["size"] > 0 and len(rec["sha256"]) == 64 and rec["date"].endswith("Z")

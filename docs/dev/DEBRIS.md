@@ -301,7 +301,7 @@ flyby and for up to 13 ms, and then jumped.
   render thread (`0xBC3C70`) moved on by that time with its own speed and spin, at most 34 ms. The real place, collisions and game logic stay as they were.
 - Setting `bIsMoving` makes the engine send the real place once more if the object has stopped.
 - Ragdolls and other objects with a skeleton are not included. A chunk can be drawn a little inside a wall just before it hits it, for one frame or two.
-- `[Physics] NeverWaitForEffects=1` (default 1, `unbound.ini` only, restart required; needs `EffectsOffGameThread=1`) skips starting a new physics step while the last effects step still runs, until the owed time reaches what the main scene accepts in one step (0.1 s).
+- `[Physics] NeverWaitForEffects=1` (default 1, `unbound.ini` only, restart required; needs `EffectsOffGameThread=1`) skips starting a new physics step while the last effects step still runs, however late it is. Up to 0.1 s of the missed time is made up for. The rest is lost, and loose objects and glass move slower for a moment. Until 29 December 2026 frames waited at 0.1 s. In an office with 8,000 flying shards a step took 120 ms, which made every following frame too long to skip one, and the game stayed at 8 FPS until the glass lay still.
 - `[Physics] KeepNewPieces=1` (default 1, not listed in unbound.ini, restart required; needs `NeverWaitForEffects=1`) keeps new shards and sparks over a skipped physics step. See "New pieces and skipped steps".
 - `[Physics] BurstsOnce=1` (default 1, not listed in unbound.ini, restart required) keeps an effect from firing the same burst twice at high frame rates. See "The same burst twice".
 - `[Physics] DebrisAtEffectsRate=0` (default 0, `unbound.ini` only, restart required) steps the rigid debris compartment (`PhysicsTimings[1]`) at `EffectsRate` too when `EffectsRate > 0`.
@@ -309,6 +309,20 @@ flyby and for up to 13 ms, and then jumped.
   previous frame and dropped the rest, so below 62 FPS pieces would have aged up to 17 % too slowly and paused in up to every eighth frame (simulated in
   `tests/effects_test.cpp`). It is replaced, switch `[Physics] EffectsClock` (default 1, not listed in unbound.ini). Above 62 FPS both do the same.
 - Log every 5 s: `physics: ... rigid bodies drawn ahead`. Tested offline only (`tests/effects_test.cpp`), not yet seen in the game.
+
+## Materials of flying and lying pieces stay loaded
+
+All effects of one kind share one drawing record. It names the mesh and materials of the first effect. When that effect ends, the game can delete its material during the next search for unused objects, while other effects still draw with the record. On 29 December 2026 the game crashed at 0xD95DD6, on the render thread, 29 ms after such a search. Pieces that lie for minutes make this more likely than in the original.
+
+`src/phys/particle_refs.cpp` keeps a list of the live drawing data (constructor 0xD9E120, destructor 0xD9E3D0). Before each search it protects every mesh and material named there. Afterwards it removes the protection again, so nothing stays in memory for good. `[Harness] ParticleObjects=1` only watches and logs each object that is deleted while drawn.
+
+The crash was not reproduced: two watch runs in the same office with 152 searches, constant glass and two restarts found no such object, and neither did the flights. A run with the protection on (44 searches, two restarts) had no crash either. The cause is taken from the crash dump, not from a repeated crash. The offline test `particle_refs_test` covers the protection itself.
+
+That protection introduced a crash at the change to the next chapter or to the menu (`0xFFA706`): in Unreal Engine an object keeps everything it is part of alive, so pinning one material of a flying piece kept the entire old level in memory across the chapter change. `src/phys/particle_refs.cpp` now walks each object's outer chain (`LevelOf`) and skips pinning anything whose level is neither the current world's persistent level nor a currently streamed level. Seen in the game every time before, gone since; also covered by `tests/particle_refs_test.cpp`.
+
+## Pieces go with a restart from a checkpoint
+
+Reloading a checkpoint reloads the script levels and makes broken windows whole again. With stretched lifetimes and resting storage, old shards would otherwise stay beside the restored windows. `HookReload` in `src/phys/debris.cpp` hooks the checkpoint reload function (`0x11C6360`) and clears all lying and flying debris pieces and fractured chunks on the next tick while leaving level litter (paper and leaves) untouched. Seen in the game: 898 lying and 15 flying pieces cleared on restart; also checked offline in `tests/debris_test.cpp`.
 
 ## New pieces and skipped steps
 
@@ -335,6 +349,23 @@ Pieces thrown out in the flyby until level second 36, one flight each, a piece t
 | `EngineRate=62`, limit 30 | 6,566 | 12,100 | 12,082 |
 
 The log says how many pieces waited: `physics: ... N new pieces kept over a frame`.
+
+### Checking an impact in the Escape flyby
+
+The helicopter fires in bursts of variable length with a variable pause between them. At 60 FPS one run had 18 shots followed by a 1.70 s gap. The next glass impact came at 27.870 s. Another had 19 shots followed by a 1.85 s gap. The first impact came at 28.209 s, outside a capture ending at 28.2 s. All 74 new pieces of that impact reached the next submission at 28.243 s. The PIECES counter refreshes every 0.2 s and includes older pieces that can expire at the same time.
+
+In a diagnostic build we held the gunner to 17 shots, 0.12 s between shots and a 1.5 s pause. At 60 FPS the second burst hit at 27.752 s with EffectsRate 0 and 27.759 s with EffectsRate 62. Both showed glass, with all 66 and 70 pieces respectively submitted one frame later. Check the whole picture. In a separate run most bright shards appeared to the right of the original crop, which ended at 65% of the picture width.
+
+For a natural break, compare the time of `EmitterPool.SpawnEmitter` with the emitter update and the next submission at `0xAC1757`. For repeatable input, the test build can also replay impacts at a fixed point in the flyby. Use `lab.FLYBY`, wait for the ready marker and set these variables at launch.
+
+```ini
+UNBOUND_Harness_CheckFlyby=1
+UNBOUND_Harness_Glass=6,0.125
+UNBOUND_Harness_GlassKind=PX_Impact_Glass_Slide_01
+UNBOUND_Harness_GlassAt=27.5,2645,9588,7940
+```
+
+`GlassAt` supplies game time in seconds and world coordinates. A replay accepts up to 1,024 impacts and sends each on the first tick that reaches its time. The six extra requests appear as `glass: replay` in the log. Leave them off when measuring normal gameplay. The release build excludes this test tool.
 
 ## The same burst twice
 

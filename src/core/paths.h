@@ -8,13 +8,13 @@ namespace ub::paths {
 constexpr size_t capacity = 1024;
 using Path = wchar_t[capacity];
 
-inline bool Full(Path& out, const wchar_t* name) {
+inline bool Full(Path& out, const wchar_t* name, bool extended = false) {
     Path absolute;
     const DWORD size = GetFullPathNameW(name, capacity, absolute, nullptr);
     if (!size || size >= capacity) return false;
     const wchar_t* prefix = L"";
     auto file = absolute;
-    if (size >= MAX_PATH - 80 && wcsncmp(file, L"\\\\?\\", 4)) {
+    if ((extended || size >= MAX_PATH - 80) && wcsncmp(file, L"\\\\?\\", 4)) {
         if (!wcsncmp(file, L"\\\\", 2)) { prefix = L"\\\\?\\UNC\\"; file += 2; }
         else prefix = L"\\\\?\\";
     }

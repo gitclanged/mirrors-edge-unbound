@@ -16,7 +16,7 @@ struct Change {
 };
 Change changes[160];
 int count;
-bool recording, clocks, incomplete, stock;
+bool recording, clocks, matrices, incomplete, stock;
 bool Queue(bool enable) {
     for (int i = 0; i < count; ++i) if (changes[i].detour) {
         void* p = (void*)changes[i].at;
@@ -31,9 +31,10 @@ bool Set(const Change& c, bool enable) {
 void Installing(const char* name) {
     // Rate also owns the frame timer and the fence, which stay active.
     clocks = name && !strcmp(name, "Rate");
-    recording = clocks;
+    matrices = name && !strcmp(name, "FastTick");
+    recording = clocks || matrices;
     static const char* const modules[] = {"PawnPhysics", "PawnMoves", "NativeMoves", "Look", "Turning",
-        "Smoothing", "EngineRates", "AI", "PhysicsRate", "SmoothAnimation", "StockWindows"};
+        "Smoothing", "EngineRates", "AI", "PhysicsRate", "SmoothAnimation", "StockWindows", "MoveTiming"};
     if (name) for (auto entry : modules) if (!strcmp(entry, name)) { recording = true; break; }
 }
 bool Recording() { return recording; }
@@ -41,6 +42,9 @@ void Remember(uintptr_t at, const void* before, size_t size, bool detour) {
     // Restore the game's single-precision additions to WorldInfo clocks.
     // A different rounding path affects race times and timed aim changes.
     if (clocks && at != 0xB5BA58 && at != 0xB5B9B9 && at != 0xB5B9D4) return;
+    // Fused products and the SIMD inverse can round collision transforms
+    // differently. Keep FastTick's VM, streaming and pose hooks installed.
+    if (matrices && at != 0x4465B0 && at != 0x44A940) return;
     // Shared script dispatch, view histories and audio run per picture.
     if (at == 0x114AB09 || at == 0xCE2B11 || at == 0xCE3596 || at == 0xB6B408 || at == 0xB6F5B1) return;
     if (!before || !size || size > sizeof changes[0].stock || count == _countof(changes) ||

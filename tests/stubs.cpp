@@ -9,6 +9,9 @@ bool Recording() { return false; }
 void Remember(uintptr_t, const void*, size_t, bool) {}
 }
 namespace ub {
+void* FindObject(const char*, const char*) { return nullptr; }
+int FieldOffset(void*, const char*) { return -1; }
+bool IsA(const void*, const void*) { return false; }
 void ObjectPath(const void*, char* out, size_t cap) { if (cap) out[0] = 0; }
 SharedState g_shared{};
 ModuleReg::ModuleReg(Module*) {}

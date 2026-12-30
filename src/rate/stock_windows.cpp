@@ -243,6 +243,48 @@ void UseAction(ub::ScriptCall& c) {
     if (!ub::IsA(a,triggerClass) || !ub::IsA(e,usedClass)) return c.original();
     RejectUse(c,a,e,mode);
 }
+// A roll counts if crouch went down within 0.2 s of the landing. After one press the game ignores the key for 0.6 s. The original looks at it once
+// per tick, so it mostly never sees a finger that brushes the trigger for a few milliseconds. At 500 Hz every touch is seen, uses up those 0.6 s and
+// the real pull after it does nothing. So a touch shorter than a stock tick uses up nothing here, and the real press always counts. The game's own
+// look stays as it is: this only ever adds rolls. In doubt it was a brush: the length is counted from the first look to the last. 13 ticks (0.21 s) is how long a press stays good at 62 Hz.
+struct RollPress {
+    void* pawn{};
+    float now{}, at{}, before{};                              // world time, of the press that counts, and of the one before it
+    double held{};                                            // real time since the key went down
+    bool down{}, counts{};
+    void Poll(void* who, bool key, float time, double dt) {
+        if (pawn != who || time < now) *this = {who, time, time - 10, time - 10, 1, key, false};
+        now = time;
+        if (key && !down) {
+            held = 0; before = at;
+            counts = at + .6f < now;
+            if (counts) at = now;
+        } else if (key) held += dt;
+        else if (down && counts && held < ub::kStockDt) at = before;
+        down = key;
+    }
+    bool Fresh(float time) const { return at + float(13*ub::kStockDt) > time; }
+};
+RollPress roll;
+int rollTime = -1, duck = -1, worldTime = -1;
+constexpr uint8_t LongFall = 72;                              // nothing is looked at during a deadly fall
+float Now(void* pawn) { auto world = At<char*>(pawn, 0x9C); return world ? At<float>(world, worldTime) : 0; }
+void WatchRoll(float dt) {
+    if (rollTime < 0) return;
+    auto pc = LocalController(); auto pawn = pc ? At<void*>(pc, 0x1C0) : nullptr;
+    if (!pawn || StockStep() || !(step > 0 && step < reference)) { roll = {}; return; }   // longer ticks look no more often than the original
+    if (At<uint8_t>(pawn, 0x4FE) != LongFall) roll.Poll(pawn, At<uint8_t>(pc, duck) != 0, Now(pawn), dt);
+}
+void SkillRoll(ub::ScriptCall& call) {
+    if (call.self == Player()) WatchRoll(0);                  // a press of this very tick counts for a landing in it
+    float& pressedAt = At<float>(call.self, rollTime);
+    const float was = pressedAt, now = Now(call.self);
+    const bool help = !StockStep() && roll.pawn == call.self && !(was + .2f > now) && roll.Fresh(now);
+    if (help) pressedAt = now;
+    call.original();
+    if (help) pressedAt = was;
+}
+
 void Pre(float dt) {
     pressedOn = nullptr;
     step = dt;
@@ -253,6 +295,7 @@ void Pre(float dt) {
     if (window.pawn && (StockStep() || !(dt > 0) || window.pawn != Player())) window = {};
 }
 void Post(float) {
+    WatchRoll(step);
     used.Advance(StockStep() ? 0 : step, usePhase);
     pressedOn = nullptr;
     if (wall.pawn) {
@@ -483,6 +526,10 @@ void Ready() {
         if (!UseLayout() || !ub::HookScript("TdGame.TdPawn.NotifyActivateUsed", UseAction))
             ub::Log("SKIP StockWindows: unexpected use layout");
         else ub::Log("StockWindows: repeated use");
+        const int time = ub::FieldOffset(pawn, "RollTriggerTime"), key = ub::FieldOffset(ub::FindObject("Class", "Engine.PlayerController"), "bDuck"),
+                  clock = ub::FieldOffset(world, "TimeSeconds");
+        if (time < 0 || key < 0 || clock < 0 || !ub::HookScript("TdGame.TdPawn.CanSkillRoll", SkillRoll)) ub::Log("SKIP StockWindows: unexpected roll layout");
+        else { duck = key; worldTime = clock; rollTime = time; }
     }
     ub::Log("StockWindows: %s", installed ? "wall kick and airborne animation exits" : "disabled");
 }

@@ -105,7 +105,7 @@ void CfgStr(const char* s, const char* k, const char* def, char* out, size_t cap
 #else
     char e[128];
     _snprintf_s(e, sizeof e, _TRUNCATE, "UNBOUND_%s_%s", s, k);
-    if (!_stricmp(k, "DxvkPath") || !_stricmp(k, "CityFolder") || !_stricmp(k, "CounterLog") ||
+    if (!_stricmp(k, "LoadAlso") || !_stricmp(k, "DxvkPath") || !_stricmp(k, "CityFolder") || !_stricmp(k, "CounterLog") ||
         (!_stricmp(s, "Harness") && cap >= paths::capacity)) {
         paths::Path key, value;
         if (paths::Wide(key, e)) {

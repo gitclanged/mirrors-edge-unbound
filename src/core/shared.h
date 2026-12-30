@@ -48,7 +48,7 @@ struct SharedState {
 
     // Test hooks and observations. Empty slots have no consumer.
     double fixedStep{};
-    bool blockInput{}, inStep{};
+    bool blockInput{}, padPlays{}, inStep{};           // padPlays: a script holds the simulated pad, only its events pass
 #ifdef UB_RELEASE
     static constexpr bool traceSteps = false, captureCharacters = false;
 #else
@@ -66,4 +66,5 @@ struct SharedState {
 };
 extern SharedState g_shared;
 inline SharedState& Shared() { return g_shared; }
+inline bool Blocked(int pad) { return g_shared.blockInput && !(pad && g_shared.padPlays); }
 } // namespace ub

@@ -1,6 +1,8 @@
 # Mirror's Edge Unbound
 
-Unbound is a mod for Mirror's Edge (2008) on PC that aims to modernize and optimize the game. Updated controller support, unlocked framerates, improved physx detail and performance, and more. 
+Unbound is a mod for Mirror's Edge (2008) on PC that aims to modernize and optimize the game. Updated controller support, unlocked framerates, improved physx detail and performance, and more.
+
+> **0.9 is a test version.** It has run on one PC so far. Setup backs up what it replaces and can remove everything again. If something breaks, please [report it](docs/TROUBLESHOOTING.md#how-to-report-a-problem). What still has to happen before 1.0 is in the [roadmap](docs/ROADMAP.md#before-10).
 
 ![Original and Unbound side by side](docs/images/overview.jpg)
 
@@ -8,17 +10,21 @@ Unbound is a mod for Mirror's Edge (2008) on PC that aims to modernize and optim
 
 You need the Steam release of Mirror's Edge (`MirrorsEdge.exe` 1.0.1.0) and 64-bit Windows 10 or 11. For the default Vulkan renderer, use a graphics card with Vulkan 1.3. Setup checks the game before changing files.
 
-1. **Install.** Download `UnboundSetup.exe` and `SHA256SUMS.txt` from the project's GitHub Releases page. Setup is unsigned. [Check the download](docs/INSTALL.md), close the game, run Setup and check the folder. Choose **Install** for all five parts, or **What to install** to pick [individual parts](docs/PARTS.md).
+1. **Install.** Download `UnboundSetup.exe` and `SHA256SUMS.txt` from the project's GitHub Releases page. Setup is unsigned. [Check the download](docs/INSTALL.md), close the game, run Setup and check the folder. Choose **Install** for all six parts, or **What to install** to pick [individual parts](docs/PARTS.md).
 2. **Open Options → UNBOUND.** Start the game through Steam. You can open the page from the main menu or while paused. Move left or right on **Group**, the first row.
 3. **Choose a preset.** With Graphics installed, select **Presets and frame rate → Preset**. Choose **Unbound Frames** for higher frame rates or **Unbound Ultra** for more detail. Select **Save Settings** and restart if prompted. Leave **Custom** selected to keep the defaults on a new install.
 
 ![Group and settings on the UNBOUND page](docs/images/settings.jpg)
 
-Both [presets](docs/PRESETS.md) also appear after **Highest** on **Video → Graphics Quality** in the main menu. Game Settings stays unchanged. You can edit all [82 settings](docs/SETTINGS.md) in `Binaries\unbound.ini`.
+Both [presets](docs/PRESETS.md) also appear after **Highest** on **Video → Graphics Quality** in the main menu. Game Settings stays unchanged. You can edit all [113 settings](docs/SETTINGS.md) in `Binaries\unbound.ini`.
+
+Use [Practice](docs/PRACTICE.md) to repeat a jump in offline story play or freeze the scene with [Photo mode](docs/PHOTO.md). You can also use a [DualSense controller](docs/CONTROLLER.md) directly, by cable or wireless, adjust [controller sticks](docs/STICKS.md) and [subtitles](docs/SUBTITLES.md), assign [quick keys](docs/QUICK_KEYS.md) or [open all races offline](docs/UNLOCK_TRIALS.md).
 
 To set a cap, go to **Presets and frame rate → Frame rate limit**. You can choose your screen's refresh rate. The default is **None**.
 
 Ultra selects **World → Window glass → All buildings** when available. The first time, Unbound prepares maps from your game files in the background. Allow about 4.4 GB with compression and up to 10.6 GB during preparation. Check the Window glass description for progress.
+
+[3D sound](docs/SOUND.md) follows the output you chose in Windows: Dolby Atmos and other spatial sound, headphones or speakers. Wooting keyboards walk and run by key depth without a gamepad profile.
 
 Setup backs up files before replacing them. Run it again to update, change parts, repair or uninstall. See [Installation and removal](docs/INSTALL.md) for backups and manual ZIP instructions.
 
@@ -29,9 +35,9 @@ The same 58 second flight through the first chapter, at 2560×1440, highest qual
 | Version | Average FPS | 1% low | 0.1% low | Slowest frame |
 | --- | ---: | ---: | ---: | ---: |
 | Original game (limited to 62 FPS) | 50 | 19 | 15 | 79.1 ms |
-| Unbound Frames | 1143 | 727 | 584 | 2.9 ms |
-| Unbound Frames with the original 62 steps | 1172 | 708 | 525 | 5.7 ms |
-| Unbound Ultra | 595 | 398 | 340 | 3.9 ms |
+| Unbound Frames | 1124 | 749 | 613 | 3.1 ms |
+| Unbound Frames with the original 62 steps | 1158 | 715 | 527 | 5.7 ms |
+| Unbound Ultra | 587 | 409 | 332 | 6.8 ms |
 
 The Frames preset turns Anti-Aliasing off, the original and Ultra run with 4×. Other PCs will show other numbers. This is the only PC it has been measured on so far.
 
@@ -39,17 +45,18 @@ The Frames preset turns Anti-Aliasing off, the original and Ultra run with 4×. 
 
 | Part | What changes |
 |---|---|
-| Frame rate | Movement, jumps, enemies and animation use the original 62 Hz timing as a reference. You can set a frame limit independently. |
-| Performance | The game checks visibility in batches, shares particle collision work across cores and skips the one-second wait after death once textures finish loading. |
-| Graphics | You can adjust reflections, shading, shadows, character detail, HDR and field of view. See [graphics costs](docs/GRAPHICS.md). |
+| Frame rate | Movement, jumps, enemies and animation use the original 62 Hz timing as a reference. You can set a frame limit independently and adjust camera motion and the chapter race clock. |
+| Performance | The game checks visibility in batches, shares particle collision work across cores and skips the one-second wait after death once textures finish loading. You can also use supersampling. |
+| Graphics | You can adjust reflections, shading, shadows, character detail, bloom, HDR and field of view. See [graphics costs](docs/GRAPHICS.md). |
 | Glass | You can keep glass, wood and paper on the ground longer. People and wind can move the pieces again. |
-| Interface | You get scaled menus and HUD, sharper text, raw mouse input and button prompts that follow the last device you used. |
+| Interface | You get scaled menus, HUD and subtitle controls, mouse input, button prompts, quick keys, practice tools, photo mode, offline race options and save backups. |
+| Sound | You hear where sounds come from, through Windows spatial sound, headphones or your speakers. |
 
 Several parts share a modified [DXVK](https://github.com/doitsujin/dxvk) renderer. You can switch to Direct3D 9 under **Presets and frame rate → Renderer**.
 
 ## Speedruns
 
-Choose **Options → UNBOUND → Speedrun → Game engine → Original (62 Hz)** for the original movement steps. Movement keys can take up to one step longer to respond. In **Every frame** mode, some tricks have different timing or success rates. See [movement tests](docs/SPEEDRUN.md) and check the rules of your leaderboard before submitting a run.
+[Splits](docs/SPLITS.md) show your times against your best run and can drive LiveSplit. Choose **Options → UNBOUND → Speedrun → Game engine → Original (62 Hz)** for the original movement steps. Movement keys can take up to one step longer to respond. In **Every frame** mode, some tricks have different timing or success rates. See [movement tests](docs/SPEEDRUN.md) and check the rules of your leaderboard before submitting a run.
 
 ## Known limits
 

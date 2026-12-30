@@ -389,7 +389,61 @@ static void Cards() {
 
 int main() {
     Early(); Ready();
+    g_last = g_since = 1;
+    ub::resumeCounter();
+    Check(!g_last && !g_since, "photo time excluded from next counter sample");
+
+    // panels 1: RestartClock clears compact counter sample history, frame count, and stale FPS/1% low.
+    {
+        RestartClock();
+        double t = 10.0;
+        Check(!SampleCompact(t), "compact waits for first quarter-second sample");
+        // Record 40 frames at 100 FPS plus one 100 ms hitch before pause -> low drops to 10 FPS.
+        for (int i = 0; i < 40; ++i) {
+            t += (i == 10) ? 0.100 : 0.010;
+            SampleCompact(t);
+        }
+        Check(g_compactReady && g_fps > 0 && g_low <= 15, "pre-pause hitch lowers compact 1% low");
+        ub::resumeCounter();
+        Check(!g_last && !g_since && !g_n && !g_frames && !g_fps && !g_low && !g_compactReady,
+              "resume resets compact samples and stale readings");
+        // Resume at steady 200 FPS (5 ms frames): old 100 ms hitch must not carry over into 1% low.
+        t = 50.0;
+        Check(!SampleCompact(t), "first post-resume frame starts fresh window");
+        for (int i = 0; i < 60; ++i) {
+            t += 0.005;
+            SampleCompact(t);
+        }
+        Check(g_compactReady && g_fps == 200 && g_low == 200, "post-resume compact 1% low excludes pre-pause hitch");
+        RestartClock();
+    }
+
     Stats(); Packing(); Formatting(); ResetTest();
+
+    // panels 2 & 3: 640x480 detailed counter layout, Make/MakeGame rendering, and >=257-char caption truncation.
+    for (bool center : {false, true})
+        for (bool title : {false, true})
+            for (bool wide : {false, title})
+                for (bool footer : {false, true})
+                    LayoutTest(640, 480, center, title, wide, footer);
+    Render(640, 480, D3DFMT_X8R8G8B8);
+    {
+        Atlas game480{};
+        Check(game480.MakeGame(640, 480, false, "UNBOUND", false, true, "480p", panel::game::Typeface(), D3DFMT_X8R8G8B8),
+              "640x480 MakeGame succeeds");
+        Check(game480.l.w == 220, "640x480 panel width is 220");
+        Numbers n; Reading r = Example(); n.Format(r);
+        std::vector<unsigned> pixels(game480.l.w * game480.l.h);
+        game480.Compose(pixels.data(), game480.l.w * 4, 0, game480.l.h, n, r);
+
+        // 400 narrow '.' chars exceed span at 400 chars while 258 '.' + "..." fit inside span (previously overflowed shortened[260]).
+        std::string longDots(400, '.');
+        Atlas longCap{};
+        Check(longCap.MakeGame(2560, 1440, false, longDots.c_str(), true, true, longDots.c_str(),
+                               panel::game::Typeface(), D3DFMT_X8R8G8B8),
+              "long >=257-char title and note truncate safely with ellipsis");
+    }
+
     for (int h : {720, 1080, 1440, 2160}) {
         int w = h * 16 / 9;
         for (bool center : {false, true}) for (bool title : {false, true}) LayoutTest(w, h, center, title);

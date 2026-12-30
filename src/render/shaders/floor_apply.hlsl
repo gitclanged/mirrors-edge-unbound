@@ -11,7 +11,7 @@ float4 offset : register(c4);
 float4 material : register(c5);
 
 float4 main(float2 pixel : VPOS, float4 tile : TEXCOORD1, float4 screen : TEXCOORD5) : COLOR0 {
-    float2 uv = (pixel + .5 - offset.xy) * extent.zw;
+    float2 uv = (pixel + .5 - offset.xy) * extent.xy;
     float3 ray = float3((uv - project.zw) / project.xy, 1);
     float3 P = screen.w * ray;
     float3 normal = normalize(cross(ddy(P), ddx(P)));

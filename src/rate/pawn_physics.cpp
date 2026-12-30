@@ -74,6 +74,47 @@ bool RootDriven(void* p) {
     return mode == 1 || mode == 3;
 }
 
+// Sliding down something too steep to stand on. The original (012C0980) takes the distance it covered in a tick along the surface as the speed
+// across, and twice that less the speed before as the speed down. At 62 Hz every tick touches the surface, and with a = flat and b = upright part of
+// its normal the player gains a*b*g/(1 + b*b) across, a third less than on ice at 45 degrees. Shorter ticks touch it only now and then, and the few
+// hundredths of a unit the game keeps between the player and the surface decided about the speed: 30 % too fast, or stuck at the top.
+// So count what the free ticks between two touches gain, and take the same part of it away.
+struct Slide {
+    bool on;
+    double since;                                             // time since the last touch
+    double gain[2];                                           // speed gained since then, down the slope and along it (apart from gravity)
+    Vec normal;
+    void Tick(const Vec& initial, const Vec& wanted, double dt) {         // every tick: wanted is the speed in the middle of it
+        if (!on) return;
+        since += dt;
+        const double flat = std::hypot((double)normal[0], (double)normal[1]), x = 2.*(wanted[0] - initial[0])/flat, y = 2.*(wanted[1] - initial[1])/flat;
+        gain[0] += x*normal[0] + y*normal[1]; gain[1] += y*normal[0] - x*normal[1];
+    }
+    // The speed after a touch. time: how much of the move was free.
+    Vec Touch(const Vec& initial, const Vec& wanted, Vec n, double time, double dt) {
+        // Right after a touch the game may take the player for stuck in the surface, and gives a normal that is a few degrees off.
+        if (on && !(time > 0) && since < 3*H) {
+            double same = 0, was = 0, is = 0; for (int i = 0; i < 3; ++i) { same += (double)n[i]*normal[i]; was += (double)normal[i]*normal[i]; is += (double)n[i]*n[i]; }
+            if (same > 0.995*std::sqrt(was*is)) n = normal;
+        }
+        const double flat = std::hypot((double)n[0], (double)n[1]), size = std::hypot(flat, (double)n[2]), a = flat/size, b = n[2]/size, x = n[0]/flat, y = n[1]/flat;
+        const double gravity = std::fmax(0, 2*((double)initial[2] - wanted[2])/dt), lost = b*b/(1 + b*b);
+        const bool first = !on || since > 4*H;               // a player who only just left the surface would still touch it at 62 Hz
+        if (first) { *this = {true, dt, {}, n}; Tick(initial, wanted, 0); since = H; }
+        double out = wanted[0]*x + wanted[1]*y, along = wanted[1]*x - wanted[0]*y, up, into = -(a*out + b*wanted[2]);
+        if (first && into > 2*b*gravity*H) {                  // a real impact: what is left of it goes with the next touch
+            out += (1 - time)*into*a; up = wanted[2] + (1 - time)*into*b;
+            if (up < initial[2]) up = 2*up - initial[2];
+        } else {
+            out = 2*out - (initial[0]*x + initial[1]*y); along = 2*along - (initial[1]*x - initial[0]*y);
+            into = std::fmax(0, -(a*out + b*(2.*wanted[2] - initial[2])));
+            out += a*into - lost*(gain[0] + a*std::fmin(into, b*gravity*since));
+            along -= gain[1]/2; up = -out*a/b;
+        }
+        on = true; since = 0; gain[0] = gain[1] = 0; normal = n;
+        return {{(float)(out*x - along*y), (float)(out*y + along*x), (float)up}};
+    }
+};
 struct Input {
     unsigned tick;
     bool sprint, startsSprint;
@@ -96,6 +137,7 @@ struct History {
     bool sideBoost;
     double clock, wallAt, stepAt;                             // pawn time, and when it last touched a wall or stepped onto something while walking
     bool wall, step;
+    Slide slide;
     Vec wallNormal;
     Vec gain;                                                 // what one stock tick would add to the speed, right after touching a wall
     double bridge;                                            // time left of an edge that one stock tick steps over
@@ -136,6 +178,7 @@ struct Step {
     History* history;
     float dt;
     int mode;
+    bool player;                                              // the player's own falling (012C0980), not that of the others
     Vec initial, requested, before, end, travel, target, flow;
     double boostTime;
     Remainder error;
@@ -143,6 +186,7 @@ struct Step {
     Vec normal, wanted, gained;                               // gained: what one stock tick would add to the speed
     Vec start, asked;                                         // where the tick began, and the way it wanted to go
     double push[2], pushed[2]; Vec out;                                      // moved back from what it touched, by the step-up (0.1 unit each)
+    float time;                                               // how much of the first move was free
     bool touch;                                               // the last move forward started exactly at a face and did not get away from it
     bool lifted, stuck;                                       // went up a step; and something stood in the way up there too
     bool asks, hold; double holdZ;                            // hold: come down at this height, where a stock tick would
@@ -160,13 +204,36 @@ bool Valid(const Step& s, void* p) {
 
 // Touching a wall leaves the pawn a few hundredths of a unit further out. The engine divides that by the tick, so at 1000 Hz it
 // becomes 70 units/s away from the wall: standing at a wall turns into slow bouncing and wall climbs start late.
-// A blocked move gives no speed away from what blocked it, beyond the speed that was there before.
+// A blocked move gives no speed away from what blocked it, beyond the speed that was there before. Away means along its normal: whoever
+// slides down a steep roof also moves out sideways, and has to.
 Vec Unbounce(Vec v, Vec wanted, Vec normal) {
-    double n = Steep(normal);
-    if (!n) return v;                                         // floor or ceiling
-    double x = normal[0]/n, y = normal[1]/n, had = wanted[0]*x + wanted[1]*y, out = v[0]*x + v[1]*y - (had > 0 ? had : 0);
-    if (out > 0) { v[0] = (float)(v[0] - out*x); v[1] = (float)(v[1] - out*y); }
+    if (!Steep(normal)) return v;                             // floor or ceiling
+    double out = 0, had = 0, size = 0;
+    for (int i = 0; i < 3; ++i) { out += (double)v[i]*normal[i]; had += (double)wanted[i]*normal[i]; size += (double)normal[i]*normal[i]; }
+    out = (out - (had > 0 ? had : 0))/size;
+    if (out > 0) for (int i = 0; i < 3; ++i) v[i] = (float)(v[i] - out*normal[i]);
     return v;
+}
+// Slides pays the difference between the original's tick and ours, see Slide. Also in the way: a wall at the foot of the roof?
+bool Slides(Step& s, void* p) {
+    const Vec n = s.normal; const Vec& w = s.wanted; History& h = *s.history;
+    const double flat = std::hypot((double)n[0], (double)n[1]), size = std::hypot(flat, (double)n[2]);
+    if (!s.player || !(s.dt < H) || flat < 0.1*size || n[2] < 0.1*size || w[2] >= 0) return false;
+    const double into = -((double)w[0]*n[0] + (double)w[1]*n[1] + (double)w[2]*n[2])/size;
+    if (into <= 0) return false;
+    double asked = 0, went = 0, big = 0;
+    for (int i = 0; i < 3; ++i) {
+        const double slide = (w[i] + into*n[i]/size)*s.dt; asked += slide*slide; went += slide*((double)Location(p)[i] - s.start[i]);
+        big = std::fmax(big, std::abs((double)Location(p)[i]));
+    }
+    if (asked > std::pow(0.03 + 4*big*FLT_EPSILON, 2) && went < 0.5*asked) { h.slide = {}; return false; }
+    const Vec now = h.slide.Touch(s.initial, w, n, s.time, s.dt);
+    // The game goes on with 2*v - (vx, vy it just measured, vz before) if v is faster down than before or the player was rising, else with v.
+    Vec& v = Velocity(p);
+    const Vec last = {{v[0], v[1], s.initial[2]}};
+    const bool twice = now[2] < s.initial[2] || s.initial[2] >= 0;
+    for (int i = 0; i < 3; ++i) v[i] = twice ? (float)(((double)now[i] + last[i])/2) : now[i];
+    return true;
 }
 // Running into a wall at less than 45 degrees keeps the whole speed and turns it along the wall (TdPawn slide, 012B7860). While the
 // player keeps pushing, every stock tick turns the speed gained towards the wall the same way. That gain depends on the length of a
@@ -229,7 +296,7 @@ void __fastcall Restore(void* p) {
             const double age = h.wall ? h.clock - h.wallAt : 1;
             Velocity(p) = Scrape(Velocity(p), s->initial, s->wanted, age < 1.5*H ? h.gain : s->gained, s->normal, age);
             h.wall = true; h.wallAt = h.clock; h.wallNormal = s->normal;
-        } else Velocity(p) = Unbounce(Velocity(p), s->wanted, s->normal);
+        } else if (!Slides(*s, p)) Velocity(p) = Unbounce(Velocity(p), s->wanted, s->normal);
         h.location = Location(p);
         return;
     }
@@ -260,6 +327,7 @@ void __fastcall Run(void* p, void* edx, float dt, int iterations) {
         step.pawn = p;
         step.history = &h;
         step.mode = mode;
+        step.player = &original == &oFall;
         step.dt = dt;
         step.initial = Velocity(p);
         step.start = Location(p);
@@ -350,10 +418,18 @@ int __fastcall Sweep(void* world, void* edx, void* p, Vec* delta, void* rot, uns
     if (s->attempted) { s->asks = false; return go(delta); }
     s->attempted = true;
     const bool asks = s->asks; s->asks = false;                       // an edge or a shortened step: not the way it wanted to go
-    Vec start = Location(p), v = Velocity(p), move = *delta;
+    Vec start = Location(p), v = Velocity(p), move = *delta; const Vec native = v;
     if (!Same(start, s->history->location)) return go(delta);
     Vec speed = v;
     if (s->matched && Same(v, s->target) && s->mode == Walk) speed = s->travel;
+    // An area that pushes (wind, the end of the roof slide in Escape) adds its speed to every fall tick, twice. So a tick gets its share of a stock one.
+    const char* area = s->mode == Fall ? At<char*>(p, 0xE4) : nullptr;
+    const Vec push = area ? At<Vec>(area, 0x1FC) : Vec{};
+    if ((push[0] || push[1] || push[2]) && s->dt < H) {
+        for (int i = 0; i < 3; ++i) if (move[i] != (push[i] + v[i])*s->dt) return go(delta);
+        for (int i = 0; i < 3; ++i) { speed[i] = v[i] = (float)(v[i] + push[i]*(s->dt/H)); move[i] = speed[i]*s->dt; }
+    }
+    if (s->mode == Fall) s->history->slide.Tick(s->initial, v, s->dt);
     for (int i = 0; i < 3; ++i) {
         // Different delta e.g. edge avoidance or a shortened step.
         float expected = speed[i] * s->dt;
@@ -368,8 +444,8 @@ int __fastcall Sweep(void* world, void* edx, void* p, Vec* delta, void* rot, uns
     for (int i = 0; i < 3; ++i) end[i] = start[i] + request[i];
     s->asks = asks; s->asked = request;
     int moved = go(&request);
-    if (At<float>(hit, 0x20) < 1) { s->blocked = true; s->normal = At<Vec>(hit, 0x14); s->wanted = v; }
-    if (moved && At<float>(hit, 0x20) == 1 && Valid(*s, p) && Same(Location(p), end) && Same(Velocity(p), v)) {
+    if (At<float>(hit, 0x20) < 1) { s->blocked = true; s->time = At<float>(hit, 0x20); s->normal = At<Vec>(hit, 0x14); s->wanted = v; }
+    if (moved && At<float>(hit, 0x20) == 1 && Valid(*s, p) && Same(Location(p), end) && Same(Velocity(p), native)) {
         s->error.Record(start, end, move);
         s->before = v;
         for (int i = 0; i < 2; ++i) s->before[i] += s->flow[i];

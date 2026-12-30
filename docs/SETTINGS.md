@@ -8,16 +8,17 @@ To start with a [preset](PRESETS.md), choose **Presets and frame rate → Preset
 - **Save Settings** saves all groups once the game accepts your profile. If you confirm a PhysX change that closes the game, Unbound saves before exit. Choose **Cancel** and confirm to discard unsaved changes.
 - **Defaults** asks for confirmation, then resets the available UNBOUND rows across all groups. Save to keep the changes. Use Video's own Defaults to reset the game's video settings.
 
-The tables follow all 82 settings in menu order. Each key shows its file section in brackets. Values in parentheses are what you type in the file when the label differs. The costs below come from tests or estimates at 2560×1440 on one Ryzen 9 7950X3D and Radeon RX 7900 XTX. See [graphics tests](GRAPHICS.md), [preset tests](PRESETS.md), [input delay](dev/INPUT_DELAY.md) and [speedruns](SPEEDRUN.md) for the conditions.
+The tables follow all 113 settings in menu order. Each key shows its file section in brackets. Values in parentheses are what you type in the file when the label differs. The costs below come from tests or estimates at 2560×1440 on one Ryzen 9 7950X3D and Radeon RX 7900 XTX. See [graphics tests](GRAPHICS.md), [preset tests](PRESETS.md), [input delay](dev/INPUT_DELAY.md) and [speedruns](SPEEDRUN.md) for the conditions.
 
 ## Presets and frame rate
 
 | Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
 |---|---|---|---|---|---|
 | Frame rate limit | `[Rate] Limit` | None (`0`) | None (`0`), 60, 120, 144, 165, 240, 360, 480, 500, your refresh rate if detected | Live | Set a maximum FPS or choose None to leave the frame rate uncapped. |
-| Minimum frame rate | `[Graphics] KeepFps` | Off (`0`) | Off (`0`), 60, 120, 144, 240, 360, 500, 700, 1000 | Restart | Aim for a frame rate by lowering scene resolution when your graphics card is busy. |
+| Minimum frame rate | `[Graphics] KeepFps` | Off (`0`) | Off (`0`), 60, 120, 144, 240, 360, 500, 700, 1000 | Restart | Aim for a frame rate by lowering scene resolution when your graphics card is busy. Inactive with FSR. |
 | Smallest scene | `[Graphics] SmallestScene` | 67% (`67`) | 50% (`50`), 60% (`60`), 67% (`67`), 75% (`75`), 85% (`85`), 100% (`100`) | Restart | Set how far the game can lower the scene resolution while keeping text and menus full size. |
-| Scene size | `[Graphics] SceneScale` | 100% (`100`) | 50% (`50`), 60% (`60`), 67% (`67`), 75% (`75`), 85% (`85`), 100% (`100`) | Restart | Choose a fixed resolution below 100% to reduce GPU work and override Minimum frame rate. |
+| Scene size | `[Graphics] SceneScale` | 100% (`100`) | 50% (`50`), 60% (`60`), 67% (`67`), 75% (`75`), 85% (`85`), 100% (`100`) | Restart | FSR uses native AA at 100% and upscales smaller scenes. Below 100%, a fixed size overrides Minimum frame rate and Supersampling. |
+| Supersampling | `[Graphics] Supersampling` | 100% (`100`) | 100%, 125%, 150%, 175%, 200% | Restart | Draw the world at a higher resolution. At 200% the GPU shades four times as many pixels. Minimum frame rate can lower the size. See [costs](dev/SUPERSAMPLING.md). Inactive with FSR. |
 | Renderer | `[Render] Backend` | Vulkan (`dxvk`) | Vulkan (`dxvk`), Direct3D 9 (`native`) | Restart | Switch to Direct3D 9 if Vulkan gives you trouble, at the cost of HDR, Anti-Lag 2 and All buildings. |
 | AMD Anti-Lag 2 | `[Render] AntiLag` | On (`1`) | Off (`0`), On (`1`) | Live | Reduce input delay on Radeon with Vulkan (about 1.2 ms less in a GPU-limited Ultra test). |
 | Borderless | `[Render] Borderless` | On (`1`) | Off (`0`), On (`1`) | Restart | Keep Vulkan full screen open when you switch to another window. |
@@ -26,7 +27,7 @@ The tables follow all 82 settings in menu order. Each key shows its file section
 
 | Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
 |---|---|---|---|---|---|
-| Edge smoothing | `[Graphics] EdgeSmoothing` | On (`1`) | Off (`0`), On (`1`) | Live | Smooth jagged edges before the game draws text and menus for about 0.08 ms per frame. |
+| Smoothing method | `[Graphics] EdgeSmoothing` | SMAA (`1`) | Off (`0`), SMAA (`1`), [FSR 3.1](FSR.md) (`3`) when available | Restart | FSR replaces MSAA and uses Scene size. Text and menus stay at display resolution. |
 | High precision | `[Graphics] HighPrecision` | On (`1`) | Off (`0`), On (`1`) | Restart | Reduce colour bands in skies and on walls with finer colour steps and no extra drawing pass. |
 | Dithering | `[Graphics] Dither` | On (`1`) | Off (`0`), On (`1`) | Restart | Add fine noise to hide colour bands without an extra drawing pass. |
 | HDR | `[Graphics] HDR` | Auto (`auto`) | Auto (`auto`), Off (`off`) | Restart | Use HDR with Vulkan when Windows HDR is on (under 0.04 ms estimated for the shared colour processing). |
@@ -61,7 +62,10 @@ The tables follow all 82 settings in menu order. Each key shows its file section
 | Fill the screen | `[Graphics] FillScreen` | Off (`0`) | Off (`0`), On (`1`) | Live | Remove black bars during play on screens other than 16:9 while keeping filmed scenes unchanged. |
 | Motion blur | `[Graphics] MotionBlur` | On (`1`) | Off (`0`), On (`1`) | Live | Show blur at the edges when you run or fall fast. |
 | Depth of field | `[Graphics] DepthOfField` | On (`1`) | Off (`0`), On (`1`) | Live | Blur the background in close-ups while keeping bloom either way. |
+| Bloom | `[Graphics] Bloom` | 100% (`100`) | 0% to 200% by 10% | Live | Adjust the glow around bright areas. At 100% each area keeps its original glow. |
 | Speed lines | `[Graphics] SpeedLines` | On (`1`) | Off (`0`), On (`1`) | Live | Show thin streaks as you sprint. |
+| Camera motion | `[Rate] CameraMotion` | 100% (`100`) | 0%, 25%, 50%, 75%, 100% | Live | Reduce bob, tilt and shake. Rolls, uncontrolled falls and Original 62 keep full motion. |
+| [Photo mode](PHOTO.md) | `[Photo] Key` | `F11` | Unassigned, F1, F2, F3, F4, F11 | Live | Choose an unused key to freeze offline story play. Move the camera and press Enter to save. Off in Original 62 and timed runs. |
 | Smooth arms | `[Graphics] SmoothArms` | On (`1`) | Off (`0`), On (`1`) | Live | Round the outlines of your hands and arms for about 0.015 ms per frame on the GPU. |
 | Smooth animation | `[Rate] SmoothAnimation` | On (`1`) | Off (`0`), On (`1`) | Live | Smooth camera and joint motion between animation keys without changing your movement. |
 
@@ -69,7 +73,7 @@ The tables follow all 82 settings in menu order. Each key shows its file section
 
 | Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
 |---|---|---|---|---|---|
-| Broken glass stays | `[Physics] DebrisLies` | 1 minute (`60`) | A few seconds (`0`), 15 seconds (`15`), 1 minute (`60`), 5 minutes (`300`) | Live | Set how long newly settled pieces stay on the floor, where they cost little to draw. |
+| Broken glass stays | `[Physics] DebrisLies` | 1 minute (`60`) | A few seconds (`0`), 15 seconds (`15`), 1 minute (`60`), 5 minutes (`300`) | Live | Set how long newly settled pieces stay on the floor, where they cost little to draw. Restarting from a checkpoint clears old pieces. |
 | Pieces on the floor | `[Physics] DebrisMax` | `4000` | 1000, 2000, 4000, 8000 | Live | Limit resting and flying pieces separately to reduce work in busy scenes, with higher flying limits taking full effect next level. |
 | Fade time | `[Physics] DebrisFade` | 3 seconds (`3`) | Instant (`0`), 1 second (`1`), 3 seconds (`3`), 5 seconds (`5`), 10 seconds (`10`) | Restart | Choose how long resting pieces take to shrink away. |
 | Flying time | `[Physics] DebrisLifetime` | 4x (`4`) | Original (`1`), 2x (`2`), 4x (`4`), 8x (`8`) | Restart | Extend the time pieces can fly and slide, which can leave more pieces moving at once. |
@@ -83,29 +87,73 @@ The tables follow all 82 settings in menu order. Each key shows its file section
 
 | Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
 |---|---|---|---|---|---|
-| Button prompts | `[Input] ButtonPrompts` | Follow device (`follow`) | Follow device (`follow`), Keyboard (`keyboard`), Controller (`controller`) | Live | Follow the last device you used or keep one set of button hints. |
+| Button prompts | `[Input] ButtonPrompts` | Follow device (`follow`) | Follow device (`follow`), Keyboard (`keyboard`), Xbox (`controller`), PlayStation (`playstation`) | Live | Follow your last device. PlayStation controllers show their own prompts by themselves (with the DualSense Create and Options signs for Back and Start), also through Steam Input or DS4Windows. With another gamepad connected at the same time, choose PlayStation by hand. Reopen Controls to update its diagram. |
 | Raw mouse | `[Input] RawMouse` | On (`1`) | Off (`0`), On (`1`) | Restart | Read mouse movement directly to avoid losing counts at high polling rates. |
-| Mouse smoothing | `[Input] MouseSmoothing` | Off (`0`) | Off (`0`), On (`1`) | Live | Restore the game's smoothing, which changes your sensitivity with frame rate. |
+| Mouse smoothing | `[Input] MouseSmoothing` | Automatic (`auto`) | Automatic (`auto`), Off (`0`), On (`1`) | Live | Automatic follows the game setting in Original 62 and disables smoothing in Every frame. Upgrades preserve a saved Off or On, including the old default Off. Select Automatic to follow the engine mode. |
+| Even mouse speed | `[Input] EvenMouse` | Off (`0`) | Off (`0`), On (`1`) | Live | Turn equally fast in all directions, even at steep angles. Off in Original 62. |
+| Mouse speed | `[Input] MouseSpeed` | `1.00` | `0.05` to `4.00` by `0.05` | Live | Multiply sensitivity. Set MouseDPI in the file for centimetres per full turn. Original 62 uses 1.00. |
 | Late input | `[Rate] LateInput` | Off (`0`) | Off (`0`), On (`1`) | Live | Read input later to save about 0.24 ms of delay for about 5% fewer frames when uncapped. |
-| Analog keyboard | `[Input] AnalogKeyboards` | Wooting (`31E3`) | Wooting (`31E3`), None (empty) | Restart | Treat a keyboard's built-in controller as a keyboard so you can still use your gamepad. |
+| Analog keyboard | `[Input] AnalogKeyboards` | Wooting (`31E3`) | Wooting (`31E3`), None (empty) | Restart | Walk and run by how far you press the movement keys of a Wooting, without a gamepad profile. Its built-in controller counts as a keyboard, so your gamepad still works. Original 62 uses its keys as plain keys. |
+
+## Controller
+
+| Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
+|---|---|---|---|---|---|
+| [Controller feel](CONTROLLER.md) | `[Input] ControllerFeel` | Full (`2`) | Full (`2`), Rumble only (`1`), Off (`0`) | Live | Full adds movement, impacts and trigger effects. Rumble only keeps game vibration. Off keeps direct controls. |
+| Touchpad | `[Input] Touchpad` | On (`1`) | Off (`0`), On (`1`) | Live | Hold the left half for the last checkpoint. Press the right half for Reaction Time. |
+| Radio on controller | `[Input] ControllerSpeaker` | Both (`1`) | Off (`0`), Both (`1`), Controller only (`2`) | Live | Play radio voices on a DualSense, by cable or Bluetooth. Both keeps them in the main sound too. Controller only mutes a line in the main sound only while the pad really plays it; without the pad it is heard as usual. Shown when a DualSense and 3D sound are active. Older files with `1` mean Both. |
+| Radio volume | `[Input] ControllerVolume` | 100% (`100`) | 25%, 50%, 75%, 100%, 125%, 150%, 200% | Live | How loud radio voices are on the DualSense. A limiter keeps every setting free of clipping; headphones in the pad stay at half of full scale or less. Other values from 0 to 200 work in the file; 0 acts like Off. Inactive while Radio on controller is Off. |
+| Stick dead zone | `[Input] StickDeadZone` | Original (`-1`) | Original (`-1`), 0% to 40% by 5% | Live | Ignore small movements around the centre of both sticks. [Stick settings](STICKS.md) leave analog keyboards alone. |
+| Look curve | `[Input] LookCurve` | 1.0 (linear, `100`) | 1.0 (`100`), 1.25 (`125`), 1.5 (`150`), 1.75 (`175`), 2.0 (`200`), 2.5 (`250`), 3.0 (`300`) | Live | Higher values slow small right-stick turns while keeping the same speed at full tilt. |
+| Look speed | `[Input] LookSpeed` | 100% (`100`) | 25%, 40%, 50%, 60%, 75%, 85%, 100% | Live | Set how fast the right stick turns the camera. |
+| Invert right stick | `[Input] InvertStick` | Off (`0`) | Off (`0`), On (`1`) | Live | Reverse up and down on the right stick. Mouse movement stays the same. |
 
 ## Interface
 
 | Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
 |---|---|---|---|---|---|
 | Scale interface | `[UI] ScaleHUD` | On (`1`) | Off (`0`), On (`1`) | Restart | Keep the shape and size of menus and the HUD on wide displays. |
+| Sharp HUD | `[UI] SharpHUD` | Original (`0`) | Original (`0`), Sharp (`1`) | Live | Sharpen sights, icons and menu text. See [picture tests](dev/SHARP_HUD.md) for the frame rate cost. |
+| Subtitle size | `[UI] SubtitleSize` | 100% (`100`) | 75%, 100%, 125%, 150%, 175%, 200% | Live | Resize and wrap [subtitles](SUBTITLES.md). This and the following two settings require Scale interface. |
+| Subtitle box | `[UI] SubtitleBox` | Off (`0`) | Off (`0`), On (`1`) | Live | Put a dark, translucent background behind subtitles. |
+| Centre dot | `[UI] CentreDot` | 100% (`100`) | Off (`0`), 50%, 75%, 100%, 125%, 150%, 200% | Live | Resize or hide the dot in the middle of the screen. |
 | Frame counter | `[Overlay] FrameRate` | Off (`0`) | Off (`0`), On (`1`) | Live | Show FPS and the 1% low. |
 | Detailed counter | `[Overlay] Detail` | Off (`0`) | Off (`0`), On (`1`) | Restart | Add a graph, frame times, game steps and debris to the counter. |
 | Counter position | `[Overlay] Position` | Right (`right`) | Right (`right`), Center (`center`) | Restart | Place the counter on the right or in the middle of the top edge. |
 | Counter title | `[Overlay] Title` | None (empty) | None (empty), Unbound, Performance | Restart | Choose a heading for the detailed counter or type your own in the file. |
 | Skip intro videos | `[Startup] SkipIntro` | On (`1`) | Off (`0`), On (`1`) | Restart | Skip the splash screen and intro videos to go straight to the menu. |
+| Back up saves | `[Saves] Backup` | On (`1`) | Off (`0`), On (`1`) | Restart | Back up changed saves and profiles and warn about write failures. See [how to restore a save](SAVES.md). |
+| Backups per save | `[Saves] Keep` | `10` | `1`, `3`, `5`, `10`, `20` | Restart | Set how many verified copies to keep per file. You can type any positive count in the file. |
+| Race connection | `[Startup] OfflineTrials` | Ask as before (`0`) | Ask as before (`0`), Offline at once (`1`) | Restart | Go straight to [offline races](OFFLINE_TRIALS.md) when disconnected. Leave this and Open all races off for replacement servers. |
+
+## Sound
+
+| Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
+|---|---|---|---|---|---|
+| 3D sound | `[Sound] Spatial` | On (`1`) | Original (`0`), On (`1`) | Restart | [Follow the Windows output](SOUND.md). Use Windows spatial sound when enabled, headphone 3D on headsets or the Windows speaker layout. Original uses the game’s own audio driver. |
+
+## Practice
+
+[Practice tools](PRACTICE.md) require Every frame. The displays can run in a time trial or speedrun. Check leaderboard rules before using them.
+
+| Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
+|---|---|---|---|---|---|
+| Practice tools | `[Practice] Enabled` | Off (`0`) | Off (`0`), On (`1`) | Live | Enable practice and the displays selected below. Save spots and slow motion work only in offline story play. |
+| Speedometer | `[Practice] Speedometer` | Off (`0`) | Off (`0`), On (`1`) | Live | Show current speed, vertical speed, peak speed and the current move. |
+| Pressed keys | `[Practice] Keys` | Off (`0`) | Off (`0`), On (`1`) | Live | Show movement, stick input, actions and time between presses. |
+| Move timing | `[Practice] Timing` | Off (`0`) | Off (`0`), On (`1`) | Live | Estimate how early or late an input was for a trick. |
 
 ## Speedrun
 
 | Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
 |---|---|---|---|---|---|
 | Game engine | `[Rate] EngineRate` | Every frame (`0`) | Every frame (`0`), Original (62 Hz) (`62`) | Live | Use one game step per frame or the original 62 steps per second, which can delay movement by up to 16.13 ms while free look still updates every frame. |
-| Trick timing | `[Rate] StockWindows` | On (`1`) | Off (`0`), On (`1`) | Restart | Keep the original timing windows for wall boosts and other tricks at high frame rates in Every frame mode. |
+| Exact chapter clock | `[Rate] ExactClock` | On (`1`) | Off (`0`), On (`1`) | Live | Correct rounding in chapter race time and distance. This can change results. Original 62 keeps the game’s clock. |
+| Trick timing | `[Rate] StockWindows` | On (`1`) | Off (`0`), On (`1`) | Restart | Keep the original timing windows for wall boosts, rolls after a light trigger brush and other tricks at high frame rates in Every frame mode. |
+| Splits | `[Splits] Panel` | Off (`0`) | Off (`0`), On (`1`) | Live | Show checkpoint times against your best for trials, chapters and full runs. [How it counts](SPLITS.md). |
+| LiveSplit | `[Splits] LiveSplit` | Off (`0`) | Off (`0`), On (`1`) | Live | Send starts, splits and game time without loading to [LiveSplit](SPLITS.md) on this PC. |
+| Trial countdown | `[Startup] Countdown` | 4 seconds (`3`) | 2 seconds (`1`), 3 seconds (`2`), 4 seconds (`3`) | Live | Apply to the next offline trial start or restart. [The game adds one second](COUNTDOWN.md). Original 62 keeps four seconds. |
+| Open all races | `[Startup] UnlockTrials` | Off (`0`) | Off (`0`), On (`1`) | Restart | Choose any [offline course](UNLOCK_TRIALS.md) without changing profile unlocks. Locked labels may still appear. |
 | Quick restart | `[Core] QuickRestart` | On (`1`) | Off (`0`), On (`1`) | Restart | Skip the one-second pause after a death as soon as textures finish loading. |
 
 ## Advanced: system
@@ -164,6 +212,8 @@ The menu shows values outside its lists as **Custom** and keeps them when you ed
 
 ## Other file settings
 
+Percentages use numbers without the percent sign in the file. For [quick keys](QUICK_KEYS.md) and [practice](PRACTICE.md), use one game key name per action or `0` to unassign it. F5 through F9 and the configured practice keys are reserved for practice. Game bindings, practice and quick keys take priority over the [photo shortcut](PHOTO.md).
+
 These keys are optional. Restart after editing them unless the table says otherwise. The game writes the preset records for you.
 
 | Section | Key | Default | Values | What it does |
@@ -204,7 +254,7 @@ These keys are optional. Restart after editing them unless the table says otherw
 | `Physics` | `DebrisWakes` | `1` | `0`, `1` | Returns resting debris pieces to PhysX when kicked by pawns or hit by moving rigid bodies. |
 | `Physics` | `DebrisWind` | `1` | `0`, `1` | Returns resting debris pieces to PhysX inside active radial or cylindrical force fields. |
 | `Physics` | `DebrisAtEffectsRate` | `0` | `0`, `1` | Steps the rigid debris compartment at `EffectsRate` when `EffectsRate > 0`. |
-| `Physics` | `NeverWaitForEffects` | `1` | `0`, `1` | Skips starting a new physics step while the previous async effects step is still running (up to 0.1 s owed). |
+| `Physics` | `NeverWaitForEffects` | `1` | `0`, `1` | Skips starting a new physics step while the previous async effects step is still running. A frame never waits for it. |
 | `Physics` | `KeepNewPieces` | `1` | `0`, `1` | Holds newly spawned shards and sparks across a skipped physics step instead of dropping them. |
 | `Physics` | `BurstsOnce` | `1` | `0`, `1` | Prevents particle burst lists from firing a second time at `t = 0` on an emitter LOD change above 62 FPS. |
 | `Physics` | `EffectsClock` | `1` | `0`, `1` | Replaces the stock integer-step particle clock so effects age accurately below 62 FPS. |
@@ -218,7 +268,7 @@ These keys are optional. Restart after editing them unless the table says otherw
 | `Smooth` | `PhysicsThreadCores` | `0` | `0` (all), `1` to `32` | Restricts PhysX worker threads to the last N logical processors of the process. |
 | `Smooth` | `TextureDetailPerSecond` | `1` | `0`, `1` | Scales the 3 MB per-frame new texture-streaming budget to 3 MB per 1/62 s. |
 | `Smooth` | `ShortCleanUpSteps` | `1` | `0`, `1` | Checks the incremental object purge time budget after every object instead of every 100. |
-| `Smooth` | `SearchUnusedWhenStill` | `1` | `0`, `1` | Runs periodic garbage collection early during a 2 s still view and defers it during continuous motion while address space stays above 700 MB. |
+| `Smooth` | `SearchUnusedWhenStill` | `1` | `0`, `1` | [Defers routine searches](CLEANUP.md) during play while address space and object counts allow. Falls back to looking for a still view. |
 | `Smooth` | `LogLongWork` | `1` | `0`, `1` | Logs garbage-collection searches and streamed sublevel removals over 1 ms. |
 | `Smooth` | `ShadersAtLoad` | `0` | `0`, `1` | Initializes material shaders during level loads instead of on first draw (uses more 32-bit memory and load time). |
 | `Smooth` | `LogInBackground` | `1` | `0`, `1` | Writes `unbound.log` on a background thread after `engine ready`, flushing `ERROR` lines synchronously. |
@@ -230,3 +280,18 @@ These keys are optional. Restart after editing them unless the table says otherw
 | `Menu` | `Dump` | `0` | `0`, `1` | Logs the layout of Options, UNBOUND or Video to `unbound.log` the next time you open the page. |
 | `Overlay` | `Note` | empty | text | Optional caption line drawn below the graph on the detailed counter (`Detail=1`). |
 | `Input` | `PromptsFollowDevice` | `1` | `0`, `1` | Legacy fallback when `ButtonPrompts` is unset (`0` defaults unset `ButtonPrompts` to `stock`). |
+| `Core` | `LoadAlso` | empty | DLL filename | Load one trusted 32-bit [companion mod](OTHER_MODS.md) beside dinput8.dll on the first engine tick. |
+| `Input` | `MouseDPI` | `0` | counts per inch | Show [centimetres per full turn](dev/MOUSE_SPEED.md) in Mouse speed after playing in a level. Zero hides the estimate. |
+| `Photo` | `Folder` | empty | absolute folder path | Where to save pictures. Empty uses the Mirrors Edge Unbound folder in Pictures. |
+| `Practice` | `SaveKey` | `F5` | key or `0` | Save the current spot in memory. |
+| `Practice` | `LoadKey` | `F6` | key or `0` | Load the selected spot. |
+| `Practice` | `PreviousKey` | `F7` | key or `0` | Select the previous spot. |
+| `Practice` | `NextKey` | `F8` | key or `0` | Select the next spot. |
+| `Practice` | `SlowKey` | `F9` | key or `0` | Cycle through half, quarter and normal speed. |
+| `Keys` | `LastCheckpoint` | `0` | key or `0` | Reload the last story checkpoint. |
+| `Keys` | `RestartLevel` | `0` | key or `0` | Hold for 0.4 seconds to restart the chapter. |
+| `Keys` | `RestartTrial` | `0` | key or `0` | Hold for 0.4 seconds to restart the time trial or speedrun. |
+| `Keys` | `HideHUD` | `0` | key or `0` | Toggle the gameplay HUD until death or a level change. The practice panel stays visible. |
+| `Keys` | `Mouse5` | `0` | key or `0` | Map the second thumb button to an existing game key. |
+| `Keys` | `TiltLeft` | `0` | key or `0` | Tap a bound game key when tilting the wheel left. |
+| `Keys` | `TiltRight` | `0` | key or `0` | Tap a bound game key when tilting the wheel right. |

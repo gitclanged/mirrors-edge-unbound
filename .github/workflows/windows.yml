@@ -30,6 +30,17 @@ jobs:
       - name: Run offline tests without a game or graphics device
         shell: cmd
         run: call tools\offline_tests.bat --headless
+      - uses: actions/checkout@v4
+        with:
+          repository: kcat/openal-soft
+          ref: '1.25.2'
+          path: build/openal-soft
+          persist-credentials: false
+      - name: Build and test the separate Win32 sound library
+        shell: cmd
+        run: |
+          call tools\openal\build_win32.bat build\openal-soft build\openal-win32 || exit /b 1
+          python tests/sound_wave.py
       - name: Test the counter cards on synthetic data
         shell: cmd
         run: |

@@ -8,17 +8,32 @@ Open **Options → UNBOUND** from the main menu or while paused. Use **Group** o
 
 - [INSTALL.md](INSTALL.md) · Installing, updating, repairing and uninstalling with `UnboundSetup.exe`, backups and command-line options.
 - [PARTS.md](PARTS.md) · Optional parts of the mod that can be included or left out in the installer.
-- [SETTINGS.md](SETTINGS.md) · All 82 settings in menu order, their defaults and how to edit `unbound.ini`.
+- [PHOTO.md](PHOTO.md) · Fly the camera and save a picture in offline story play.
+- [SOUND.md](SOUND.md) · Spatial sound, headphones, speakers and how to check what is in use.
+- [CLEANUP.md](CLEANUP.md) · Why the game searched for unused objects once a minute and when that waits now.
+- [SPLITS.md](SPLITS.md) · Split times, files and LiveSplit.
+- [OVERLAYS.md](OVERLAYS.md) · The look of the frame counter and panels.
+- [SETTINGS.md](SETTINGS.md) · All 113 settings in menu order, their defaults and how to edit `unbound.ini`.
 - [PRESETS.md](PRESETS.md) · What the **Unbound Frames** and **Unbound Ultra** presets change and leave alone.
 - [GRAPHICS.md](GRAPHICS.md) · What each graphics setting shows visually, what it requires and what it costs.
 - [SPEEDRUN.md](SPEEDRUN.md) · Original 62 steps per second mode and speedrun trick behaviour at higher frame rates.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md) · Log files, crash reports, switching single modules off, native Direct3D 9, overlays and common issues.
 - [BUILDING.md](BUILDING.md) · Building `dinput8.dll`, `city.exe`, the patched DXVK renderer and the installer from source.
 - [ROADMAP.md](ROADMAP.md) · Planned features and future ideas (no dates).
+- [CONTROLLER.md](CONTROLLER.md) · Direct DualSense support by cable or Bluetooth, triggers, touchpad and radio voices from the speaker.
+- [STICKS.md](STICKS.md) · Dead zone, response curve, speed and vertical inversion.
+- [SUBTITLES.md](SUBTITLES.md) · Subtitle size, background and centre dot.
+- [PRACTICE.md](PRACTICE.md) · Repeat moves in offline story play and see speed, inputs and move timing.
+- [QUICK_KEYS.md](QUICK_KEYS.md) · Optional checkpoint, restart, HUD and mouse shortcuts.
+- [COUNTDOWN.md](COUNTDOWN.md) · Shorten the countdown for offline time trials.
+- [UNLOCK_TRIALS.md](UNLOCK_TRIALS.md) · Choose any offline time trial or chapter race.
+- [SAVES.md](SAVES.md) · Backup locations, retention and how to restore a save or profile.
+- [OFFLINE_TRIALS.md](OFFLINE_TRIALS.md) · Starting offline time trials and speed runs directly.
+- [OTHER_MODS.md](OTHER_MODS.md) · Compatibility, renderer selection and loading a trusted companion DLL.
 
 ## Engineering notes (`dev/`)
 
-Short commit names in these notes mean development builds from before 1.0.0. They are not in this repository.
+Short commit names in these notes mean development builds from before 0.9.0. They are not in this repository.
 
 - [dev/DESIGN.md](dev/DESIGN.md) · Core design decisions, trade-offs, dropped experiments and known limits.
 - [dev/FINDINGS.md](dev/FINDINGS.md) · Frame-rate, physics, mouse, movement, AI and VSync measurements and root causes.
@@ -27,6 +42,7 @@ Short commit names in these notes mean development builds from before 1.0.0. The
 - [dev/FRAME_COMMANDS.md](dev/FRAME_COMMANDS.md) · Pre-scene render command timing and the `ReserveFrameCores` PhysX worker budget.
 - [dev/ENGINE62.md](dev/ENGINE62.md) · Implementation and verification of the optional 62 steps per second simulation mode (`EngineRate=62`).
 - [dev/TRICKS.md](dev/TRICKS.md) · Measurements and mechanics of speedrun tricks across 62, 144 and 500 Hz (`StockWindows=1`).
+- [dev/MOVES_AUDIT.md](dev/MOVES_AUDIT.md) · Audit of step-counted player moves and the `MoveTiming` module (`src/rate/move_timing.cpp`).
 - [dev/PRESETS.md](dev/PRESETS.md) · Profile index safety, preset upgrade rules, UI arrow hooks and single-setting cost harness.
 - [dev/GRAPHICS.md](dev/GRAPHICS.md) · Engine addresses and internals for dynamic shadows, texture streaming, mip bias, character lighting, character detail, motion blur and scene scaling.
 - [dev/HDR.md](dev/HDR.md) · Extended sRGB FP16 pipeline, tone-mapping shoulder curve, dithering and DXVK HDR presentation.
@@ -48,3 +64,10 @@ Short commit names in these notes mean development builds from before 1.0.0. The
 - [dev/RENDER_THREAD.md](dev/RENDER_THREAD.md) · `FastDraw` render-thread optimizations for bit iterators, static draw lists, light sphere rejection, history lookup, cloth triangle remap and 16-byte CRC.
 - [dev/LESS_WORK_RENDER.md](dev/LESS_WORK_RENDER.md) · `LessRenderWork` optimizations for visible-object requery scaling, instanced particle vertex declarations and compact actor visibility.
 - [dev/PARALLEL.md](dev/PARALLEL.md) · Render-thread profile, SIMD cloth skinning, 32-way visibility culling, 16×16 light-probe filtering and why no render job pool is used.
+- [dev/EXACT_CLOCK.md](dev/EXACT_CLOCK.md) · Chapter race timing, distance and rounding measurements.
+- [dev/WIRELESS_PAD.md](dev/WIRELESS_PAD.md) · Bluetooth reports for the DualSense speaker and haptics, sources and hand test.
+- [dev/MOUSE_SPEED.md](dev/MOUSE_SPEED.md) · Mouse sensitivity, steep turns and the distance estimate.
+- [dev/CAMERA_MOTION.md](dev/CAMERA_MOTION.md) · Camera rotation and the exceptions for scripted turns and uncontrolled falls.
+- [dev/BLOOM.md](dev/BLOOM.md) · Bright surface glow and depth of field.
+- [dev/SUPERSAMPLING.md](dev/SUPERSAMPLING.md) · Scene sizing, filtering and video memory costs.
+- [dev/SHARP_HUD.md](dev/SHARP_HUD.md) · HUD drawing and PlayStation prompts.

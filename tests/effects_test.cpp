@@ -73,7 +73,7 @@ int main() {
         // Every fifth step is late by 13 ms, like at a shattering window.
         Engine late; due = 0; float owed = 0; double until = 0; int n = 0; const float dt = (float)(1 / hz); double handed = 0;
         for (int i = 0; i < frames; ++i) {
-            if (i * (double)dt < until && MayWait(owed, dt, 0.1f)) { owed += dt; continue; }
+            if (i * (double)dt < until) { owed = Owe(owed, dt, 0.1f); continue; }
             float step = dt + owed; owed = 0; Check("rigid bodies lose no time", hz, step <= 0.1f + 1e-6f, 1, 0); handed += step;
             int before = late.done; late.Frame(step, StepsDue(due, step, 62)); if (late.done > before && ++n % 5 == 0) until = i * (double)dt + 0.013;
         }
@@ -94,6 +94,13 @@ int main() {
     { float kept = 0; Check("a long halt gives four steps", 0, Whole(kept, 3, 62), 4 / 62.0, 1e-6); Check("and keeps one at most", 0, kept <= 1 / 62.0f + 1e-6f, 1, 0); Check("no time, no step", 0, Whole(kept = 0, 0, 62), 0, 0); }
     { float due = 0; StepsDue(due, 3.0f, 62); Check("a long halt is not made up for", 0, due <= 1 / 62.0f + 1e-6f, 1, 0); Check("then one by one", 0, StepsDue(due, 0.002f, 62), 1, 0); }
 
+    // A step of 0.12 s, as with 8,000 shards in an office. No frame waits for it, one long frame starts no chain of them, and no step gets more than its limit.
+    for (float dt : { 0.0005f, 0.002f, 0.016f, 0.06f, 0.15f }) {
+        float owed = 0, most = 0; for (double t = 0; t < 0.12; t += dt) { owed = Owe(owed, dt, 0.1f); most = std::max(most, owed); }
+        Check("very late step: within the limit", dt, owed + std::min(dt, 0.1f) <= 0.1f + 1e-6f && owed >= 0, 1, 0);
+        if (dt <= 0.016f) Check("very late step: keeps what it can", dt, owed, 0.1f - dt, dt);
+        const float before = owed; Check("a long frame takes nothing back", dt, Owe(owed, 0.2f, 0.1f), before, 0);
+    }
     // Late effects: only a step of the game itself waits, and only a moment.
     for (bool worldStep : { false, true }) for (double ready : { 0.0, 0.0005, 0.01 }) {
         double t = 0; auto now = [&] { return t += 0.0001; }; bool done = Done([&] { return t >= ready; }, now, worldStep);

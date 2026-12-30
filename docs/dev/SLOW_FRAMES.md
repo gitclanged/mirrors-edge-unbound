@@ -196,6 +196,138 @@ in the original, see `src/render/world_change.cpp`.
 Tried without a gain: one queue for drawing and copying, no overlays in the game (393 and 393), a higher priority for the process on the graphics card, threads tied to one core each, priority 15,
 one more picture in the queue, DXVK without memory defragmentation (450 and 474).
 
+## The last frames over 2 ms (0.9.0)
+
+Frames preset, the 58 s flight, level second 5 to 58, about 58,000 frames each, versions flown in turns. Four to seven frames per flight are longer than 2 ms.
+
+| What | Flights | Result |
+|---|---|---|
+| Chase music at 31.6 s, 5.8 MB copied in one go (1.5 to 2.0 ms) | 3 before, 21 after | in 3 of 3 before, in none after. `src/sound/big_waves.h` lets OpenAL Soft play the decoded wave from where it is. A recording of the output has the same samples and level |
+| Particle systems released one frame later | 3 | no difference, taken out. A release takes 330 to 575 us, a burst of 575 new particles 370 to 430 us |
+| Main physics thread one priority higher, effects threads lower | 6 against 9 | 3 4 3 15 6 6 frames against 5 5 3 6 4 7 6 6 4, not proven, taken out |
+| High priority for our queue on the graphics card (`VK_KHR_global_priority`) | 3 against 3 | 12 10 10 against 6 6 4, one frame of 17 ms, taken out |
+
+What is left: a teleported helicopter (40.21 s, 1.3 to 2.2 ms of physics) and the removal of a whole squad (18.91 s, 1 ms), both in the original as well; physics waits of 1 to 2.5 ms at 47 to 54 s; and now and then a wait of 1 to 6 ms for the graphics card, at a different place in every flight, cause unknown.
+
+## Periodic object searches
+
+A still view can hide a hitch until the player moves the mouse. In the Escape flight a search at about 61 s
+stopped the game thread for 4.75 ms. Most of that time went into following references. Even a search that
+found nothing to delete took about 3 ms in Edge.
+
+Baseline at 2560×1440, Frames, uncapped. The flight used the normal 60 s interval. The other two runs used
+short intervals in their isolated TdEngine.ini. Only searches after the ready line count. Times are medians
+in microseconds. Begin includes releasing the work list and returning from the collector. Actors includes
+the rest of the world wrapper. Each column has its own median.
+
+| Scene | Interval | Searches | Old purge | Mark | Begin | Actors | Total | Objects considered | Dead |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Escape flyby | 60 s | 1 | 0 | 4113 | 633 | 3 | 4749 | 53463 | 3054 |
+| Edge time trial, run and jump | 1.2 s | 14 | 0 | 2957 | 85 | 1 | 3045 | 38972–38978 | 0–5 |
+| Mall, checkpoint Mall | 2 s | 10 | 0 | 3565 | 103 | 1 | 3669 | 45120–45492 | 0–368 |
+
+All three had 65,536 permanent objects, counted separately. In separate profiling runs, timestamps at each
+object in the token walk put StaticMeshComponent, SoundNodeWave and StaticMeshActor first in the flight and
+SoundNodeWave, StaticMeshComponent and StaticMeshActor in Edge. In Mall the first three were SoundNodeWave,
+PathNode and StaticMeshComponent. These ranks include the native reference callback and timing overhead.
+
+### When the search can wait
+
+[`CleanupTimer`](../../src/rate/cleanup.cpp) runs on the game thread just before Smooth considers offering
+an early search. From 54 s it keeps the timer just below that point and checks again after one game second.
+This applies even with the camera still. It can continue beyond the old 180 s limit while all of these hold.
+
+* A single player has a pawn and camera in a running story or time trial world. The game is outside
+  pause, startup, blocking load, package loading and incremental purge.
+* More than 1 GiB of virtual addresses remain free. The occupied object count outside the permanent area
+  stays below 65,536 and has risen by fewer than 2,048 since its lowest reading in this deferral.
+  The count uses the engine's slot and free-list lengths, so reusing holes also counts as growth.
+* The game has made no explicit request. The non-full request sets the timer above the interval.
+  A full purge has a separate flag and call site. The pause menu and level changes can still start a search.
+
+A request must run in the very next step in Smooth's scheduler too. `FUN_00b51af0` sets the timer to the interval + 1
+when `UpdateLevelStreaming` (0xB8BB10) drops a part. Up to 29 December `SearchLater` took that for an ordinary due search and
+moved it below the interval while the player was moving, for up to two intervals. In Escape, `SeqAct_MultiLevelStreaming_7`
+sends the last section away and its Finished output loads the section behind the door (`_8`). Finished needs the package gone
+from memory, so the door opened on sky and distant buildings. Now anything above the interval counts as asked (`Asked`), and
+Smooth's own early search uses interval + 0.25 so that the two cannot be confused.
+
+If any check fails when due, the old scheduler takes over for that cycle. With a still view for two seconds
+it can search immediately. With motion it can add up to two intervals while more than 700 MiB remain free.
+Actual collections can still take several milliseconds. To restore just the previous scheduler set
+`[Modules] CleanupTimer=0`. To restore the game's timing set `[Smooth] SearchUnusedWhenStill=0`. Restart after either change.
+
+No object changes hands between threads. The engine can clear references while marking, and its class-specific
+callbacks can change state. Replaying that walk or trusting a list made while the world changes would be unsafe.
+Moving BeginDestroy or compaction alone cannot remove the measured pause. The engine already checks for an
+unfinished purge before initiating the periodic search.
+
+### Input at the timer boundary
+
+Edge A01, standing still after the countdown, a 0.5 s test interval, level seconds 10–32. The recorder sent
+alternating mouse counts 4–11 ms apart. For each operation take the count sent closest to its start on the
+same performance counter. This selection also works when the operation is too short to catch a count inside it.
+Delay ends when the GPU finishes the picture. It excludes the physical mouse and display.
+
+| | Previous scheduler | With CleanupTimer |
+|---|---:|---:|
+| Searches / deferrals during recording | 49 / 0 | 0 / 49 |
+| Longest timer operation | 3.290 ms | 0.0031 ms |
+| Nearest 49 counts, maximum time to read | 3.70 ms | 0.98 ms |
+| Nearest 49 counts, mean / maximum to finished picture | 3.493 / 6.17 ms | 2.800 / 3.33 ms |
+| All counts, number and mean to finished picture | 2855 at 2.881 ms | 2861 at 2.825 ms |
+
+The previous scheduler received 16 counts during a search. Those took 3.73 ms on average to reach the finished
+picture. No count landed inside the shorter deferral checks. The occupied count stayed at 38,958–38,959 before
+and 39,470 after. These are two short runs in the same scene. A deferral only changes when the work is done.
+
+### Alternating flights
+
+Three pairs with the default 60 s timer, Escape, 20 parts ready, game in front, Frames, 2560×1440, uncapped.
+Each row averages the three runs. Frame statistics cover seconds 11–55, before the search. Mouse delay covers
+56–62, including the search. The table shows run-to-run scatter in the two lows.
+
+| | FPS | Mean frame | 1% low (range) | 0.1% low (range) | Mean / worst mouse delay |
+|---|---:|---:|---:|---:|---:|
+| Previous scheduler | 1076 | 0.929 ms | 581 (578–583) | 397 (384–404) | 2.51 / 7.79 ms |
+| With CleanupTimer | 1077 | 0.929 ms | 587 (566–612) | 422 (367–454) | 2.48 / 4.34 ms |
+
+The three searches took 4.57, 4.62 and 4.68 ms. All three flights with the change finished recording without
+a search. Each had nine checks, taking 2.4–4.4 µs each. The frame measurements show
+no clear throughput change. Other slow frames remain, up to 8.03 ms in the changed flights.
+
+After adding the explicit menu exclusion and startup layout checks we repeated the flight once. It had
+nine checks, no search and 1,079 FPS with lows of 518 and 380. At the default interval in Edge, standing
+still for 202 s after the ready line also triggered no search. The 154 checks took at most 6.7 µs each.
+Occupied objects stayed between 39,725 and 39,759, with at least 1,582 MiB of free addresses.
+
+### What still collects
+
+With a one-second test interval in Edge, opening and closing the pause menu allowed 17 searches through
+the world wrapper, up to 4.06 ms each. An explicit full collection took 6.07 ms. The check can postpone
+routine work during play. It cannot make a forced collection fit a half-millisecond budget.
+
+The test harness compared 553 engine collections with zero differences after the initial ready line.
+That includes 145 in the flight, trial and Mall, four in a Mall death test, 34 in a 62 Hz tour with three
+deaths and three level restarts, and 370 in two loading tours through ten maps. The latter include work
+during streaming and travel. The controller's cinematic flag was observed in four maps.
+
+In the loading tours we shortened the timer to 2 s and compared private memory at the same checkpoints
+after the level was ready. In one 450 s run per build there were 45 such pairs. At the last shared stop
+in Mall, private memory went from 1,601 to 1,608 MiB and free address space from 1,238 to 1,228 MiB.
+The median paired increase was 12 MiB. The runs had different display rates, so only memory and
+consistency checks count here. This does not establish memory use in a continuous half-hour session.
+
+### Repeating the measurements
+
+Use a test build with `UNBOUND_Harness_Cleanup=1` for the split, or `2` for the slower consistency check.
+The latter compares the complement of the visited indices with every unreachable flag and every actual
+ConditionalBeginDestroy call. Any difference logs `ERROR`. There is only one reachability walk and the engine's
+result always wins. The checker never supplies a deletion list. Use `UNBOUND_Harness_CleanupTiming=1` for
+the scheduling cost and `UNBOUND_Harness_DelayQpc=1` with the delay recorder to append the mouse send time
+in the same clock's seconds. Set `TimeBetweenPurgingPendingKillObjects` in the test profile's `[Engine.Engine]`
+to shorten the period. Keep the consistency check off for timing.
+
 ## Settings
 All in `[Smooth]` (`unbound.ini` only, restart required), for tests `UNBOUND_Smooth_<name>`. `[Modules] Smooth=0` turns off everything but SpreadEnemyWork.
 
@@ -207,7 +339,7 @@ All in `[Smooth]` (`unbound.ini` only, restart required), for tests `UNBOUND_Smo
 | PhysicsThreadCores | 0 | PhysX workers may only use this many cores, the last ones of the process. 0 = all |
 | TextureDetailPerSecond | 1 | The 3 MB of texture detail the game may start per frame become 3 MB per 1/62 s, counted since the streamer last ran, so it also fits FastTick.TextureStreamingRate (62 runs a second, each with nearly the stock amount). The texture that crosses the limit still starts, as in the original: at 650 FPS (0.29 MB per frame) larger textures go one per frame, and their total per second is not held at 62 x 3 MB. Full amount after a level change |
 | ShortCleanUpSteps | 1 | Clean-up of deleted objects reads the clock after each object, not after 100. The time it may take per frame is already shared out by src/rate/loading.cpp. The pass before it (FinishDestroy) still looks every 10 objects |
-| SearchUnusedWhenStill | 1 | The search for unused objects stops the game for 4 to 6 ms, every 60 s in the original. It comes when the picture has not moved for 2 s, from 54 s on. While the player keeps moving it waits, for up to 180 s in all and only while 700 MB of addresses are free. The first version searched after 20 s and half a second of rest, which triggered 18 of 25 searches in a play session |
+| SearchUnusedWhenStill | 1 | [Defer periodic searches](#periodic-object-searches) during play while memory and object counts allow. Otherwise look for a still view. 0 leaves the game's timer alone |
 | LogLongWork | 1 | Logs how long that search and the removal of a level part took |
 | ShadersAtLoad | 0 | Creates shaders when a level loads. Costs memory in a 32-bit process and loading time |
 | LogInBackground | 1 | The log goes through memory to a thread of its own. Killed right after logging, the game can lose the last lines (5 of 40 trials). Lines that start with ERROR, and those of the second after, wait for the disk |

@@ -1,6 +1,7 @@
 #include "../src/core/order.h"
 #include "../src/core/services.h"
 #include <cassert>
+#include <initializer_list>
 using namespace ub;
 using namespace ub::parts;
 
@@ -43,6 +44,17 @@ int main() {
             return false;
         };
         assert(included("Renderer") == !!(subset & (Rate | Speed | Graphics | Interface)));
+        assert(included("LoadAlso"));
+        assert(included("Sound") == !!(subset & Sound));
+        assert(included("Supersampling") == !!(subset & Speed));
+        assert(included("Bloom") == !!(subset & Graphics));
+        assert(included("CameraMotion") == !!(subset & Rate));
+        assert(included("ExactClock") == !!(subset & Rate));
+        assert(included("MouseSpeed") == !!(subset & Interface));
+        assert(included("SharpHUD") == !!(subset & Interface));
+        assert(included("Saves") == !!(subset & Interface));
+        for (const char* feature : {"OfflineTrials","Practice","Countdown","QuickKeys","UnlockTrials"})
+            assert(included(feature) == !!(subset & Interface));
         assert(included("ParticleReset") == included("Renderer"));
         if (subset & Glass) assert(included("Debris") && included("Glide") && included("EffectsCores"));
         if (subset & Rate) assert(included("Glide") && included("EffectsCores") && included("MouseTurn") && included("XInput"));
@@ -64,5 +76,6 @@ int main() {
     assert(Lookup("WorldChange")->owner == Core);
     assert(Lookup("LessRenderWork") < Lookup("GlassReflections"));
     assert(Lookup("FrameRateCounter") < Lookup("Debris"));
+    assert(Lookup("Supersampling") < Lookup("SceneScale"));
     assert(Lookup("Input") < Lookup("Play"));
 }

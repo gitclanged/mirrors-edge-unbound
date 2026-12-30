@@ -258,6 +258,14 @@ int main() {
             FailedLandingFinish(pre, count, steps);
             if (count >= 150) { launchAt = i * (1.0 / hz); break; }
         }
+        int counts = 0; count = 0; acc = 0;                   // the pushes come at these counts exactly, none may be jumped over
+        for (int i = 0; i < (int)std::lround(6 * hz) && count <= 300; ++i) {
+            int steps = StepSchedule62(acc, dt), pre = count;
+            count = FailedLandingPrepare(pre, steps); ++count;
+            if (steps && count >= 150 && count % 50 == 0) ++counts;
+            FailedLandingFinish(pre, count, steps);
+        }
+        Check("Head-stand pushes at 150, 200, 250, 300", hz, counts, 4, 0);
         Check("Head-stand FailedLanding 150 launch (s)", hz, launchAt, 150.0 / 62.0, std::max(0.02, 1.0 / hz));
     }
 

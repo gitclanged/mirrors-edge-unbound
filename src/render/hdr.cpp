@@ -703,6 +703,8 @@ void __cdecl DrawToneMapLdr(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, 
     DrawToneMapCommon((DrawQuad_t)0x10C5B30, false, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
 }
 
+// Same scale as the DXVK output pass. Only read on the render thread.
+float PhotoWhite() { return g_hdrActive ? g_activePaperWhite : 0; }
 bool Early() {
     char mode[16];
     ub::CfgStr("Graphics", "HDR", "auto", mode, sizeof mode);
@@ -719,6 +721,7 @@ bool Early() {
     bool ok = true;
     ok &= ub::PatchCall(0x12D7EC0, 0x12CE8E0, (void*)DrawToneMapBackBuffer, "TdToneMapping BackBuffer HDR/dither");
     ok &= ub::PatchCall(0x12D7F95, 0x10C5B30, (void*)DrawToneMapLdr,        "TdToneMapping SceneColorLDR HDR");
+    if (ok) ub::Offer("PhotoWhite", (void*)PhotoWhite);
     return ok;
 }
 

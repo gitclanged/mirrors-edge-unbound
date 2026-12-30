@@ -68,7 +68,7 @@ void PrintUsage(ConsoleOut& out) {
     out.WriteLine(L"Usage: UnboundSetup.exe [options]");
     out.WriteLine(L"  /quiet, /q              Run without GUI (writes UTF-8 status lines to stdout/stderr)");
     out.WriteLine(L"  /install                Install or update Mirror's Edge Unbound (default in /quiet mode)");
-    out.WriteLine(L"  /parts <list>           all, none or a comma list of FrameRate,Performance,Graphics,Glass,Interface");
+    out.WriteLine(L"  /parts <list>           all, none or a comma list of FrameRate,Performance,Graphics,Glass,Interface,Sound");
     out.WriteLine(L"  /repair                 Verify and repair installation (recovers interrupted installs)");
     out.WriteLine(L"  /uninstall              Uninstall and restore verified backups");
     out.WriteLine(L"  /remove-city-cache      Also remove prepared maps during quiet uninstall");

@@ -1,6 +1,7 @@
 // The detailed counter. All times between pictures are measured just before Present.
 #pragma once
 #include "../core/core.h"
+#include "overlay_style.h"
 #include <d3d9.h>
 #include <algorithm>
 #include <bit>
@@ -12,6 +13,7 @@
 
 namespace panel {
 constexpr int Samples = 256;
+constexpr int MinWidth = 220; // supports 640 x 480 (scale = 480 / 1440 -> w = 220)
 struct Reading {
     double fps, frame, low, rare, slowest, steps;
     int pieces;
@@ -105,32 +107,6 @@ struct Numbers {
     }
 };
 
-// Same normalized RGB as ColorFill. FP16 goes through the renderer's paper-white mapping once.
-inline unsigned Half(unsigned c) {
-    if (!c) return 0;
-    unsigned bits = std::bit_cast<unsigned>(c / 255.0f);
-    return (bits - (112u << 23) + 0xFFF + ((bits >> 13) & 1)) >> 13;
-}
-inline int PixelSize(D3DFORMAT f) {
-    switch (f) {
-    case D3DFMT_X8R8G8B8: case D3DFMT_A8R8G8B8:
-    case D3DFMT_A2B10G10R10: case D3DFMT_A2R10G10B10: return 4;
-    case D3DFMT_A16B16G16R16F: return 8;
-    default: return 0;
-    }
-}
-inline uint64_t Pack(D3DFORMAT f, unsigned rgb) {
-    unsigned r = rgb >> 16 & 255, g = rgb >> 8 & 255, b = rgb & 255;
-    if (f == D3DFMT_A16B16G16R16F)
-        return 0x3C00000000000000ull | (uint64_t(Half(b)) << 32) | (Half(g) << 16) | Half(r);
-    if (f == D3DFMT_A2B10G10R10 || f == D3DFMT_A2R10G10B10) {
-        auto ten = [](unsigned v) { return (v * 1023 + 127) / 255; };
-        if (f == D3DFMT_A2B10G10R10) std::swap(r, b);
-        return 0xC0000000u | ten(r) << 20 | ten(g) << 10 | ten(b);
-    }
-    return rgb | 0xFF000000u;
-}
-
 enum Label { Title, Picture, Rate, One, Tenth, Mean, Worst, Engine, Debris, Reference, Note, Labels };
 struct Layout {
     int w, h, x, y;
@@ -164,10 +140,10 @@ struct Layout {
         plot = box(20, 258, 560, 316);
         label[Reference] = box(562, 266, 650, 308);
         label[Note] = note ? box(20, 322, 640, 358) : RECT{};
-        rules[0] = {0, 0, w, px(4)};
-        rules[1] = box(230, 54, 232, 186);
-        rules[2] = box(20, 198, 640, 200);
-        rules[3] = box(470, 214, 472, 240);
+        rules[0] = {0, 0, w, std::max(1, px(4))};
+        rules[1] = {px(230), px(54 + down), std::max(px(232), px(230) + 1), px(186 + down)};
+        rules[2] = {px(20), px(198 + down), px(640), std::max(px(200 + down), px(198 + down) + 1)};
+        rules[3] = {px(470), px(214 + down), std::max(px(472), px(470) + 1), px(240 + down)};
     }
 };
 
@@ -193,16 +169,58 @@ struct Atlas {
     uint64_t trace, fill;
 
     static HFONT Font(int h) {
-        return CreateFontA(h, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, "Segoe UI");
+        return game::Segoe(h);
     }
 
-    // pieces: false leaves that field empty, for a game nobody counts them in.
+    bool MakeGame(int width, int height, bool center, const char* title, bool vulkan,
+                  bool pieces, const char* note, const game::Book& book, D3DFORMAT format) {
+        l.Set(width,height,center,*title != 0,false,*note != 0);
+        bytes = PixelSize(format);
+        if (!bytes || l.w < MinWidth) return false;
+        auto px = [&](int n) { return MulDiv(n,l.w,660); };
+        // Retain the existing threshold for moving a custom title to its own line.
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!dc) return false;
+        HFONT f = Font(px(29));
+        HGDIOBJ old = SelectObject(dc,f);
+        SIZE extent{};
+        GetTextExtentPoint32A(dc,title,int(strlen(title)),&extent);
+        SelectObject(dc,old);
+        DeleteObject(f);
+        DeleteDC(dc);
+        if (extent.cx > l.label[Title].right-l.label[Title].left) l.Set(width,height,center,true,true,*note != 0);
+        int rows = SizeFaces();
+        stride = px(960);
+        data.reset(new(std::nothrow) unsigned char[stride * rows * bytes]());
+        if (!data || !GameAtlas(book,width,height,title,29,vulkan,pieces,note)) return false;
+        // Expand backwards once, before we publish the atlas. Cached bands are plain copies.
+        if (format != D3DFMT_A8R8G8B8 && format != D3DFMT_X8R8G8B8) {
+            for (int i = rows*stride-1; i >= 0; --i) {
+                auto packed = Pack(format,reinterpret_cast<unsigned*>(data.get())[i]);
+                memcpy(data.get()+i*bytes,&packed,bytes);
+            }
+        }
+        trace = Pack(format,game::Blue);
+        fill = Pack(format,game::Fill);
+        return true;
+    }
+
+    int SizeFaces() {
+        int rows = l.h;
+        const int sizes[] = {114,72,48,42,32,22};
+        for (int i = 0; i < Styles; ++i) {
+            face[i].top = rows;
+            rows += face[i].height = MulDiv(sizes[i],l.w,660);
+        }
+        return rows;
+    }
+
+    // Original GDI cards for tools/cards and its tests only.
     bool Make(int width, int height, bool center, const char* title, bool vulkan, D3DFORMAT format,
               bool pieces = true, const char* note = "", const char* cardHeader = nullptr) {
         l.Set(width, height, center, *title != 0, false, *note != 0);
         bytes = PixelSize(format);
-        if (!bytes || l.w < 240) return false;
+        if (!bytes || l.w < MinWidth) return false;
         auto px = [&](int n) { return MulDiv(n, l.w, 660); };
         auto length = [&](const char* text, int size) {
             HDC dc = CreateCompatibleDC(nullptr); HFONT f = Font(px(size)); HGDIOBJ old = SelectObject(dc, f); SIZE s{};
@@ -219,12 +237,7 @@ struct Atlas {
             l.Set(width, height, center, true, true, *note != 0);
             while (titleSize > 14 && length(title, titleSize) > l.label[Title].right - l.label[Title].left) --titleSize;
         }
-        int rows = l.h;
-        const int sizes[] = {114, 72, 48, 42, 32, 22};
-        for (int i = 0; i < Styles; ++i) {
-            face[i].top = rows;
-            rows += face[i].height = px(sizes[i]);
-        }
+        int rows = SizeFaces();
         stride = px(900);
         data.reset(new(std::nothrow) unsigned char[stride * rows * bytes]);
         if (!data) return false;
@@ -274,7 +287,8 @@ struct Atlas {
             while (size > 16 && length(note, size) > px(618)) --size;
             caption(Note, note, size, White);
         }
-        for (int i = 0; i < Styles; ++i) {
+        bool fits = true;
+        for (int i = 0; i < Styles && fits; ++i) {
             Face& a = face[i];
             HFONT f = Font(a.height);
             HGDIOBJ prev = SelectObject(dc, f);
@@ -286,11 +300,19 @@ struct Atlas {
                 SIZE size{};
                 GetTextExtentPoint32A(dc, Glyphs + k, 1, &size);
                 int step = a.advance[k] = k < 10 ? digit.cx : size.cx;
+                if (x + std::max<int>(step, size.cx) > stride) { fits = false; break; }
                 TextOutA(dc, x + (step - size.cx) / 2, a.top, Glyphs + k, 1);
                 x += step;
             }
+            if (x > stride) fits = false;
             SelectObject(dc, prev);
             DeleteObject(f);
+        }
+        if (!fits) {
+            SelectObject(dc, old);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            return false;
         }
         GdiFlush();
         auto convert = [&](auto* dest) {
@@ -306,6 +328,107 @@ struct Atlas {
         DeleteDC(dc);
         trace = Pack(format, Accent); fill = Pack(format, 0x1C656F);
         return true;
+    }
+
+    bool GameAtlas(const game::Book& book, int width, int height, const char* title, int titleSize,
+                   bool vulkan, bool pieces, const char* note) {
+        auto px = [&](int n) { return MulDiv(n,l.w,660); };
+        auto row = [&](int y) { return reinterpret_cast<unsigned*>(data.get()) + y*stride; };
+        auto box = [&](RECT b, unsigned c) {
+            for (int y = b.top; y < b.bottom; ++y) std::fill(row(y)+b.left,row(y)+b.right,c);
+        };
+        box({0,0,l.w,l.h},game::Paper);
+        box({0,0,l.w,l.label[Picture].bottom+px(2)},game::Strip);
+        for (int i = 1; i < (pieces ? 4 : 3); ++i) box(l.rules[i],game::Rule);
+        box(l.plot,game::Plot);
+        LONG mid = (l.plot.top+l.plot.bottom)/2;
+        box({l.plot.left,mid,l.plot.right,mid+1},game::Rule);
+        game::Font font;
+        auto print = [&](int x, int y, const char* text, unsigned rgb) {
+            font.Print(x,y,text,[&](int col, int line, BYTE a) {
+                auto& dst = row(line)[col];
+                dst = game::Blend(dst,rgb,a);
+            });
+        };
+        bool ok = true;
+        auto caption = [&](Label which, const char* text, int size = 22, unsigned rgb = game::Steel,
+                           UINT align = DT_CENTER, game::Family family = game::Regular) {
+            RECT r = l.label[which];
+            int span = r.right-r.left;
+            // Retain GDI handling of custom headings outside the ASCII readout.
+            if (std::any_of(text,text+strlen(text),[](unsigned char c){ return c < 32 || c > 126; })) {
+                BITMAPINFO info{};
+                info.bmiHeader = {sizeof(BITMAPINFOHEADER),span,r.top-r.bottom,1,32,BI_RGB};
+                unsigned* bits{};
+                HDC dc = CreateCompatibleDC(nullptr);
+                HBITMAP bmp = CreateDIBSection(dc,&info,DIB_RGB_COLORS,(void**)&bits,nullptr,0);
+                HFONT f = game::Segoe(px(size),family);
+                if (dc && bmp && f) {
+                    auto old = SelectObject(dc,bmp), prev = SelectObject(dc,f);
+                    RECT b{0,0,span,r.bottom-r.top};
+                    PatBlt(dc,0,0,span,b.bottom,BLACKNESS);
+                    SetBkMode(dc,TRANSPARENT);
+                    SetTextColor(dc,RGB(255,255,255));
+                    DrawTextA(dc,text,-1,&b,align|DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS);
+                    GdiFlush();
+                    for (int y = 0; y < b.bottom; ++y) for (int x = 0; x < span; ++x) {
+                        auto& dst = row(y+r.top)[x+r.left];
+                        dst = game::Blend(dst,rgb,bits[y*span+x]&255);
+                    }
+                    SelectObject(dc,prev);
+                    SelectObject(dc,old);
+                }
+                if (f) DeleteObject(f);
+                if (bmp) DeleteObject(bmp);
+                if (dc) DeleteDC(dc);
+                return;
+            }
+            int h = std::min<int>(px(size),r.bottom-r.top);
+            for (;;) {
+                if (!font.Make(h,book,family,text)) { ok = false; return; }
+                if (font.Width(text) <= span || h <= px(14)) break;
+                --h;
+            }
+            char shortened[260];
+            if (font.Width(text) > span) {
+                if (!font.Make(h,book,family)) { ok = false; return; }
+                strncpy_s(shortened,text,_TRUNCATE);
+                int n = int(strlen(shortened));
+                if (n > int(sizeof shortened) - 4) shortened[n = int(sizeof shortened) - 4] = 0;
+                while (n && font.Width(shortened)+font.Width("...") > span) shortened[--n] = 0;
+                strcat_s(shortened,"...");
+                text = shortened;
+            }
+            int gap = span-font.Width(text);
+            print(r.left+(align == DT_LEFT ? 0 : align == DT_RIGHT ? gap : gap/2),
+                  (r.top+r.bottom-h)/2,text,rgb);
+        };
+        char picture[64];
+        snprintf(picture,sizeof picture,"%d x %d    /    %s",width,height,vulkan ? "Vulkan" : "Direct3D");
+        if (*title) caption(Title,title,titleSize,game::Blue,DT_LEFT,game::Headline);
+        caption(Picture,picture,24,game::Blue,*title ? DT_RIGHT : DT_CENTER,*title ? game::Regular : game::Headline);
+        caption(Rate,"FPS",30,game::Red,DT_CENTER,game::Bold);
+        caption(One,"1% LOW   /   2s");
+        caption(Tenth,"0.1% LOW   /   10s");
+        caption(Mean,"FRAME TIME (ms)");
+        caption(Worst,"SLOWEST FRAME (ms) / 10s",20);
+        caption(Engine,"GAME STEPS PER SECOND",22,game::Steel,DT_LEFT);
+        if (pieces) caption(Debris,"PIECES");
+        caption(Reference,"16 ms");
+        if (*note) caption(Note,note,26,game::Blue);
+        for (int i = 0; i < Styles; ++i) {
+            Face& a = face[i];
+            if (!font.Make(a.height,book,game::Bold,Glyphs)) return false;
+            int x = 0;
+            for (int k = 0; Glyphs[k]; ++k) {
+                a.advance[k] = font.advance[Glyphs[k]-32];
+                x += a.advance[k];
+            }
+            if (x > stride) return false;
+            box({0,a.top,x,a.top+a.height},game::Paper);
+            print(0,a.top,Glyphs,i == Hero || i == WideRate ? game::Red : game::Blue);
+        }
+        return ok;
     }
 
     Style Fit(int field, const char* text) const {
