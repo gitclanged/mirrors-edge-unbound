@@ -1,6 +1,6 @@
 # Mirror's Edge Unbound
 
-Unbound is a mod for Mirror's Edge (2008) on PC. You can run one game step per frame without a built-in frame rate limit, or keep the original 62 steps per second while drawing more frames. You can also change the graphics, controller prompts and mouse input.
+Unbound is a mod for Mirror's Edge (2008) on PC that aims to modernize and optimize the game. Updated controller support, unlocked framerates, improved physx detail and performance, and more. 
 
 ![Original and Unbound side by side](docs/images/overview.jpg)
 
