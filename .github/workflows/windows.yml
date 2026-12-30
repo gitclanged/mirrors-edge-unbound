@@ -64,6 +64,15 @@ jobs:
         run: call .\build.bat
       - uses: actions/checkout@v4
         with:
+          repository: kcat/openal-soft
+          ref: '1.25.2'
+          path: build/openal-soft
+          persist-credentials: false
+      - name: Build the separate Win32 sound library
+        shell: cmd
+        run: call tools\openal\build_win32.bat build\openal-soft build\openal-win32
+      - uses: actions/checkout@v4
+        with:
           repository: KhronosGroup/glslang
           ref: '16.7.0'
           path: build/glslang
