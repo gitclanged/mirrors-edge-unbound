@@ -1,7 +1,7 @@
 r"""Build, test and assemble local Windows release files. Never uploads anything.
 
 python tools/release.py path\to\d3d9.dll [--game-exe path\to\MirrorsEdge.exe]
-Build OpenAL Soft first (tools/openal/README.md). Run in a clean checkout. The verified game and renderer are inputs, not downloads.
+Prepare the OpenAL Soft and FidelityFX inputs in docs/BUILDING.md. Run in a clean checkout.
 """
 import argparse
 import hashlib
@@ -16,10 +16,10 @@ from zipfile import ZipFile, ZIP_DEFLATED
 
 if __package__:
     from .parts_check import c_drive_pattern
-    from .notices import licence_files, licence_text, sound_payload
+    from .notices import licence_files, licence_text, sound_payload, fsr4_libraries, release_helper, FSR4_DLLS
 else:
     from parts_check import c_drive_pattern
-    from notices import licence_files, licence_text, sound_payload
+    from notices import licence_files, licence_text, sound_payload, fsr4_libraries, release_helper, FSR4_DLLS
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = re.search(r'^#define UB_VERSION "(\d+\.\d+\.\d+)"$',
@@ -35,8 +35,11 @@ Manual installation for the Steam executable version 1.0.1.0
 4. All six parts start enabled. To leave one out, set its switch in
    [Parts] to 0 before starting the game. Keep unbound\\d3d9.dll unless
    you omit Frame rate, Performance, Graphics and Interface.
-   Only Graphics needs city.exe. Only Sound needs unbound\\OpenAL32.dll
-   and unbound\\sound.conf. Never replace the gameâ€™s own OpenAL32.dll.
+   Graphics includes city.exe. For FSR 4 keep upscale64.exe,
+   amd_fidelityfx_loader_vk.dll and amd_fidelityfx_upscaler_vk.dll
+   together in unbound.
+   Only Sound needs unbound\\OpenAL32.dll
+   and unbound\\sound.conf. Never replace the game's own OpenAL32.dll.
 5. Start normally. Look for Unbound {VERSION} and the parts in unbound.log.
 
 To remove, close the game, save your settings and remove only the files
@@ -54,16 +57,31 @@ def private_words():
             if s.strip() and not s.lstrip().startswith('#')]
 
 
-def inspect(name, data):
+def inspect(name, data, embedded=None):
     """Inspect uncompressed members, including embedded installer resources."""
     if not data:
         raise ValueError(f'{name}: empty file')
     lower = data.lower()
     # A drive prefix alone also occurs in binary floating point tables.
     # Check C: roots and UTF-16 paths at either byte alignment.
+    # AMD's signed DLLs match the generic path pattern. Exempt only those
+    # exact bytes from the generic drive check. Keep all private-word checks.
+    scan = lower
+    vendor = name.removeprefix('unbound/')
+    if vendor in FSR4_DLLS:
+        if hashlib.sha256(data).hexdigest() != FSR4_DLLS[vendor]:
+            raise ValueError(f'{name}: unexpected AMD library')
+        scan = b''
+    if embedded:
+        checked = data
+        for dll, blob in embedded.items():
+            if dll not in FSR4_DLLS or hashlib.sha256(blob).hexdigest() != FSR4_DLLS[dll]:
+                raise ValueError(f'{name}: unexpected AMD payload')
+            checked = checked.replace(blob, b'\0', 1)
+        scan = checked.lower()
     for pattern in (c_drive_pattern(data), rb'[a-z]:[\\/][a-z0-9_.][a-z0-9_.\\/~ ()-]',
                     rb'[a-z]\0:\0[\\/]\0(?!/\0)'):
-        if re.search(pattern, lower):
+        if re.search(pattern, scan):
             raise ValueError(f'{name}: absolute drive path (ASCII or UTF-16)')
     for word in [str(ROOT), str(Path.home()), *private_words()]:
         for encoding in ('utf-8', 'utf-16-le'):
@@ -82,8 +100,8 @@ def renderer_bytes(path):
         raise ValueError('expected the 32-bit renderer DLL')
     pe = struct.unpack_from('<I', data, 60)[0]
     if (data[pe:pe+6] != b'PE\0\0\x4c\x01' or b'Direct3DCreate9\0' not in data
-            or b'DxvkAntiLagInput\0' not in data):
-        raise ValueError('expected the patched x86 DXVK d3d9.dll')
+            or b'DxvkAntiLagInput\0' not in data or b'upscale64: GPU medians us n=' not in data):
+        raise ValueError('expected x86 DXVK d3d9.dll built with the current 0013 bridge')
     return data
 
 
@@ -180,16 +198,20 @@ def package(work, out, renderer, licences):
     manual = {'dinput8.dll': proxy.read_bytes(), 'unbound.ini': (ROOT/'unbound.ini').read_bytes(),
               'unbound/d3d9.dll': renderer, 'city.exe': city.read_bytes(), 'README.txt': README, **licences}
     installer = setup.read_bytes()
-    inspect(setup.name, installer)
+    # Check notices before reading any external build inputs.
     if licence_text(licences) not in installer:
         raise ValueError('installer credits or licence texts are missing or out of date')
+    libraries = fsr4_libraries()
+    inspect(setup.name, installer, libraries)
+    graphics = {**libraries, 'upscale64.exe': release_helper(work/'_obj/upscale64.exe')}
+    manual.update({'unbound/' + name: data for name, data in graphics.items()})
     checked = licence_files()
     manual['unbound/OpenAL32.dll'] = sound_payload(checked)
     manual['unbound/sound.conf'] = (ROOT / 'installer/sound.conf').read_bytes()
     if checked != licences:
         raise ValueError('OpenAL licence texts are missing or out of date')
     for name in ('dinput8.dll', 'unbound.ini', 'unbound/d3d9.dll', 'city.exe',
-                 'unbound/OpenAL32.dll', 'unbound/sound.conf'):
+                 'unbound/OpenAL32.dll', 'unbound/sound.conf', *('unbound/' + x for x in graphics)):
         if manual[name] not in installer:
             raise ValueError(f'installer payload differs for {name}')
     pdbs = dict(symbols(file) for file in (proxy, city, setup))
@@ -219,6 +241,7 @@ def main():
         raise ValueError('output already exists. Choose a new folder with --output')
     renderer = renderer_bytes(args.renderer)
     licences = licence_files()
+    fsr4_libraries()
     sound_payload(licences)
     env = os.environ.copy()
     if args.game_exe:

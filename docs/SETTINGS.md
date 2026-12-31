@@ -8,7 +8,7 @@ To start with a [preset](PRESETS.md), choose **Presets and frame rate → Preset
 - **Save Settings** saves all groups once the game accepts your profile. If you confirm a PhysX change that closes the game, Unbound saves before exit. Choose **Cancel** and confirm to discard unsaved changes.
 - **Defaults** asks for confirmation, then resets the available UNBOUND rows across all groups. Save to keep the changes. Use Video's own Defaults to reset the game's video settings.
 
-The tables follow all 113 settings in menu order. Each key shows its file section in brackets. Values in parentheses are what you type in the file when the label differs. The costs below come from tests or estimates at 2560×1440 on one Ryzen 9 7950X3D and Radeon RX 7900 XTX. See [graphics tests](GRAPHICS.md), [preset tests](PRESETS.md), [input delay](dev/INPUT_DELAY.md) and [speedruns](SPEEDRUN.md) for the conditions.
+The tables follow all 119 settings in menu order. Each key shows its file section in brackets. Values in parentheses are what you type in the file when the label differs. The costs below come from tests or estimates at 2560×1440 on one Ryzen 9 7950X3D and Radeon RX 7900 XTX. See [graphics tests](GRAPHICS.md), [preset tests](PRESETS.md), [input delay](dev/INPUT_DELAY.md) and [speedruns](SPEEDRUN.md) for the conditions.
 
 ## Presets and frame rate
 
@@ -27,10 +27,10 @@ The tables follow all 113 settings in menu order. Each key shows its file sectio
 
 | Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
 |---|---|---|---|---|---|
-| Smoothing method | `[Graphics] EdgeSmoothing` | SMAA (`1`) | Off (`0`), SMAA (`1`), [FSR 3.1](FSR.md) (`3`) when available | Restart | FSR replaces MSAA and uses Scene size. Text and menus stay at display resolution. |
+| Smoothing method | `[Graphics] EdgeSmoothing` | SMAA (`1`) | Off (`0`), SMAA (`1`), [FSR 3.1 and FSR 4](FSR.md) (`3` and `4`) on supported Vulkan cards | Restart | FSR replaces MSAA and uses Scene size. FSR 4 appears after the helper checks your card. See the [flyby results](FSR.md#escape-flyby-at-67-scene-size). |
 | High precision | `[Graphics] HighPrecision` | On (`1`) | Off (`0`), On (`1`) | Restart | Reduce colour bands in skies and on walls with finer colour steps and no extra drawing pass. |
 | Dithering | `[Graphics] Dither` | On (`1`) | Off (`0`), On (`1`) | Restart | Add fine noise to hide colour bands without an extra drawing pass. |
-| HDR | `[Graphics] HDR` | Auto (`auto`) | Auto (`auto`), Off (`off`) | Restart | Use HDR with Vulkan when Windows HDR is on (under 0.04 ms estimated for the shared colour processing). |
+| HDR | `[Graphics] HDR` | Auto (`auto`) | Auto (`auto`), Off (`off`), Auto + true black (`auto-black`), Off + true black (`off-black`) | Restart | Auto follows Windows HDR with Vulkan. Off keeps SDR. True black removes the faint glow in black areas in either mode. |
 | Paper white | `[Graphics] PaperWhite` | Auto (`0`) | Auto (`0`), 80 nits (`80`), 120 nits (`120`), 160 nits (`160`), 200 nits (`200`), 240 nits (`240`), 300 nits (`300`), 400 nits (`400`) | Restart | Set the brightness of white text and menus in HDR or let Windows choose. |
 | Peak brightness | `[Graphics] Peak` | Auto (`0`) | Auto (`0`), 400 nits (`400`), 600 nits (`600`), 800 nits (`800`), 1000 nits (`1000`), 1200 nits (`1200`), 1600 nits (`1600`), 2000 nits (`2000`) | Restart | Set the brightest HDR highlights or use the peak brightness your screen reports. |
 | Fine shadows | `[Graphics] ShadowQuality` | On (`1`) | Off (`0`), On (`1`) | Restart | Soften shadow edges with larger shadow maps at a cost of 48 MB of graphics memory and an estimated 0.04 to 0.09 ms per frame. |
@@ -50,7 +50,7 @@ The tables follow all 113 settings in menu order. Each key shows its file sectio
 | Shade strength | `[Graphics] AmbientOcclusionStrength` | 35% (`0.35`) | 0% (`0`) to 100% (`1.0`) in steps of 5% (`0.05`) | Restart | Choose how dark corners look when Corner shading is on. |
 | Contact shadows | `[Graphics] ContactShadows` | On (`1`) | Off (`0`), On (`1`) | Restart | Add short sun shadows where objects meet as part of Corner shading. |
 | Reflections | `[Graphics] Reflections` | Sharp (`1`) | Original (`0`), Sharp (`1`), Full (`2`) | Live | Increase the resolution of live mirrors and screens (Full added 0.246 ms of GPU time at the Factory monitor). |
-| Window glass | `[Graphics] GlassReflections` | Sharp (`1`) | Original (`0`), Sharp (`1`), Mirror (`2`), All buildings (`3`) | Live | Choose a still image or live reflections, with All buildings using 514 to 848 MiB of graphics memory and about 4.4 GB of compressed map files. |
+| Window glass | `[Graphics] GlassReflections` | Sharp (`1`) | Original (`0`), Sharp (`1`), Mirror (`2`), All buildings (`3`) | Live | Choose a still image or live reflections, with All buildings using 330 to 900 MiB of graphics memory and about 4.5 GB of compressed map files. |
 | Floor reflections | `[Graphics] FloorReflections` | Off (`0`) | Off (`0`), On (`1`) | Live | Reflect objects you can see on polished floors at a cost of 3% to 5% in frame rate where those floors are visible. |
 
 ## Camera
@@ -100,7 +100,13 @@ The tables follow all 113 settings in menu order. Each key shows its file sectio
 | Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
 |---|---|---|---|---|---|
 | [Controller feel](CONTROLLER.md) | `[Input] ControllerFeel` | Full (`2`) | Full (`2`), Rumble only (`1`), Off (`0`) | Live | Full adds movement, impacts and trigger effects. Rumble only keeps game vibration. Off keeps direct controls. |
-| Touchpad | `[Input] Touchpad` | On (`1`) | Off (`0`), On (`1`) | Live | Hold the left half for the last checkpoint. Press the right half for Reaction Time. |
+| Touchpad | `[Input] Touchpad` | On (`1`) | Off (`0`), On (`1`) | Live | Click and hold the left half for the last checkpoint. Click the right half for Reaction Time. Swipes have their own setting. |
+| Touchpad look | `[Input] TouchLook` | 100% (`100`) | Off (`0`), 50%, 75%, 100%, 125%, 150%, 200% | Live | Swipe to turn. At 100% a full width turns 180 degrees. The file accepts 0 to 400. |
+| Gyro look | `[Input] GyroLook` | Off (`0`) | Off, 1x, 1.5x, 2x, 3x, 4x, 5x | Live | Turn the pad to look around. At 1x the angles match. The file accepts 0 to 10. |
+| L4 | `[Input] ButtonL4` | X (`x`) | Off or a button | Live | Left paddle. Defaults to Reaction Time. |
+| R4 | `[Input] ButtonR4` | Y (`y`) | Off or a button | Live | Right paddle. Defaults to the weapon button. |
+| L5 | `[Input] ButtonL5` | B (`b`) | Off or a button | Live | Left Fn on DualSense Edge. Defaults to looking at the objective. |
+| R5 | `[Input] ButtonR5` | A (`a`) | Off or a button | Live | Right Fn on DualSense Edge. Defaults to Use. |
 | Radio on controller | `[Input] ControllerSpeaker` | Both (`1`) | Off (`0`), Both (`1`), Controller only (`2`) | Live | Play radio voices on a DualSense, by cable or Bluetooth. Both keeps them in the main sound too. Controller only mutes a line in the main sound only while the pad really plays it; without the pad it is heard as usual. Shown when a DualSense and 3D sound are active. Older files with `1` mean Both. |
 | Radio volume | `[Input] ControllerVolume` | 100% (`100`) | 25%, 50%, 75%, 100%, 125%, 150%, 200% | Live | How loud radio voices are on the DualSense. A limiter keeps every setting free of clipping; headphones in the pad stay at half of full scale or less. Other values from 0 to 200 work in the file; 0 acts like Off. Inactive while Radio on controller is Off. |
 | Stick dead zone | `[Input] StickDeadZone` | Original (`-1`) | Original (`-1`), 0% to 40% by 5% | Live | Ignore small movements around the centre of both sticks. [Stick settings](STICKS.md) leave analog keyboards alone. |
@@ -108,7 +114,11 @@ The tables follow all 113 settings in menu order. Each key shows its file sectio
 | Look speed | `[Input] LookSpeed` | 100% (`100`) | 25%, 40%, 50%, 60%, 75%, 85%, 100% | Live | Set how fast the right stick turns the camera. |
 | Invert right stick | `[Input] InvertStick` | Off (`0`) | Off (`0`), On (`1`) | Live | Reverse up and down on the right stick. Mouse movement stays the same. |
 
+The [extra button rows](CONTROLLER.md#extra-buttons) appear when the active pad has them. Choose `0`, `a`, `b`, `x`, `y`, `lb`, `rb`, `lt`, `rt`, `back`, `start`, `l3`, `r3`, `up`, `down`, `left` or `right`. A separate Share button uses `[Input] ButtonShare` in the file only (default `0`, restart). `[Input] GameSir=1`, also in the file only (default `0`, restart), reads gyro and extra buttons of a [GameSir G7 Pro](CONTROLLER.md#gamesir-g7-pro). Swipes, gyro and extra buttons have yet to be tested on a real pad.
+
 ## Interface
+
+The offline main menu also offers [Custom map](OTHER_MODS.md#custom-maps) when the game finds a community map.
 
 | Setting | Key in `unbound.ini` | Default | Menu choices | Applies | What it does |
 |---|---|---|---|---|---|
@@ -150,7 +160,7 @@ The tables follow all 113 settings in menu order. Each key shows its file sectio
 | Game engine | `[Rate] EngineRate` | Every frame (`0`) | Every frame (`0`), Original (62 Hz) (`62`) | Live | Use one game step per frame or the original 62 steps per second, which can delay movement by up to 16.13 ms while free look still updates every frame. |
 | Exact chapter clock | `[Rate] ExactClock` | On (`1`) | Off (`0`), On (`1`) | Live | Correct rounding in chapter race time and distance. This can change results. Original 62 keeps the game’s clock. |
 | Trick timing | `[Rate] StockWindows` | On (`1`) | Off (`0`), On (`1`) | Restart | Keep the original timing windows for wall boosts, rolls after a light trigger brush and other tricks at high frame rates in Every frame mode. |
-| Splits | `[Splits] Panel` | Off (`0`) | Off (`0`), On (`1`) | Live | Show checkpoint times against your best for trials, chapters and full runs. [How it counts](SPLITS.md). |
+| Splits | `[Splits] Panel` | Off (`0`) | Off (`0`), On (`1`) | Live | Show or hide checkpoint times during a trial or chapter. [How it counts](SPLITS.md). |
 | LiveSplit | `[Splits] LiveSplit` | Off (`0`) | Off (`0`), On (`1`) | Live | Send starts, splits and game time without loading to [LiveSplit](SPLITS.md) on this PC. |
 | Trial countdown | `[Startup] Countdown` | 4 seconds (`3`) | 2 seconds (`1`), 3 seconds (`2`), 4 seconds (`3`) | Live | Apply to the next offline trial start or restart. [The game adds one second](COUNTDOWN.md). Original 62 keeps four seconds. |
 | Open all races | `[Startup] UnlockTrials` | Off (`0`) | Off (`0`), On (`1`) | Restart | Choose any [offline course](UNLOCK_TRIALS.md) without changing profile unlocks. Locked labels may still appear. |
@@ -181,7 +191,7 @@ The tables follow all 113 settings in menu order. Each key shows its file sectio
 | Fast math | `[FastTick] MatrixMath` | On (`1`) | Off (`0`), On (`1`) | Restart | Speed up matrix calculations with small possible rounding differences. |
 | Fast scripts | `[FastTick] ScriptVM` | On (`1`) | Off (`0`), On (`1`) | Restart | Reduce the work needed to run each game script. |
 | Fast visibility | `[Render] FastVisibility` | On (`1`) | Off (`0`), On (`1`) | Restart | Check which objects are in view in batches. |
-| Reuse visibility | `[Render] NeverWaitForVisibility` | On (`1`) | Off (`0`), On (`1`) | Restart | Reuse the last visibility result for a frame if the graphics card is late. |
+| Reuse visibility | `[Render] NeverWaitForVisibility` | On (`1`) | Off (`0`), On (`1`) | Restart | Reuse the last visibility result for one frame. If the next answer is also late, draw the object. |
 | Light captures | `[Render] FastSmallPictures` | On (`1`) | Off (`0`), On (`1`) | Restart | Skip objects outside the small views used for character lighting. |
 | Texture updates | `[FastTick] TextureStreamingRate` | On (`1`) | Off (`0`), On (`1`) | Restart | Check which textures to load 62 times a second during play and every frame while loading. |
 | Hidden poses | `[FastTick] OffscreenSkelRate` | On (`1`) | Off (`0`), On (`1`) | Restart | Update characters outside your view 62 times a second. |
@@ -292,6 +302,7 @@ These keys are optional. Restart after editing them unless the table says otherw
 | `Keys` | `RestartLevel` | `0` | key or `0` | Hold for 0.4 seconds to restart the chapter. |
 | `Keys` | `RestartTrial` | `0` | key or `0` | Hold for 0.4 seconds to restart the time trial or speedrun. |
 | `Keys` | `HideHUD` | `0` | key or `0` | Toggle the gameplay HUD until death or a level change. The practice panel stays visible. |
+| `Keys` | `Console` | `0` | key or `0` | Open the [developer console](QUICK_KEYS.md#developer-console) in offline story play. |
 | `Keys` | `Mouse5` | `0` | key or `0` | Map the second thumb button to an existing game key. |
 | `Keys` | `TiltLeft` | `0` | key or `0` | Tap a bound game key when tilting the wheel left. |
 | `Keys` | `TiltRight` | `0` | key or `0` | Tap a bound game key when tilting the wheel right. |

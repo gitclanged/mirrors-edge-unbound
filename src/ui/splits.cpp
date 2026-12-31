@@ -2,6 +2,7 @@
 // history, files and rasterisation. Only the render thread touches D3D.
 #include "../core/script.h"
 #include "../core/version.h"
+#include "../input/shortcuts.h"
 #include "../render/device_method.h"
 #include "splits_file.h"
 #include "splits_panel.h"
@@ -23,7 +24,7 @@ constexpr Chapter chapters[] = {
     {"factory_p","Start_point","Pirandello Kruger"}, {"boat_p","Start","The Boat"},
     {"convoy_p","Kates_convoy","Kate"}, {"scraper_p","Scraper_Start","The Shard"}
 };
-enum class Kind { Start, Time, Checkpoint, Death, Loading, Resume, Finish, Leave, Options };
+enum class Kind { Start, Time, Checkpoint, Death, Loading, Resume, Finish, Leave, Discard, Options };
 struct Event {
     Kind kind{};
     int64_t now{}, game = -1;
@@ -31,6 +32,7 @@ struct Event {
     int chapter = -1;
     bool fixed{}, race{}, send{}, panel{};
     char settings[128]{};
+    unsigned revision{};
 };
 
 int64_t NowUs() { return int64_t(ub::Now()*1000000.0); }
@@ -121,7 +123,11 @@ struct Session {
     LiveSplitClient pipe;
     int chapter = -1;
     bool sending{}, show{};
+    unsigned revision{};
     SplitsView finished{};
+
+    // A cold join replays the start before it applies the new switches.
+    Session() { pipe.SetEnabled(false); }
 
     void Leave(bool continuing = false) {
         if (sending && local.timer && local.timer->IsRunning()) pipe.Reset();
@@ -173,12 +179,20 @@ struct Session {
     void Handle(const Event& e) {
         if (e.kind == Kind::Options) {
             show = e.panel;
+            revision = e.revision;
             if (!e.send && sending) { pipe.Reset(); sending = false; }
             if (pipe.IsEnabled() != e.send) pipe.SetEnabled(e.send);
-            if (!show && !e.send) Leave();
-            return;
+            if (!e.now) return;
         }
         if (e.kind == Kind::Leave) return Leave();
+        if (e.kind == Kind::Discard) {
+            // A normal Leave keeps partial times as best segment candidates.
+            if (sending) pipe.Reset();
+            sending = false;
+            local.timer.reset();
+            whole.timer.reset();
+            return;
+        }
         if (e.kind == Kind::Start) Start(e);
         if (!local.timer || !local.timer->IsRunning()) return;
         Tracker& t = *local.timer;
@@ -237,6 +251,8 @@ struct Layout {
 };
 struct Bitmap {
     std::atomic<Layout> request{};
+    std::atomic<unsigned> requestedRevision{};
+    unsigned revision{};
     std::atomic<const panel::game::Book*> book{};
     std::atomic<bool> pending{}, visible{};
     Layout layout{};
@@ -258,6 +274,10 @@ struct Bitmap {
             sheet.Invalidate();
             layout = wanted;
         }
+        if (revision != session.revision) {
+            revision = session.revision;
+            sheet.Invalidate();
+        }
         if (sheet.Compose(session.View(),NowUs(),pixels.data(),pitch,&dirty,&delta) != RedrawResult::None)
             pending.store(true);
         return true;
@@ -272,11 +292,14 @@ struct Worker {
     Event queue[capacity]{};
     std::atomic<unsigned> read{}, write{};
     std::atomic<bool> stop{}, overflow{};
-    void Push(const Event& e) {
+    // Publish the whole prefix together. The worker must never paint a
+    // partially replayed run or send old gates to a newly enabled pipe.
+    void Push(const Event& e, const Event* prefix = nullptr, unsigned count = 0) {
         unsigned w = write.load(std::memory_order_relaxed);
         unsigned used = w - read.load(std::memory_order_acquire);
         if (e.kind == Kind::Time && used >= capacity/2) return;
-        if (used == capacity) { overflow.store(true); return; }
+        if (used + count >= capacity) { overflow.store(true); return; }
+        for (unsigned i = 0; i < count; ++i) queue[w++%capacity] = prefix[i];
         queue[w%capacity] = e;
         write.store(w+1,std::memory_order_release);
         SetEvent(wake);
@@ -338,6 +361,7 @@ struct Overlay {
     IDirect3DSurface9 *source{}, *cached{};
     D3DSURFACE_DESC desc{};
     Layout layout{};
+    unsigned revision{};
     int width{}, height{};
     bool ready{}, failed{};
     void Release() {
@@ -383,15 +407,18 @@ struct Overlay {
             SetEvent(worker.wake);
         }
         if (!source) return;
+        // A bitmap can still be awaiting upload when the panel is hidden.
+        if (revision != b.requestedRevision.load()) ready = false;
         if (b.pending.load()) {
-            if (b.layout == layout) {
+            if (b.layout == layout && b.revision == b.requestedRevision.load()) {
+                revision = b.revision;
                 ready = Upload(b,ready ? b.dirty : RECT{0,0,width,height}) && Upload(b,b.delta);
                 if (!ready && !failed) ub::Log("Splits: upload failed");
                 failed = !ready;
             }
             b.pending.store(false);
         }
-        if (!ready) return;
+        if (!ready || revision != b.requestedRevision.load()) return;
         // The trial progress bar is on the left, the clock and counter above.
         int right = int(q.Width)-width/16, top = int(q.Height)*3/10;
         RECT dest{right-width,top,right,top+height};
@@ -496,6 +523,41 @@ bool Checkpoint(void* manager, char (&name)[96]) {
 }
 Worker* worker;
 bool enabled, panelOn, pipeOn;
+// Observe genuine starts even with both switches off. Keep only this
+// attempt in memory, without starting a worker or touching Documents.
+struct Capture {
+    Event prefix[Worker::capacity/2]{};
+    unsigned count{};
+    Worker* active{};
+
+    void Leave() {
+        if (active) active->Push({Kind::Leave});
+        active = nullptr;
+        count = 0;
+    }
+    void Record(const Event& e) {
+        if (e.kind == Kind::Start) {
+            count = 0;
+            if (worker && (panelOn || pipeOn)) active = worker;
+            else Leave();
+        }
+        if (e.kind == Kind::Finish && !panelOn && !pipeOn) return Leave();
+        if (active) return active->Push(e);
+        if (!count && e.kind != Kind::Start) return;
+        if (e.kind == Kind::Death || e.kind == Kind::Time) return;
+        // Losing a load boundary would invent a time. Wait for a new start.
+        if (count == std::size(prefix)) { count = 0; return; }
+        prefix[count++] = e;
+    }
+    void Options(Worker& w, Event e) {
+        if (e.panel) ++w.bitmap.requestedRevision;
+        e.revision = w.bitmap.requestedRevision.load();
+        if (!count || (!e.panel && !e.send)) return w.Push(e);
+        active = &w;
+        w.Push(e,prefix,count);
+        count = 0;
+    }
+} capture;
 struct Source {
     void* game{};
     int chapter = -1;
@@ -516,8 +578,10 @@ struct Source {
         return Is(data,fields.store) ? Seconds(At<float>(data,fields.clock)) : -1;
     }
     void Leave() {
-        worker->Push({Kind::Leave});
+        capture.Leave();
+        auto current = game;
         *this = {};
+        game = current; // don't restart the same chapter after a mode change
     }
     void Send(Kind kind, const char* label = "") {
         if (!running) return;
@@ -525,7 +589,7 @@ struct Source {
         Event e{kind,NowUs(),Elapsed(kind == Kind::Finish)};
         if ((trial || race) && e.game < 0) return Leave();
         CopyTruncated(e.text,sizeof e.text,label);
-        worker->Push(e);
+        capture.Record(e);
         if (kind == Kind::Finish) { running = false; finished = true; }
 #ifndef UB_RELEASE
         if (kind == Kind::Loading || kind == Kind::Resume || kind == Kind::Death)
@@ -546,7 +610,7 @@ struct Source {
         tick = e.now;
         running = true;
         pending = finished = loading = false;
-        worker->Push(e);
+        capture.Record(e);
     }
     void World(void* current) {
         bool completed = finished;
@@ -560,7 +624,7 @@ struct Source {
             for (int i = 0; i < int(std::size(chapters)); ++i)
                 if (!_stricmp(map,chapters[i].map)) { chapter = i; pending = true; break; }
         }
-        if (!completed || !pending) worker->Push({Kind::Leave});
+        if (!completed || !pending) capture.Leave();
     }
     void Post() {
         void* current = CurrentGame();
@@ -574,18 +638,15 @@ struct Source {
                 _stricmp(start,chapters[chapter].start)) {
                 // Starting from a later save must never beat a complete route.
                 pending = false;
-                worker->Push({Kind::Leave});
-                ub::Log("Splits: waiting for chapter start (loaded %s)",start);
+                capture.Leave();
+                if (panelOn || pipeOn) ub::Log("Splits: waiting for chapter start (loaded %s)",start);
                 return;
             }
             Start();
         }
         if (!running) return;
-        if (fixed != fields.Fixed()) {
-            Leave();
-            game = current; // wait for the next genuine start
-            return;
-        }
+        if (fixed != fields.Fixed()) return Leave();
+        if (!capture.active || (!panelOn && !pipeOn)) return;
         auto now = NowUs();
         if (now-tick >= kTimerRedrawIntervalUs) {
             tick = now;
@@ -684,8 +745,6 @@ UB_MODULE(splits, "Splits", Early, Ready, nullptr, nullptr);
 void Apply() {
     const bool want = panelOn || pipeOn;
     if (want && !worker) {
-        static const bool installed = Install();
-        if (!installed) return ub::Log("SKIP Splits: incompatible fields or hooks");
         try {
             auto w = std::make_unique<Worker>();
             if (!w->Begin()) return ub::Log("SKIP Splits: worker unavailable");
@@ -694,20 +753,32 @@ void Apply() {
     }
     if (!worker) return;
     if (panelOn) panel::game::Enable();
-    if (want && !enabled) {
-        source = {};
-        source.game = CurrentGame(); // live enable waits for a new run
-    }
     Event e{Kind::Options};
     e.panel = panelOn;
     e.send = pipeOn;
-    worker->Push(e);
-    enabled = want;
+    if (want && source.running) {
+        if (source.game != CurrentGame() || source.fixed != fields.Fixed()) source.Leave();
+        else {
+            e.now = NowUs();
+            e.game = source.Elapsed();
+            if ((source.trial || source.race) && e.game < 0) source.Leave();
+        }
+    }
+    capture.Options(*worker,e);
     display.store(panelOn ? worker : nullptr);
-    splits_module.postTick = want ? Post : nullptr;
 }
 void Ready() {
+    ub::consoleOpened = [](void* game) {
+        if (!enabled || game != source.game || source.race || source.trial ||
+            !(source.pending || source.running)) return;
+        worker->Push({Kind::Discard});
+        source = {};
+        source.game = game; // wait for the next real chapter start
+    };
     fields.original62 = (bool(*)())ub::Want("Original62");
+    if (!Install()) return ub::Log("SKIP Splits: incompatible fields or hooks");
+    enabled = true;
+    splits_module.postTick = Post;
     panelOn = ub::CfgBool("Splits","Panel",false);
     pipeOn = ub::CfgBool("Splits","LiveSplit",false);
     ub::RegisterMenuSetting("Splits","Panel",[](const char* v){ panelOn = *v == '1'; Apply(); });

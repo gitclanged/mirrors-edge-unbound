@@ -1,6 +1,6 @@
 # UNBOUND in Options
 
-Open **Options → UNBOUND** from the main menu or while paused. Move left or right on **Group** to switch groups. Use the arrows, keyboard or controller to change a value. The last group stays selected until you quit the game. Missing parts and unavailable controls disappear, along with any empty groups. With all parts installed there are 113 settings across 13 groups. The added text is in English.
+Open **Options → UNBOUND** from the main menu or while paused. Move left or right on **Group** to switch groups. Use the arrows, keyboard or controller to change a value. The last group stays selected until you quit the game. Missing parts and unavailable controls disappear, along with any empty groups. With all parts installed there are up to 119 settings across 13 groups. The added text is in English.
 
 | Group | What to look for |
 | --- | --- |
@@ -10,7 +10,7 @@ Open **Options → UNBOUND** from the main menu or while paused. Move left or ri
 | Camera | Field of view, cutscenes, screen shape, motion blur, depth of field, bloom, speed lines, camera motion, arms and animation |
 | Glass and debris | How long pieces stay, count, fade, glass filtering and shine, effects physics and smoothing |
 | Input | Button prompts including PlayStation, raw mouse, smoothing, even mouse speed, mouse speed, late input, analog keyboards |
-| Controller | Controller feel, touchpad, radio on controller, radio volume, stick settings |
+| Controller | Controller feel, touchpad clicks, touchpad look, gyro look, L4, R4, L5, R5, radio on controller, radio volume, stick settings |
 | Interface | HUD scale, Sharp HUD, subtitle size and box, centre dot, frame counter and its details, intro videos, save backups, race connection |
 | Sound | 3D sound |
 | Practice | Practice tools, speedometer, pressed keys, move timing |
@@ -26,6 +26,7 @@ Open **Options → UNBOUND** from the main menu or while paused. Move left or ri
 * **Defaults** asks for confirmation and stages the defaults for all available UNBOUND rows, including the groups out of view. It discards pending preset changes to the game's controls and leaves the saved game settings alone. Video's own Defaults still uses the game's detected values.
 * **Cancel** and Back use the game's discard question. Discarding or leaving the scene without saving restores the live values. A change of PhysX can prompt the game to restart.
 * Each opening reads the file again. Values outside the offered list show as **Custom** and survive unrelated edits. This includes hand-written frame limits, USB vendor lists and counter titles. The frame limit list also offers the monitor refresh rate. `ButtonPrompts=stock` displays **Game default**. A setting supplied through an environment variable is locked.
+* **Controller** checks `XInput.HasExtras` when the page opens. Only a supported active pad gets the four [extra button rows](../CONTROLLER.md#extra-buttons). Share stays in the file. The new controls have yet to be tried in the game or on a real pad.
 * **Fill the screen** appears when the camera module makes it available for the display shape or the setting is already on. **Renderer** requires the Vulkan DLL. **Window glass** offers **All buildings** with a compatible renderer and the city module. Its description shows preparation progress and errors. Preview can prepare the current level, saving permits all maps, and leaving this choice stops preparation. Until the city is ready you see Mirror.
 
 **Camera → Photo mode** assigns a shortcut in offline story play. Existing bindings, practice keys and quick keys have priority. The [photo guide](../PHOTO.md) lists the controls and output folder.
@@ -47,7 +48,7 @@ For a setting in an existing module, add one line to `settings[]` in [menu.cpp](
 The fields are scope, INI section, key, caption, default string, choices, description, mode, group and registered module name. Use the exact default spelling in the choice list. Keep the section, key and module as literals so the offline checks can read them.
 
 * Use `Unbound` for an ordinary setting. `Video` marks settings linked to both preset selectors. All rows appear on UNBOUND only. A new preset link also needs both targets in `values[]` and a decision about upgrading old presets in [preset_upgrade.h](../../src/ui/preset_upgrade.h).
-* The groups in order are `Performance`, `Graphics`, `World`, `Camera`, `Glass`, `Input`, `Controller`, `Interface`, `Audio`, `Practice`, `Speedrun`, `System` and `Engine`. Keep captions short. The largest group currently uses 14 controls including Group and Preset where applicable. Check the 720p layout when making it larger.
+* The groups in order are `Performance`, `Graphics`, `World`, `Camera`, `Glass`, `Input`, `Controller`, `Interface`, `Audio`, `Practice`, `Speedrun`, `System` and `Engine`. Keep captions short. The largest group currently uses 15 controls including Group. Check the 720p layout when making it larger.
 * Use `toggle`, an existing `Choice` array or a new array of INI strings and wide display labels. For stepped arrows, `lightStrength.items` spans 0–200% in steps of 10% and stores a multiplier. `softness.items` spans 0–3 in steps of 0.25. To define a different scale use `constexpr Range<end, step, format, start> name`. The default format stores a decimal in hundredths. `Format::Percent` stores whole percentages and `Format::Multiplier` always keeps two decimal places.
 * Use `Restart` for a value the module reads at startup. Use `Live` for a reversible change. In the owning module's engine-ready callback register `ub::RegisterMenuSetting("Section", "Key", Apply)`. The game thread calls `void Apply(const char* value)` with the new value and again with the old value on discard. Do not retain the pointer or write the file in the callback. A missing listener hides a live row.
 * `Monitor` adds a refresh-rate choice to a live setting. `Prompts` handles the legacy input default. For other device-dependent choices see `Edit::Begin` and `CityAvailable`. Check support once per opening and keep the fallback in sync with the module. `Present` filters whole rows by installed module, configuration and prerequisites.

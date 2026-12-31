@@ -2,11 +2,34 @@
 
 Connect a DualSense or DualSense Edge by USB or Bluetooth and use a stick or button. Unbound reads every visible DualSense directly, up to 16, beside the four Xbox controllers Windows allows. Use as many as you like: the one you touched last plays, and the prompts, vibration, lights, touchpad and radio voices follow it when **Button prompts** follows the last device. A pad connected by cable and Bluetooth at once counts as one. PlayStation prompts draw the DualSense Create sign for Back and Options for Start. Create skips a cutscene. While a chapter movie plays, Create, Options, Cross or Circle skip it once the next chapter is loaded. The existing [stick settings](STICKS.md) apply. No additional controller software is required.
 
-**Press and hold the left half of the touchpad for half a second** to return to the last checkpoint in story mode. Press the right half for reaction time. Swiping does nothing. These actions use Quick Keys and the game's usual permissions. Releasing, changing fingers or crossing the middle cancels a hold. You can turn these gestures off under **Options → UNBOUND → Controller → Touchpad** (`[Input] Touchpad=0`).
+## Looking around
+
+Choose **Options → UNBOUND → Controller**. The right stick still works with both options.
+
+* **Touchpad look** starts at 100%. Swipe one finger to turn. A pad width of travel turns you 180 degrees at the normal view. The first 16 units of a swipe are ignored so that resting a finger does nothing. Vertical movement follows the game's inversion settings. Set `[Input] TouchLook` from 0 to 400 percent.
+* **Gyro look** starts off. Try 1x to turn as far as you turn the pad. Raise its front edge to look up, even with inversion on. If the camera drifts, lay the pad down for ten seconds. Set `[Input] GyroLook` from 0 to 10.
+
+Zero turns either option off. Zoom and heavy weapons still slow the camera.
+
+**Touchpad** controls clicks separately. Click and hold the left half for half a second to return to the last checkpoint in story mode. Click the right half for Reaction Time. These actions use Quick Keys and the game's usual permissions. Releasing, changing fingers or crossing the middle cancels a hold. Swipes stop during a click and for 60 ms after release. Set `[Input] Touchpad=0` to disable both click actions.
+
+## Extra buttons
+
+Use the DualSense Edge before opening the page to see four more rows. By default **L4** (left paddle) presses X for Reaction Time, **R4** (right paddle) presses Y for a weapon, **L5** (left Fn) presses B to look at the objective and **R5** (right Fn) presses A to use an object. These are Xbox button names. Changing a game binding also changes what its extra button does.
+
+In `[Input]` set `ButtonL4`, `ButtonR4`, `ButtonL5` and `ButtonR5` to `0` (off), `a`, `b`, `x`, `y`, `lb`, `rb`, `lt`, `rt`, `back`, `start`, `l3`, `r3`, `up`, `down`, `left` or `right`. A trigger gets a full pull. `ButtonShare` takes the same values in the file and defaults to `0`. It needs a separate Share button. DualSense Create keeps its usual Back action.
+
+## GameSir G7 Pro
+
+**Experimental and off by default. Nobody has tried it on a real pad yet.** Without it the G7 Pro works as an ordinary Xbox controller, and its four back buttons do what GameSir's own settings on the pad say.
+
+Close the game and GameSir Nexus, set `[Input] GameSir=1` in `unbound.ini` and start the game. **L4**, **R4**, **L5**, **R5**, **Share** and **Gyro look** then work as described above. The pad has no touchpad.
+
+In its normal mode this pad sends neither its gyro nor its extra buttons. Unbound therefore switches it once to its Xbox One mode when you play. The pad disconnects for a moment. **Unplug the cable or receiver and plug it in again to undo this.** Nothing is saved on the pad. See [how it works](dev/GAMESIR.md).
 
 ## What you should feel
 
-* **Full** adds soft footsteps, impacts scaled by fall height, rolls, slides, ledge grabs, climbing, zip lines and hits. Wall runs favour the side of the wall. The right trigger clicks and kicks when firing a gun. Movement and empty hands leave the triggers free. The light bar is red and dims as health falls.
+* **Full** adds soft footsteps, impacts scaled by fall height, rolls, slides, ledge grabs, climbing, zip lines and hits. Wall runs favour the side of the wall. With a gun in hand the right trigger resists, and the gun fires where it clicks, about half way down. The sniper rifle resists with full force from the start of the pull and clicks a little deeper, with a longer and stronger kick. On a DualSense Edge, whose trigger stops can shorten the pull, guns still fire at a light touch. Movement and empty hands leave the triggers free. The light bar is red and dims as health falls.
 * **Rumble only** keeps the game's vibration. **Off** keeps the controls and touchpad working.
 * By cable, Full looks for the four-channel playback endpoint in the same Windows device container as the HID pad. Shared-mode audio carries the vibration on channels 3 and 4. If that fails, the pad uses rumble instead. Nothing changes the default playback device.
 * Bluetooth carries the same vibration waves and the speaker in [HID reports](dev/WIRELESS_PAD.md), because Windows shows no sound device there. If the pad refuses them, it uses rumble instead.
@@ -32,9 +55,11 @@ The sound module identifies non-looping waves whose `AudioComponent.SoundCue` (`
 
 ## Verification
 
+**Touchpad look and Gyro look** were measured in the game with a simulated wireless DualSense at 62 and 500 FPS and in both engine modes: swipes within 0.1 degree, gyro turns within half a degree of the target ([numbers](dev/PAD_LOOK_TESTS.md)). Nobody has felt them on a real pad yet. The extra buttons of the DualSense Edge and the GameSir G7 Pro have only passed offline tests.
+
 The offline tests use invented HID reports and synthetic audio. They cover touch timing from 30 through 2000 FPS, stream loss, busy writes, delayed feature reads, USB channel order and a delayed XInput mirror.
 
-In a test build only, set `[Harness] ControllerProbe` to `1` for synthetic XInput, `2` for USB or `3` for Bluetooth. After the level is ready, signal the event `unbound_pad_<process ID>`. The same stand-in moves forward and presses L1. It changes an otherwise idle stick axis inside the dead zone every 17 ms. The log records the age of changes at the game poll, the pawn position and the actual landing packets. USB uses the rumble fallback in this test because there is no corresponding sound endpoint. With `ControllerProbe=3`, `Harness.Play` scripts can also drive the synthetic pad directly using `pad <stick x> <stick y> <L2> <R2> [buttons]`. With `tap` at the end the pad presses the buttons every two seconds by itself, also during a loading movie.
+In a test build only, set `[Harness] ControllerProbe` to `1` for synthetic XInput, `2` for USB or `3` for Bluetooth. After the level is ready, signal the event `unbound_pad_<process ID>`. The same stand-in moves forward and presses L1. It changes an otherwise idle stick axis inside the dead zone every 17 ms. The log records the age of changes at the game poll, the pawn position and the actual landing packets. USB uses the rumble fallback in this test because there is no corresponding sound endpoint. With `ControllerProbe=3`, `Harness.Play` scripts can also drive the synthetic pad directly using `pad <stick x> <stick y> <L2> <R2> [buttons]`. With `tap` at the end the pad presses the buttons every two seconds by itself, also during a loading movie. `swipe <x> <y> <to x> <to y> <seconds> [click]` moves a finger on its touchpad and `turn <x> <y> <z> <seconds> [tilt]` turns the pad in degrees a second. `ControllerProbeMs=4` gives it the report rate of a real pad.
 
 In the game the first radio call of The Edge reached the Bluetooth report with a valid route (`radio 1: HID 39 … error=0`), Create skipped the cutscene at the end of Flight, and a tap on Create ended the movie before Jacknife about 2 s after the change of chapter. Without a press it was still running after 50 s.
 

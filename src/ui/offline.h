@@ -40,12 +40,17 @@ inline OfflineBoards boards;
 inline void* menuGame;
 inline ScriptHandler skipLogin, openLevel, openTrial;
 inline bool extraButton, levelHook, trialHook;
-inline bool OfflineMenu() {
+inline bool ResolveMenu() {
+    if (!menuGame && boards.Resolve()) menuGame = FindObject("Class","TdGame.TdMenuGameInfo");
+    return menuGame != nullptr;
+}
+inline void* OfflineMenu() {
+    if (!menuGame) return nullptr;
     auto world = Global<void*>(0x1FFBCA4);
     auto level = world ? At<void*>(world,0x50) : nullptr;
     auto actors = level && At<int>(level,0x40) > 0 ? At<void**>(level,0x3C) : nullptr;
     auto game = actors && *actors ? At<void*>(*actors,0xCC4) : nullptr;
-    return game && ClassOf(game) == menuGame && boards.Offline(game);
+    return game && ClassOf(game) == menuGame && boards.Offline(game) ? game : nullptr;
 }
 inline void Dispatch(ScriptCall& c, bool level, bool offline) {
     if (offline) {
@@ -59,8 +64,7 @@ inline void Level(ScriptCall& c) { Dispatch(c,true,OfflineMenu()); }
 inline void Trial(ScriptCall& c) { Dispatch(c,false,OfflineMenu()); }
 inline bool Install() {
     if (levelHook && trialHook) return true;
-    menuGame = FindObject("Class","TdGame.TdMenuGameInfo");
-    if (!menuGame || !boards.Resolve()) return false;
+    if (!ResolveMenu()) return false;
     if (!levelHook) levelHook = HookScript("TdGame.TdUIScene_MainMenu.OnLevelRace",Level);
     if (!trialHook) trialHook = HookScript("TdGame.TdUIScene_MainMenu.OnTimeTrialRace",Trial);
     return levelHook && trialHook;

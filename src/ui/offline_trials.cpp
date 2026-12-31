@@ -49,7 +49,16 @@ void SetUser(ub::ScriptCall& c) {
     ((Process)processEvent)(c.self, playOffline, &params, nullptr);
 }
 
+// Custom maps need the same offline check even when the player keeps
+// the connection question. Installing the race hooks stays optional.
+bool Early() {
+    return ub::Offer("Offline.MenuGame",(void*)ub::races::OfflineMenu);
+}
 void Ready() {
+    if (!ub::races::ResolveMenu()) {
+        ub::Log("SKIP offline menu: unknown menu or connection layout");
+        return;
+    }
     if (!ub::CfgBool("Startup", "OfflineTrials", false)) return;
     void* menu = ub::FindObject("Class", "TdGame.TdUIScene_MainMenu");
     void* handler = ub::FindObject("Class", "TdGame.TdOnlineLoginHandler");
@@ -73,4 +82,4 @@ void Ready() {
     else ub::Log("SKIP OfflineTrials: unknown menu or connection layout");
 }
 }
-UB_MODULE(offlineTrials, "OfflineTrials", nullptr, Ready, nullptr, nullptr);
+UB_MODULE(offlineTrials, "OfflineTrials", Early, Ready, nullptr, nullptr);

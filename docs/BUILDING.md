@@ -1,6 +1,6 @@
 # Building Mirror's Edge Unbound on Windows
 
-The proxy and renderer are x86. The city tool and installer are x64. A clean checkout builds without the game.
+The proxy and renderer are x86. The city tool, FSR 4 helper and installer are x64. A clean checkout builds without the game.
 
 ## Proxy, city tool and tests
 
@@ -61,13 +61,35 @@ call tools\build_dxvk.bat build\dxvk
 | subprojects/dxbc-spirv/submodules/spirv_headers | c8ad050fcb29e42a2f57d9f59e97488f465c436d |
 | subprojects/libdisplay-info | e31831929007a7b46c4150a43597a2ba73d0db76 |
 
-[The script](../tools/build_dxvk.py) checks the revision and submodules, then applies `third_party/dxvk/0001` through `0012` in numeric order with `git apply --index`. Patch 0008 contains two changes. Inspect the result with `git -C build\dxvk diff --cached`. Start from a fresh checkout to reapply. The script downloads nothing. Keeping tags out of the checkout lets Meson use the release version string.
+[The script](../tools/build_dxvk.py) checks the revision and submodules, then applies `third_party/dxvk/0001` through `0014` in numeric order with `git apply --index`. Patch 0008 contains two changes. Inspect the result with `git -C build\dxvk diff --cached`. Start from a fresh checkout to reapply. The script downloads nothing. Keeping tags out of the checkout lets Meson use the release version string.
 
-Patch 0012 links the MIT FSR 3.1.4 host library into the x86 renderer. The script stages [the source subset](../third_party/fsr3) into the checkout and runs [fsr3_shaders.py](../tools/fsr3_shaders.py) with glslang. It compiles the Vulkan compute passes, reads the binding names from SPIR-V and writes `src/fsr3/fsr3_shaders.h` there. No FidelityFX binaries are required. See the [offline test](dev/FSR31.md).
+Patch 0012 links the MIT FSR 3.1.4 host library into the x86 renderer. The script stages [the source subset](../third_party/fsr3) into the checkout and runs [fsr3_shaders.py](../tools/fsr3_shaders.py) with glslang. It compiles the Vulkan compute passes, reads the binding names from SPIR-V and writes `src/fsr3/fsr3_shaders.h` there. FSR 3.1 needs no FidelityFX binaries. See the [offline test](dev/FSR31.md).
+
+Patch 0014 traces the painted windows of **All buildings**. The renderer, `dinput8.dll` and `city.exe` must come from the same revision. `src/render/city_api.h` and `tools/city/city_version.h` hold their versions.
 
 The batch file selects the x64-hosted x86 compiler. Meson uses `--buildtype=release --wrap-mode=nodownload -Db_vscrt=static_from_buildtype -Denable_dxgi=false -Denable_d3d8=false -Denable_d3d9=true -Denable_d3d10=false -Denable_d3d11=false -Dbuild_id=false -Ddxbc-spirv:enable_tests=false -Ddxbc-spirv:enable_tools=false -Dlibdisplay-info:tools=disabled`. Ninja builds `src/d3d9/d3d9.dll` in `build-x86`.
 
 MSVC can embed a full PDB path and UTF-16 source paths from assertions. The script uses `/Brepro` for reproducible linker timestamps and `/PDBALTPATH`, `/experimental:deterministic` and `/pathmap` to give both a virtual relative root of `.\third_party\dxvk-3.2.1\source`. Its length preserves the reference build's string layout. Keep these switches for rebuilds. Keep the full DXVK PDB private. The separate symbols ZIP contains only stripped symbols for the proxy, city tool and Setup. Compiler versions and debug records can change section contents.
+
+## FSR 4 and Setup inputs
+
+Patch 0013 adds the optional bridge to the x86 renderer. Build the renderer and helper from the same revision. The renderer build stages two headers from `tools/upscale`. It does not need AMD binaries. Setup builds the [x64 helper](../tools/upscale/README.md) separately and includes it with **Graphics**. The helper enables FSR 4 only on a card and driver that pass its Vulkan check. [Measured results](FSR.md#escape-flyby-at-67-scene-size) cover the first working build.
+
+For Setup and the manual ZIP, build [OpenAL Soft](../tools/openal/README.md) first. Put an unpacked FidelityFX SDK 2.4.0 outside the checkout under `fsr4-2.4.0`. Set `UPSCALE_KITS` to its parent. Keep `glslang.exe` on PATH and use the Vulkan headers from the renderer checkout or a Vulkan SDK.
+
+```bat
+set "UPSCALE_KITS=%USERPROFILE%\SDKs"
+set "VULKAN_INCLUDE=%CD%\build\dxvk\include\vulkan\include"
+```
+
+[The packaging check](../tools/notices.py) requires both original signed files from `fsr4-2.4.0\Kits\FidelityFX\signedbin`. A missing file or different SHA-256 stops the build.
+
+| File | SHA-256 |
+| --- | --- |
+| `amd_fidelityfx_loader_vk.dll` | `38a56a01fb3565c0757d9f5c1e4e69de4b65e5f2e5769b323b200dc1f142bab9` |
+| `amd_fidelityfx_upscaler_vk.dll` | `4a7e895af6e0b615d40a84d59eb8c2b1054ad91cdd0c739567940270d51bdab7` |
+
+Setup installs these two files and `upscale64.exe` beside `unbound\d3d9.dll`. Keep the [AMD notice](../LICENSES/FidelityFX-FSR4.txt) in Setup and the manual ZIP. The frame generation library is excluded. Both pinned DLLs trigger the generic drive path scan. The release tool skips that pattern only for the exact verified vendor bytes and still checks private words everywhere. With identical proxy and renderer inputs the added files and checks increased Setup by about 34.7 MiB.
 
 ## Installer and release checks
 

@@ -228,6 +228,67 @@ bool Tap(float dt, double release, bool fix) {
     assert(t == 0);
     return forcedStop;
 }
+// Walk sees neither the dodge (PlayerGrabbing) nor the landing sweep.
+// Feed completed moves to the next tick just as the controller sees them.
+void SideLanding(float dt) {
+    for (int variant = 0; variant < 10; ++variant) {
+        Start(dt);
+        auto& move = At<uint8_t>(pawn, 0x4FE);
+        auto& physics = At<uint8_t>(pawn, 0x68);
+        auto& yaw = At<int>(pc, 0xF8);
+        auto& elapsed = At<float>(pc, accelTime);
+        auto& f = At<float>(input, forward);
+        auto& s = At<float>(input, strafe);
+        auto poll = [&](int state, bool walk = true) {
+            move = uint8_t(state);
+            physics = move == 1 ? 1 : 2;
+            Pre(dt);
+            if (!walk) return;
+            ub::Frame frame{};
+            frame.locals = reinterpret_cast<uint8_t*>(&dt);
+            ub::ScriptCall c{pc, frame, nullptr, false};
+            Walk(c);
+            assert(c.done);
+        };
+        ub::simulate = [](ub::ScriptCall& c) {
+            forcedStop = false;
+            if (At<uint8_t>(pawn, 0x68) != 1) return;
+            auto& t = c.field<float>(accelTime);
+            if (At<float>(input, forward) || At<float>(input, strafe)) t += c.local<float>(0);
+            else { forcedStop = t > 0 && t < .15f; t = 0; }
+        };
+        elapsed = 0;
+        yaw = 0;
+        f = 1; s = 0;
+        poll(variant == 1 ? 2 : 33, false);
+        poll(2);
+        yaw = -16384;
+        for (int i = 0; i*dt < .07; ++i) poll(1);
+        // A running jump lasts about .793 s. At stock rate the first
+        // grounded poll already sees strafe. Short steps see neutral.
+        int n = 1;
+        for (; n*dt < .793; ++n) {
+            if (n*dt > .64) yaw = variant == 2 ? -16384 : 0;
+            if (n*dt > .66) f = 0;
+            if (variant == 3 && n*dt > .3 && n*dt < .4) s = 1; else s = 0;
+            if (variant == 4 && n == 3) Pre(H);
+            if (variant == 5 && n == 4) At<unsigned>(pawn, 0x44) = 0x100;
+            if (variant == 8 && n == 4) f = 0;
+            if (variant == 8 && n == 5) f = 1;
+            poll(n*dt < .64 ? 11 : 2, variant != 9 || n != 5);
+            At<unsigned>(pawn, 0x44) = 0;
+        }
+        for (; n*dt < .830; ++n) {
+            if (variant != 6 && (n*dt >= .8 || variant == 7)) s = -1;
+            poll(1);
+            bool extra = dt < H && n*dt < 50./62;
+            if (variant == 0 || variant == 7 || (variant == 6 && extra)) assert(!forcedStop);
+            else if (!s) { assert(forcedStop); break; }
+        }
+        f = s = 0;
+        ub::simulate = nullptr;
+    }
+}
 void Inputs(float dt) {
     for (double t : {.120, .154}) assert(Grab(dt, t, 0, true) == Grab(H, t, 0, false));
     if (dt < H) assert(!Grab(dt, .150, 8, true));
@@ -394,6 +455,7 @@ void TestRate(int rate) {
     Falls(dt);
     TestTimers(dt);
     Inputs(dt);
+    SideLanding(dt);
     HistoryTest(dt);
     auto base = Barge(dt, false), fixed = Barge(dt, true);
     assert(std::abs(fixed - Barge(H, false)) < .001);

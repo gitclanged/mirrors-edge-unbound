@@ -31,7 +31,12 @@ ub::DeviceMethod<Reset_t, 16> reset;
 HRESULT WINAPI Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp) {
     auto oReset = reset.Previous(d);
     if (!oReset) return D3DERR_INVALIDCALL;
-    HRESULT hr = oReset(d, pp); static HRESULT said = 1;                         // a lost device is asked again and again
+    HRESULT hr;
+    if (auto* step = ub::Shared().watch.Here()) {
+        ub::slow::Scope in(*step, "D3D9 Reset");
+        hr = oReset(d, pp);
+    } else hr = oReset(d, pp);
+    static HRESULT said = 1;                         // a lost device is asked again and again
     ub::Shared().vsync = !(pp->PresentationInterval & D3DPRESENT_INTERVAL_IMMEDIATE);
     if (SUCCEEDED(hr) || hr != said) ub::Log("device reset: %ux%u, %s, vertical sync %s, result %08lX", pp->BackBufferWidth, pp->BackBufferHeight, pp->Windowed ? "window" : "full screen", ub::Shared().vsync ? "on" : "off", hr);
     said = hr;
@@ -41,16 +46,30 @@ HRESULT WINAPI Reset(IDirect3DDevice9* d, D3DPRESENT_PARAMETERS* pp) {
 
 using CreateDevice_t = HRESULT(WINAPI*)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD, D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
 ub::DeviceMethod<CreateDevice_t, 16> creation;
+bool FillMonitor(HWND win) {
+    MONITORINFO m{ sizeof m };
+    if (!win || !GetMonitorInfoA(MonitorFromWindow(win, MONITOR_DEFAULTTOPRIMARY), &m)) return false;
+    const RECT& r = m.rcMonitor;
+    if (r.right <= r.left || r.bottom <= r.top) return false;
+    // A zero previous style is valid. Leave placement to the renderer on failure.
+    SetLastError(0);
+    LONG style = SetWindowLongW(win, GWL_STYLE, WS_POPUP | WS_VISIBLE);
+    if (!style && GetLastError()) return false;
+    SetLastError(0);
+    LONG extended = SetWindowLongW(win, GWL_EXSTYLE, WS_EX_APPWINDOW);
+    if (extended || !GetLastError()) {
+        if (SetWindowPos(win, HWND_NOTOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW))
+            return true;
+        SetWindowLongW(win, GWL_EXSTYLE, extended);
+    }
+    SetWindowLongW(win, GWL_STYLE, style);
+    return false;
+}
 HRESULT WINAPI CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND w, DWORD flags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out) {
     // DXVK shows "full screen" as a borderless window on the flip path, with the game's brightness curve still applied. This flag keeps it
     // from minimising the window when another program is clicked. The game's window has to fill the screen by itself then.
-    if (g_borderless && g_dxvk && !pp->Windowed) {
-        HWND win = pp->hDeviceWindow ? pp->hDeviceWindow : w; MONITORINFO m{ sizeof m };
-        GetMonitorInfoA(MonitorFromWindow(win, MONITOR_DEFAULTTOPRIMARY), &m);
-        SetWindowLongW(win, GWL_STYLE, WS_POPUP | WS_VISIBLE); SetWindowLongW(win, GWL_EXSTYLE, WS_EX_APPWINDOW);
-        SetWindowPos(win, HWND_NOTOPMOST, m.rcMonitor.left, m.rcMonitor.top, m.rcMonitor.right - m.rcMonitor.left, m.rcMonitor.bottom - m.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    if (g_borderless && g_dxvk && !pp->Windowed && FillMonitor(pp->hDeviceWindow ? pp->hDeviceWindow : w))
         flags |= D3DCREATE_NOWINDOWCHANGES;
-    }
     auto oCreateDevice = creation.Previous(d3d);
     if (!oCreateDevice) return D3DERR_INVALIDCALL;
     HRESULT hr = oCreateDevice(d3d, adapter, type, w, flags, pp, out);
@@ -58,6 +77,7 @@ HRESULT WINAPI CreateDevice(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, HWND
             pp->Windowed ? "window" : "full screen", pp->BackBufferFormat, pp->BackBufferCount, pp->SwapEffect, pp->MultiSampleType, pp->PresentationInterval, flags, hr);
     ub::Shared().vsync = !(pp->PresentationInterval & D3DPRESENT_INTERVAL_IMMEDIATE);
     if (SUCCEEDED(hr) && out && *out) {
+        ub::Shared().watch.window.game.store(pp->hDeviceWindow ? pp->hDeviceWindow : w, std::memory_order_relaxed);
         if (!g_antiLag && g_antiLagDisable) g_antiLagDisable();
         ub::OnDevice(*out);
         reset.Install(*out, Reset, "device reset");     // always: it also says whether vertical sync is on
@@ -80,6 +100,7 @@ bool LevelLoads() {
 using RhiTick_t = void(__fastcall*)(void*, void*, float);
 RhiTick_t oRhiTick;
 void __fastcall RhiTick(void* rhi, void* edx, float dt) {
+    ub::slow::Scope step(ub::Shared().watch.game, "RHI tick");
     static bool asked; const bool wanted = ub::Global<int>(0x1FFA88C) != 0;         // GSystemSettings.UseVsync
     if (wanted == ub::Shared().vsync) asked = false;
     // +0x10 the device, +0x28 it is lost: then the reset is coming anyway and takes the new value. Without the focus the game does not reset.
@@ -114,7 +135,12 @@ IDirect3D9* WINAPI Create9(UINT sdk) {
         HMODULE m = LoadLibraryExW(g_path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
         // The game's local proxy belongs to the native route.
         auto f = m && m != importedD3D ? (Create9_t)GetProcAddress(m, "Direct3DCreate9") : nullptr;
-        if (IDirect3D9* d = f ? f(sdk) : nullptr) {
+        IDirect3D9* d = f ? f(sdk) : nullptr;
+        // DXVK can return a valid interface even when it found no usable display.
+        if (d && !d->GetAdapterCount()) {
+            d->Release();
+            dxvkError = ERROR_DEVICE_NOT_AVAILABLE;
+        } else if (d) {
             g_dxvk = true; ub::Log("renderer: DXVK (%s)", ub::paths::Utf8(g_path).text);
             {                                                                       // only in our own DXVK build
                 g_antiLagDisable = (void(__stdcall*)())GetProcAddress(m, "DxvkAntiLagDisable");
@@ -123,8 +149,7 @@ IDirect3D9* WINAPI Create9(UINT sdk) {
                 ub::Log("Anti-Lag 2: %s", g_antiLagInput ? "available" : "not in this DXVK build");
             }
             return Watch(d);
-        }
-        dxvkError = GetLastError();
+        } else dxvkError = GetLastError();
     } else if (on12) {
         auto f = (Create9On12_t)GetProcAddress(importedD3D, "Direct3DCreate9On12");
         On12Args a{}; a.enable = TRUE;

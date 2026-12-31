@@ -1,11 +1,24 @@
 // src/phys/cores.cpp: cutting packets into pieces loses no test and keeps the order per particle; every piece runs exactly once on the pool.
 #define UB_CORES_TEST
+#include "../src/core/core.h"
+static bool refuseWake;
+#define ReleaseSemaphore(...) (!refuseWake && ReleaseSemaphore(__VA_ARGS__))
 #include "../src/phys/cores.cpp"
+#undef ReleaseSemaphore
 #include <cstdio>
 #include <map>
 #include <random>
 using namespace cores;
 static int fails; static void Check(const char* what, bool ok) { if (!ok) { ++fails; printf("FAIL %s\n", what); } }
+
+static int calls, failAt;
+bool ub::PatchCall(uintptr_t site, uintptr_t target, void* to, const char*) {
+    ++calls;
+    if (calls == 1) Check("packet first", site == 1 && target == 2 && to == (void*)3);
+    else if (calls == 2) Check("stage second", site == 4 && target == 5 && to == (void*)6);
+    else Check("restore only our packet hook", site == 1 && target == 3 && to == (void*)2);
+    return calls != failAt;
+}
 
 static std::atomic<unsigned> g_seen[65536]; static std::atomic<int> g_bad;
 static void __fastcall Fake(void* self, void*, void* a1, void* b, void* e, void*, void*, void*, void* local, void*, void*, void*, void*, void*, void* a13) {
@@ -16,6 +29,11 @@ static void __fastcall Fake(void* self, void*, void* a1, void* b, void* e, void*
     volatile double x = 1; for (int i = 0; i < 2000; ++i) x = x * 1.0001;
 }
 int main() {
+    for (failAt = 0; failAt <= 2; ++failAt) {
+        calls = 0;
+        Check("both hooks or neither", HookBoth(1, 2, (void*)3, 4, 5, (void*)6) == !failAt);
+        Check("stop or restore after a failed patch", calls == (failAt == 1 ? 1 : failAt == 2 ? 3 : 2));
+    }
     for (int n=0; n<=32; ++n) {
         int old = std::clamp(n-2, 1, 12);
         Check("original budget", Budget(n,0,false)==old);
@@ -48,7 +66,10 @@ int main() {
         for (auto& x : g_seen) if (x) x = 0;
         std::vector<Record> list(1 + rnd() % 300); std::vector<Call> work;
         for (size_t i = 0; i < list.size(); ++i) { list[i] = { (uint32_t)i + 1, 0, 3, (uint16_t)(i * 3) }; Call c{ (void*)7 }; c.a[0] = (void*)1; c.a[12] = (void*)13; c.a[1] = &list[i]; c.a[2] = &list[i] + 1; c.local[0] = 77; work.push_back(c); }
-        pool.Do(work, rnd() % 8); bool ok = true;
+        refuseWake = round == 0;
+        if (refuseWake) Check("several pieces", work.size() > 1);
+        pool.Do(work, refuseWake ? 1 : rnd() % 8); bool ok = true;
+        if (refuseWake) Check("no missing helper", pool.busy == 0);
         for (size_t i = 0; i < list.size() * 3; ++i) ok &= g_seen[i] == i / 3 + 1;
         ok &= !g_seen[list.size() * 3]; if (!ok) { Check("every piece once", false); break; }
     }

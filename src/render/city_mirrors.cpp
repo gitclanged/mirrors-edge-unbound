@@ -176,15 +176,40 @@ DWORD_PTR HelperCores(DWORD_PTR ours, DWORD_PTR all) {
     return use;
 }
 
+// Read data only. The helper is 64-bit, while the game is 32-bit.
+// An old helper would treat a newer map as stale and write over it.
+struct ToolVersion {
+    DWORD signature = UB_CITY_SIGNATURE;
+    WORD pack = UB_CITY_PACK_VERSION, revision = UB_CITY_REVISION;
+};
+static_assert(sizeof(ToolVersion) == 8);
+bool MatchesTool(const wchar_t* path) {
+    HMODULE file = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE);
+    if (!file) return false;
+    const auto item = FindResourceW(file, MAKEINTRESOURCEW(UB_CITY_RESOURCE), MAKEINTRESOURCEW(10)); // RCDATA
+    const ToolVersion expected;
+    const auto data = item && SizeofResource(file, item) == sizeof expected ? LoadResource(file, item) : nullptr;
+    const void* bytes = data ? LockResource(data) : nullptr;
+    const bool ok = bytes && !memcmp(bytes, &expected, sizeof expected);
+    FreeLibrary(file);
+    return ok;
+}
+
 // All process, pipe and log I/O is here, never in a game or render tick. Create the
 // process already in the kill-on-close job, even if the game exits during launch.
 // said: its last line that is no progress. Empty when every map was up to date.
-Progress::Phase RunTool(const Task& run, char (&said)[256]) {
+Progress::Phase RunTool(const Task& run, char (&said)[256], bool& mismatch) {
     ub::paths::Path exe, cooked, path;
     wchar_t line[4 * ub::paths::capacity];
     if (!ub::paths::Beside(exe, ub::Self(), L"city.exe") ||
         !ub::paths::Beside(cooked, nullptr, L"TdGame\\CookedPC", 2) || wcslen(folder) < 4) return Progress::Failed;
-    if (GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES) return Progress::Missing;
+    // Keep the checked file in place through CreateProcess.
+    Handle checked{ CreateFileW(exe, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr) };
+    if (checked.h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND ? Progress::Missing : Progress::Failed;
+    if (!MatchesTool(exe)) {
+        mismatch = true;
+        return Progress::Failed;
+    }
     DWORD n = 0;
     memcpy(path, folder, sizeof path);
     for (wchar_t* c = path + 3; ; ++c) {
@@ -219,6 +244,7 @@ Progress::Phase RunTool(const Task& run, char (&said)[256]) {
         CreateProcessW(exe, line, nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | IDLE_PRIORITY_CLASS | CREATE_SUSPENDED,
                        nullptr, wcslen(path) < MAX_PATH ? path : nullptr, &start.StartupInfo, &p);
     const DWORD error = GetLastError();
+    checked.close();
     DeleteProcThreadAttributeList(attrs);
     if (!started) {
         Log("GlassReflections: city.exe did not start, error %lu", error);
@@ -238,17 +264,26 @@ Progress::Phase RunTool(const Task& run, char (&said)[256]) {
     Log("GlassReflections: preparing %s, %s first, city.exe PID %lu", run.all ? "all maps" : "preview only", run.first.s, p.dwProcessId);
     char bytes[4096], row[256];
     unsigned used = 0;
+    bool exited = false;
+    constexpr DWORD exitWaitMs = 5000; // only after cancellation or a closed pipe, never while packing
     for (;;) {
         if (run.serial != generation) {
-            TerminateJobObject(job.h, ERROR_CANCELLED);
-            WaitForSingleObject(process.h, INFINITE);
-            Log("GlassReflections: cancelled city.exe PID %lu", p.dwProcessId);
+            if (!TerminateJobObject(job.h, ERROR_CANCELLED)) {
+                Log("GlassReflections: cannot terminate city.exe job, error %lu, closing it", GetLastError());
+                job.close(); // kill-on-close before waiting, so a new run can take the file lock
+            }
+            if (WaitForSingleObject(process.h, exitWaitMs) != WAIT_OBJECT_0)
+                Log("GlassReflections: could not confirm city.exe PID %lu stopped", p.dwProcessId);
+            else Log("GlassReflections: cancelled city.exe PID %lu", p.dwProcessId);
             return Progress::Idle;
         }
         DWORD available;
         if (!PeekNamedPipe(read.h, nullptr, 0, nullptr, &available, nullptr)) break;
         if (!available) {
-            WaitForSingleObject(process.h, 40);  // drain even the last lines of a short run
+            if (exited) break; // a duplicate pipe handle may still be open
+            DWORD wait = WaitForSingleObject(process.h, 40);
+            if (wait == WAIT_FAILED) return Progress::Failed;
+            exited = wait == WAIT_OBJECT_0; // drain even the last lines of a short run
             continue;
         }
         if (!ReadFile(read.h, bytes, sizeof bytes, &n, nullptr) || !n) break;
@@ -265,7 +300,10 @@ Progress::Phase RunTool(const Task& run, char (&said)[256]) {
         }
     }
     DWORD code;
-    if (WaitForSingleObject(process.h, INFINITE) != WAIT_OBJECT_0 || !GetExitCodeProcess(process.h, &code)) return Progress::Failed;
+    if (WaitForSingleObject(process.h, exitWaitMs) != WAIT_OBJECT_0 || !GetExitCodeProcess(process.h, &code)) {
+        Log("GlassReflections: no exit code for city.exe PID %lu, closing the job", p.dwProcessId);
+        return Progress::Failed;
+    }
     if (code) Log("GlassReflections: city.exe returned %lu: %s. All it said is in prepare.log beside the maps (%%LOCALAPPDATA%%\\Unbound\\city or CityFolder)", code, said);
     return Result(code);
 }
@@ -280,7 +318,8 @@ DWORD WINAPI Worker(void*) {
         }
         Progress status{ Progress::Failed };
         char said[256]{};
-        try { status.phase = RunTool(run, said); } catch (...) {}
+        bool mismatch = false;
+        try { status.phase = RunTool(run, said, mismatch); } catch (...) {}
         if (!run.all && status.phase == Progress::Ready) status.phase = Progress::Current;
         {
             TaskLock lock;
@@ -292,7 +331,12 @@ DWORD WINAPI Worker(void*) {
             preparing = false;
         }
         wchar_t message[96];
-        Log("GlassReflections: %ls", status.Text(message));
+        if (mismatch) {
+            static std::atomic<bool> warned;
+            if (!warned.exchange(true))
+                Log("GlassReflections: city.exe does not match this DLL (pack %u, revision %u). Keeping the existing maps. Repair Unbound.",
+                    unsigned(UB_CITY_PACK_VERSION), unsigned(UB_CITY_REVISION));
+        } else Log("GlassReflections: %ls", status.Text(message));
     }
 }
 void Cancel(Progress::Phase next) {
@@ -802,6 +846,10 @@ void Draw(void* renderer, IDirect3DDevice9* d) {
     v.raysWidth = (tw * v.raysHeight + th / 2) / th;
     v.fadeStart = fadeStart;
     v.fadeEnd = fadeEnd;
+    v.pane[0] = UB_PANE_TILT;
+    v.pane[1] = UB_PANE_BOW;
+    v.pane[2] = UB_PANE_WAVE;
+    v.pane[3] = 1.f / UB_PANE_CM;
     const HRESULT hr = g.city->Render(&v, g.target.tex);
     if (FAILED(hr)) return Refuse("the renderer could not draw it", hr);
     if (hr != D3D_OK) { ub::cityReady = false; return; }

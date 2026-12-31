@@ -2,13 +2,14 @@
 // Made out of the installed game on the player's PC. Such a file holds the game's own data and is never shipped.
 #pragma once
 #include "output.h"
+#include "city_version.h"
 #include <cstring>
 #include <memory>
 #include <vector>
 
 namespace city {
 constexpr uint32_t none = ~0u;
-constexpr uint32_t version = 3;
+constexpr uint32_t version = 5;
 
 enum MaterialFlag : uint32_t {
     Glass = 1,       // shows the reflection: the same as Pane::kind != Nothing. Decided by the formula, see glass.h
@@ -80,12 +81,18 @@ struct Mirror {
 // Where on a material a reflection can be seen at all (chunks PANE, PANT), one per material.
 struct Pane {
     enum Kind : uint32_t { Nothing, Masked, Everywhere };
-    static constexpr uint32_t size = 64, mips = 7, bytes = 5461; // 64 32 16 8 4 2 1
+    static constexpr uint32_t size = 256, mips = 9, bytes = (size*size*4-1)/3; // 256 through 1
+    // Only the city panorama needs a finer grid. Each tile includes
+    // its neighbours so filtering crosses a tile seam continuously.
+    static constexpr int tiles = 8, border = 16, inner = size - 2*border, fine = tiles*inner;
+    static constexpr int cubeLod = 2; // keep the original 64-cell guard on cube masks, also in D3D9CityPass
+    static_assert((size >> cubeLod) == 64);
     uint32_t kind;     // Nothing: no ray for this material. Masked: a mask of size x size texels. Everywhere: a ray for every pixel
     uint32_t layer;    // number of the mask, counted over the masked materials: its texels start at layer * bytes
     float blur;        // half angle of the highlight in radians (0 = mirror)
     float strength;    // greatest change of the picture (0..1 of the screen's range) between a dark and a bright reflection
-    uint32_t flags;    // 0
+    enum Flag : uint32_t { Window = 1, Painted = 2, Boost = 4, Fine = 8 };
+    uint32_t flags;    // Painted uses area at layer. Boost uses area at layer+1 after the cube mask.
     uint32_t reserved[3];
 };
 static_assert(sizeof(Pane) == 32);
@@ -97,7 +104,7 @@ struct Source {
     int64_t time;      // last change as Windows keeps it (FILETIME)
 };
 static_assert(sizeof(Source) == 64);
-constexpr uint64_t revision = 10; // of the tool: raise it when the same game files give another scene
+constexpr uint64_t revision = UB_CITY_REVISION; // of the tool: raise it when the same game files give another scene
 struct Environment {
     float sunDirection[3]; // towards the sun
     float sunColour[3];
@@ -182,7 +189,14 @@ struct Scene {
         for (auto& m : materials) if (!picture(m.colour) || !picture(m.glow) || m.name >= names.size()) return false;
         for (auto& m : mirrors) if (!picture(m.texture)) return false;
         if ((!panes.empty() && panes.size() != materials.size()) || paneTexels.size() % Pane::bytes) return false;
-        for (auto& p : panes) if (p.kind > Pane::Everywhere || (p.kind == Pane::Masked && p.layer >= paneTexels.size() / Pane::bytes)) return false;
+        for (auto& p : panes) {
+            if (p.kind > Pane::Everywhere || (p.kind == Pane::Masked && p.layer >= paneTexels.size() / Pane::bytes)) return false;
+            if (p.flags & ~(Pane::Window | Pane::Painted | Pane::Boost | Pane::Fine)) return false;
+            if ((p.flags & (Pane::Painted | Pane::Boost)) && (p.kind != Pane::Masked || !(p.flags & Pane::Window))) return false;
+            if ((p.flags & Pane::Fine) && (!(p.flags & (Pane::Painted | Pane::Boost)) ||
+                p.layer + Pane::tiles*Pane::tiles + ((p.flags & Pane::Boost) ? 1 : 0) > paneTexels.size()/Pane::bytes)) return false;
+            if ((p.flags & Pane::Boost) && ((p.flags & Pane::Painted) || p.layer + 1 >= paneTexels.size() / Pane::bytes)) return false;
+        }
         for (auto& q : sources) if (!ends(q.name)) return false;
         return true;
     }

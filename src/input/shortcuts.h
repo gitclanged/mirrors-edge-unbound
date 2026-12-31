@@ -7,12 +7,14 @@ namespace ub {
 // key must respect both, including the default practice range.
 inline std::atomic<bool> inPhoto{};
 inline void* (*controllerPlay)(int action, bool checkFocus); // 0 query, 1 checkpoint, 2 reaction time
+inline void* (*controllerLook)(); // game thread, PlayerInput when the player can look around
 inline void (*suspendQuickKeys)(void* view);
+inline void (*consoleOpened)(void* game); // discard the current story timer before any command runs
 inline void (*resumeCounter)(); // render thread, on the first frame after a photo session
 struct Shortcuts {
     static constexpr const char* fields[] = {"SaveKey","LoadKey","PreviousKey","NextKey","SlowKey"};
     static constexpr const char* defaults[] = {"F5","F6","F7","F8","F9"};
-    static constexpr const char* quick[] = {"LastCheckpoint","RestartLevel","RestartTrial","HideHUD","Mouse5","TiltLeft","TiltRight"};
+    static constexpr const char* quick[] = {"LastCheckpoint","RestartLevel","RestartTrial","HideHUD","Console","Mouse5","TiltLeft","TiltRight"};
     char hot[5][32]{};
     bool Reserved(const char* name, int before = 5) const {
         for (int i = 0; i < before; ++i)

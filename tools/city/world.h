@@ -183,20 +183,49 @@ struct World {
         return h.tri != none;
     }
     // is there a pane at this place? Read the way FORMAT.md asks for: linear filter, next smaller size, anything above 0
-    bool pane(const Hit& h, V d, float cone) const {
+    float coverage(const Hit& h, V d, float cone, bool extra = false) const {
         auto& t = tris[h.tri];
         auto& o = s.instances[t.inst];
         const uint32_t material = s.instanceMaterials[o.firstMaterial + t.sec - s.meshes[o.mesh].firstSection];
-        if (material >= s.panes.size()) return s.materials[material].flags & Glass;
+        if (material >= s.panes.size()) return s.materials[material].flags & Glass ? 1.f : 0.f;
         auto& p = s.panes[material];
-        if (p.kind != Pane::Masked) return p.kind == Pane::Everywhere;
+        if (p.kind != Pane::Masked) return p.kind == Pane::Everywhere ? 1.f : 0.f;
         auto& m = s.materials[material];
         const Vertex* q[3];
         corners(t, q);
         const float a = 1 - h.u - h.v, slope = std::max(fabsf(dot(unit(cross(t.u, t.v)), d)), .02f);
         const float u = (q[0]->u * a + q[1]->u * h.u + q[2]->u * h.v) * m.uv[0] + m.uvAdd[0], v = (q[0]->v * a + q[1]->v * h.u + q[2]->v * h.v) * m.uv[1] + m.uvAdd[1];
         const float width = exp2f(log2f(h.t * cone / slope) - size[t.inst] + s.sections[t.sec].density) * std::max(m.uv[0], m.uv[1]);
-        const int lod = std::clamp(int(ceilf(log2f(std::max(width * Pane::size, 1e-6f)))), 0, int(Pane::mips) - 1), n = int(Pane::size) >> lod;
+        const float lodf = std::clamp(log2f(std::max(width * Pane::size, 1e-6f)), 0.f, float(Pane::mips-1));
+        if ((p.flags & Pane::Painted) || (extra && (p.flags & Pane::Boost))) {
+            if (fabsf(unit(cross(t.u,t.v)).z) >= .2f || (o.lightTexture == none && o.firstLight == none)) return 0;
+            float s0 = u, t0 = v, lod = lodf;
+            size_t layer = size_t(p.layer) + ((p.flags & Pane::Boost) ? 1 : 0);
+            if (p.flags & Pane::Fine) {
+                const float a0 = (u-floorf(u))*Pane::tiles, b0 = (v-floorf(v))*Pane::tiles;
+                // A tiny negative UV can round up to exactly one after wrapping.
+                layer += int(a0)%Pane::tiles + (int(b0)%Pane::tiles)*Pane::tiles;
+                s0 = (Pane::border + (a0-floorf(a0))*Pane::inner)/Pane::size;
+                t0 = (Pane::border + (b0-floorf(b0))*Pane::inner)/Pane::size;
+                lod = std::clamp(log2f(std::max(width*Pane::fine,1e-6f)),0.f,5.f);
+            }
+            auto tap = [&](int level) {
+                const int n = int(Pane::size) >> level;
+                size_t at = layer * Pane::bytes;
+                for (int k = 0; k < level; ++k) at += (size_t(Pane::size) >> k) * (Pane::size >> k);
+                int i = int(floorf(s0*n - .5f)), j = int(floorf(t0*n - .5f));
+                float x = s0*n - .5f - i, y = t0*n - .5f - j, sum = 0;
+                for (int k = 0; k < 4; ++k) {
+                    unsigned a = unsigned(i + (k & 1)) & (n-1), b = unsigned(j + (k >> 1)) & (n-1);
+                    sum += (k & 1 ? x : 1-x) * (k >> 1 ? y : 1-y) * s.paneTexels[at + b*n + a];
+                }
+                return sum / 255.f;
+            };
+            const int l = int(lod);
+            const float open = std::lerp(tap(l),tap(int(ceilf(lod))),lod-l);
+            return roundf(63 * open) / 63;
+        }
+        const int lod = std::max(Pane::cubeLod, int(ceilf(lodf))), n = int(Pane::size) >> lod;
         size_t at = size_t(p.layer) * Pane::bytes;
         for (int k = 0; k < lod; ++k) at += (size_t(Pane::size) >> k) * (Pane::size >> k);
         const int i = int(floorf(u * n - .5f)), j = int(floorf(v * n - .5f));
@@ -204,6 +233,7 @@ struct World {
         for (int k = 0; k < 4; ++k) if ((k & 1 ? x : 1 - x) * (k >> 1 ? y : 1 - y) >= 1 / 256.f && s.paneTexels[at + size_t((((j + (k >> 1)) % n) + n) % n) * n + (((i + (k & 1)) % n) + n) % n]) return true;
         return false;
     }
+    bool pane(const Hit& h, V d, float cone) const { return coverage(h, d, cone) > 0; }
     // seen: what the mirror shows instead of the chapter's cube
     V shade(const Hit& h, V d, float cone, uint32_t& material, const V* seen = nullptr) const {
         auto& t = tris[h.tri];

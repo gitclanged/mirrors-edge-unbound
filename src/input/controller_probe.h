@@ -4,7 +4,7 @@
 #pragma once
 namespace probe {
 using namespace ub::dualsense;
-inline int mode;
+inline int mode, interval;
 inline HANDLE start;
 inline std::atomic<double> epoch{}, stamp[256];
 inline io::Latest<GamePad> synthetic;
@@ -21,9 +21,51 @@ inline double next;
 // With "tap" at the end it presses the buttons for 0.15 s every 2 s by itself, also while a loading movie runs and no script does.
 struct Held { uint8_t on, x, y, l2, r2, buttons[3]; };
 inline std::atomic<Held> held{};
+// "swipe <x> <y> <to x> <to y> <seconds> [click]": a finger on the touchpad in its own units, 1920 by 1080. "click" presses the pad in the
+// middle tenth of the way. "turn <x> <y> <z> <seconds> [tilt]": the pad's gyro in degrees a second about its own axes, held with its
+// front edge raised by tilt degrees. ControllerProbeMs=4 lets the stand-in report 250 times a second, like a real pad.
+struct Moved { double from, seconds; float x, y, toX, toY; bool click; uint8_t id; float rate[3], tilt; };
+inline io::Latest<Moved> finger, wrist;
+inline void Swipe(const char* line) {
+    static uint8_t id;
+    Moved m{};
+    char click[8]{};
+    if (sscanf_s(line, "%f %f %f %f %lf %7s", &m.x, &m.y, &m.toX, &m.toY, &m.seconds, click, unsigned(sizeof click)) < 5) { ub::Log("ERROR swipe script: %s", line); return; }
+    m.click = *click != 0;
+    m.id = uint8_t(++id & 127);
+    m.from = io::SteadyNowSec();
+    finger.Store(m);
+}
+inline void Turn(const char* line) {
+    Moved m{};
+    if (sscanf_s(line, "%f %f %f %lf %f", m.rate, m.rate + 1, m.rate + 2, &m.seconds, &m.tilt) < 4) { ub::Log("ERROR turn script: %s", line); return; }
+    m.from = io::SteadyNowSec();
+    wrist.Store(m);
+}
+inline void Put16(uint8_t* p, double v) { const int i = int(std::lround(v)); p[0] = uint8_t(i); p[1] = uint8_t(i >> 8); }
+inline void Move(uint8_t* p, double now) {
+    const Moved f = finger.Load(), w = wrist.Load();
+    static double begun; static uint8_t id;
+    if (f.from && f.id != id) { id = f.id; begun = now; }              // the first report shows the start of the way, however fast the swipe
+    if (const double t = now - begun; f.from && t <= f.seconds + .05) { // rests at the end for a moment
+        const double s = std::min(1., t / f.seconds);
+        const int x = int(f.x + (f.toX - f.x) * s), y = int(f.y + (f.toY - f.y) * s);
+        p[32] = f.id; p[33] = uint8_t(x); p[34] = uint8_t(x >> 8 | (y & 15) << 4); p[35] = uint8_t(y >> 4);
+        if (f.click && s > .45 && s < .55) p[9] |= 2;
+    }
+    if (!w.from) return;
+    const bool turning = now - w.from <= w.seconds;
+    for (int i = 0; i < 3; ++i) Put16(p + 15 + 2 * i, turning ? w.rate[i] * 16 : 0);
+    const double a = w.tilt * .017453292519943295;
+    Put16(p + 23, std::cos(a) * 8192);
+    Put16(p + 25, -std::sin(a) * 8192);
+    WriteLe32(p + 27, uint32_t(uint64_t(now * 3e6)));
+}
 // "pad ... gone": the stand-in stops answering, as a wireless pad out of range does. Its reports stop.
 inline std::atomic<bool> gone{};
 inline void Hold(const char* line) {
+    if (!strncmp(line, "swipe ", 6)) return Swipe(line + 6);
+    if (!strncmp(line, "turn ", 5)) return Turn(line + 5);
     static constexpr struct { const char* name; int byte, mask; } known[] = {
         {"up",0,0}, {"right",0,2}, {"down",0,4}, {"left",0,6}, {"square",0,16}, {"cross",0,32}, {"circle",0,64}, {"triangle",0,128},
         {"l1",1,1}, {"r1",1,2}, {"l2",1,4}, {"r2",1,8}, {"create",1,16}, {"options",1,32}, {"l3",1,64}, {"r3",1,128}, {"touch",2,2} };
@@ -68,7 +110,10 @@ inline void Heard(const float* mono, size_t n) {
 inline DWORD Read(HANDLE stop, uint8_t* bytes, DWORD& n) {
     if (WaitForSingleObject(stop, 1) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
     if (gone) return ERROR_TIMEOUT; // nothing arrives; the reader tries again in 20 ms
-    const double now = io::SteadyNowSec();
+    static double sent;
+    double now;
+    while ((now = io::SteadyNowSec()) - sent < interval * .001) if (WaitForSingleObject(stop, 1) != WAIT_TIMEOUT) return ERROR_OPERATION_ABORTED;
+    sent = now;
     if (!epoch && WaitForSingleObject(start, 0) == WAIT_OBJECT_0) epoch = now;
     const double t = epoch ? now - epoch : -1;
     static unsigned char seq;
@@ -97,6 +142,7 @@ inline DWORD Read(HANDLE stop, uint8_t* bytes, DWORD& n) {
         p[2] = uint8_t(120 + tag);
         if (old != p[2]) { old = p[2]; stamp[old] = now; latestTag = old; }
     }
+    Move(p, now);
     if (mode == 3) WriteLe32(bytes + 74, Crc32WithSeed(kCrcSeedInput, bytes, 74));
     if (mode == 1) {
         InputReport r{};
@@ -169,6 +215,7 @@ inline void Tick(double cost, void* pawn) {
 inline void Start(io::ControllerOptions& opts) {
     mode = ub::CfgInt("Harness", "ControllerProbe", 0);
     if (!mode) return;
+    interval = ub::CfgInt("Harness", "ControllerProbeMs", 0);
     wchar_t name[80];
     swprintf_s(name, L"unbound_pad_%lu", GetCurrentProcessId());
     start = CreateEventW(nullptr, TRUE, FALSE, name);

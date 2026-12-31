@@ -177,7 +177,8 @@ static void Direct() {
             directMotor = l;
             return true;
         },
-        [](int) {}, nullptr, [] { return arrivals; }
+        [](int) {}, nullptr, [] { return arrivals; },
+        [](int slot, const InputReport& r) { return uint8_t(slot == kDirectSlot && r.r2 >= 128 ? r.r2 : r.r2 ? 30 : 0); }
     };
     direct = &svc;
     latest.buttons[0] = 8;
@@ -193,6 +194,13 @@ static void Direct() {
     g_sticks.store(ub::sticks::Pack({-1,100,100,true}));
     State s{};
     CHECK(!GameGetState(0,&s) && s.pad.buttons == 0x4000 && s.pad.ry == -32767);
+    // the gun's click decides what the game hears of the right trigger, the left one passes
+    latest.r2 = latest.l2 = 100;
+    CHECK(!GameGetState(0,&s) && s.pad.rt == 30 && s.pad.lt == 100);
+    latest.r2 = 128;
+    CHECK(!GameGetState(0,&s) && s.pad.rt == 128);
+    latest.r2 = latest.l2 = 0;
+    CHECK(!GameGetState(0,&s) && !s.pad.rt && !s.pad.lt);
     CHECK(GameGetState(1,&s) == ERROR_DEVICE_NOT_CONNECTED);
     g_sticks.store(ub::sticks::kDefaultPacked);
     states[2].pad.buttons = 0x4000;
@@ -379,6 +387,7 @@ static void Gaps() {
     auto publish = [&] { io::TestPads::Publish(pad, bt.report, bt.id); Tick(); };
     bt.report.buttons[0] = 0x28;
     bt.report.touchpadClick = true;
+    bt.report.look = {7,8,9,10,11};
     bt.report.lx = bt.report.rx = bt.report.l2 = 240;
     bt.report.ly = bt.report.ry = bt.report.r2 = 12;
     publish();
@@ -396,6 +405,7 @@ static void Gaps() {
         tick += gap - 250;
         Tick();
         CHECK(!pad.LatestInput(r) && pad.GameInput(r) && r.silent && !r.touchpadClick);
+        CHECK(r.look.touchX == 7 && r.look.touchY == 8 && r.look.yaw == 9 && r.look.pitch == 10 && r.look.reports == 11);
         CHECK(shared.active == kDirectSlot && shared.padLast && !shared.unplug && PadSony(shared.active));
         CHECK(!GameGetState(0,&out) && out.packet != r.counter);
         CHECK(!out.pad.buttons && !out.pad.lx && !out.pad.ly && !out.pad.rx && !out.pad.ry && !out.pad.lt && !out.pad.rt);
@@ -549,6 +559,109 @@ static void Several() {
     usb.report.r2 = 180; Tick(); CHECK(shared.active == kDirectSlot+1);
     bt.report.l2 = 200; Tick(); CHECK(shared.active == kDirectSlot);
 }
+static void ExtraControls() {
+    using namespace ub::dualsense;
+    Setup();
+    static PadServices svc = *direct;
+    static int source = -1;
+    static unsigned session;
+    static uint32_t seen;
+    static bool live;
+    static uint8_t trigger;
+    static ub::pad::Extras data;
+    svc.map = [](uint8_t b) -> uint32_t {
+        return (b & ub::pad::L4 ? 0x4000u : 0u) | (b & ub::pad::R4 ? ub::pad::RT : 0u) |
+               (b & ub::pad::Share ? 0x10u : 0u);
+    };
+    svc.look = [](int slot, unsigned id, const ub::pad::Look& l, bool) { source = slot; session = id; seen = l.yaw; };
+    svc.trigger = [](int, const InputReport& r) { trigger = r.r2; return r.r2; };
+    direct = &svc;
+    readExtras = [](ub::pad::Extras& out) { out = data; return live; };
+    auto& shared = ub::Shared();
+    auto& ds = devices[0];
+    ds.online = true;
+    ds.id.product = kProductDualSenseEdge;
+    ds.report.look.yaw = 42;
+    connected[0] = connected[2] = true;
+    states[2].pad.buttons = 1;
+    Tick();
+    CHECK(shared.active == 2 && !HasExtras());
+    ds.report.buttons[2] = 0x10; // unmapped L5
+    Tick();
+    CHECK(shared.active == 2);
+    ds.report.buttons[2] = 0xc0;
+    Tick();
+    State out{};
+    CHECK(shared.active == kDirectSlot && shared.padLast && HasExtras());
+    CHECK(!GameGetState(0,&out) && out.pad.buttons == 0x4000 && out.pad.rt == 255 && trigger == 255);
+    CHECK(source == kDirectSlot && session == ds.id.session && seen == 42);
+    CHECK(GameGetState(1,&out) == ERROR_DEVICE_NOT_CONNECTED && source == kDirectSlot);
+    ds.id.product = kProductDualSense;
+    CHECK(!HasExtras() && !GameGetState(0,&out) && !out.pad.buttons && !out.pad.rt);
+    ds.report.buttons[2] = 0;
+    states[2].pad.buttons = 2;
+    live = true;
+    data.buttons = ub::pad::L4 | ub::pad::Share;
+    data.look.yaw = 1234;
+    Tick(); // neither of two XInput pads identified
+    CHECK(shared.active == 2 && !HasExtras());
+    CHECK(!GameGetState(0,&out) && out.pad.buttons == 2 && source == -1);
+    vendor[0] = 0x3537; ++arrivals;
+    Tick();
+    CHECK(shared.active == 0 && HasExtras());
+    CHECK(!GameGetState(0,&out) && out.pad.buttons == 0x4010 && source == 0 && seen == 1234);
+    const unsigned first = session;
+    states[2].pad.buttons = 4;
+    Tick();
+    CHECK(shared.active == 2 && !HasExtras() && !GameGetState(0,&out) && out.pad.buttons == 4 && source == -1);
+    live = false;
+    Tick();
+    vendor[0] = 0;
+    connected[2] = false;
+    ++arrivals;
+    Tick();
+    live = true; // only one XInput pad, even with a separate direct pad
+    data.buttons = ub::pad::R4;
+    states[0].pad.buttons = 0x2000;
+    Tick();
+    CHECK(shared.active == 0 && HasExtras() && !GameGetState(0,&out));
+    CHECK(out.pad.buttons == 0x2000 && out.pad.rt == 255 && source == 0 && session != first);
+    live = false;
+    CHECK(!GameGetState(0,&out) && out.pad.buttons == 0x2000 && !out.pad.rt && source == -1);
+    live = true; // a pad that is clearly another one
+    product[0] = ub::sony::kViGEm360;
+    ++arrivals;
+    Tick();
+    CHECK(shared.active == 0 && !HasExtras() && !GameGetState(0,&out) && !out.pad.rt && source == -1);
+    // The same button on another pad is no echo of a mapped paddle.
+    live = false;
+    states[0].pad.buttons = 0;
+    ds.id.product = kProductDualSenseEdge;
+    Tick();
+    ds.report.buttons[2] = 0x40;
+    Tick();
+    CHECK(shared.active == kDirectSlot);
+    states[0].pad.buttons = 0x4000;
+    Tick();
+    CHECK(shared.active == 0);
+    readExtras = nullptr;
+}
+
+static void CableCalibrationFailure() {
+    using namespace ub::dualsense;
+    ub::pad::Calibration c;
+    c.gyro[0].bias = 42;
+    bool logged = false;
+    static int calls;
+    auto fail = [](HANDLE, PVOID p, ULONG n) -> BOOLEAN {
+        ++calls;
+        CHECK(*(uint8_t*)p == 5 && n == 64);
+        return FALSE;
+    };
+    CHECK(!io::RequestBtFeature05(nullptr,64,fail,logged,nullptr,&c,false));
+    CHECK(!logged && calls == 1 && c.gyro[0].bias == 0 && c.gyro[0].scale == 1./16);
+}
+
 int main() {
     State s{}; Vib v{17,0};
     for (int site : {2, 3, 0}) {
@@ -595,6 +708,8 @@ int main() {
     Several();
     Gaps();
     MovieButtons();
+    ExtraControls();
+    CableCalibrationFailure();
     printf("controller failures %d\n", fails);
     return fails != 0;
 }

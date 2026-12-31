@@ -9,6 +9,7 @@
 #include "../core/core.h"
 #include "sony.h"
 #include "dualsense_io.h"
+#include "pad_buttons.h"
 #include "sticks.h"
 #include <algorithm>
 #include <cstdlib>
@@ -20,6 +21,9 @@ using ub::dualsense::kDirectSlot;
 namespace io = ub::dualsense::io;
 const ub::dualsense::PadServices* direct;
 io::ReadSlot readDevice;
+ub::pad::ReadExtras readExtras;
+// Low four bits select eligible XInput slots. The rest distinguish sessions.
+std::atomic<unsigned> extraRoute{};
 struct State { DWORD packet; Pad pad; };
 struct Vib { WORD l, r; };
 struct CapsEx { BYTE type, subType; WORD flags; Pad pad; Vib vib; WORD vid, pid, version, unk1; DWORD unk2; };
@@ -41,9 +45,11 @@ struct Slot {
     WORD vid, pid;
     State st;
     Pad reference;
+    uint32_t extras, heldExtras;
     uint64_t order;
     double probeAt;
     io::DeviceId id;
+    Pad native; // direct pads: without the extra buttons, which no mirror repeats
     WORD released;
     double releasedAt;
 };
@@ -136,7 +142,7 @@ void Identify(DWORD i, Slot& s) {
 bool Echo(const Slot& s, const Slot& hid, double now) {
     if (s.keyboard || (s.vid && !(s.vid == ub::sony::kMicrosoft && s.pid == ub::sony::kViGEm360))) return false;
     const auto& a = s.st.pad;
-    const auto& pad = hid.st.pad;
+    const auto& pad = hid.native;
     // A short tap can be entirely over before the virtual driver reports it.
     const int recent = now - hid.releasedAt < .05 ? hid.released : 0;
     if (a.buttons) return (a.buttons & ~(pad.buttons | recent)) == 0;
@@ -157,6 +163,61 @@ bool Mirror(const Slot& s) {
 bool DirectInput(int slot, ub::dualsense::InputReport& report, io::DeviceId& id) {
     if (readDevice) return readDevice(slot, report, id);
     return slot == kDirectSlot && direct && direct->read(report);
+}
+
+uint32_t Mapped(uint8_t buttons) {
+    return buttons && direct && direct->map ? direct->map(buttons) : 0;
+}
+uint32_t Edge(const ub::dualsense::InputReport& report, const io::DeviceId& id) {
+    return id.product == ub::dualsense::kProductDualSenseEdge ? Mapped(ub::pad::EdgeButtons(report)) : 0;
+}
+// A paddle is still a press if its ordinary button is already down.
+// As in InUse, release immediately and commit a press only on takeover.
+void ExtraUse(Slot& s, uint32_t buttons, int& activity) {
+    s.extras = buttons;
+    s.heldExtras &= buttons;
+    if (buttons != s.heldExtras) activity = 2;
+}
+bool HasExtras() {
+    const int slot = ub::Shared().active;
+    if (io::DirectSlot(slot)) {
+        ub::dualsense::InputReport r{};
+        io::DeviceId id{};
+        return DirectInput(slot,r,id) && id.product == ub::dualsense::kProductDualSenseEdge;
+    }
+    ub::pad::Extras e{};
+    return unsigned(slot) < 4 && readExtras && (extraRoute.load() & (1u << slot)) && readExtras(e);
+}
+
+// Decide only after all four probes, including arrivals on this pass.
+// Keep the fallback XInput state raw so releasing a paddle can't leave a
+// synthetic press behind if the next game-thread XInput call fails.
+void PollExtras(int* activity, unsigned fresh) {
+    unsigned pads = 0, matched = 0, possible = 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto& s = g_slot[i];
+        if (!s.connected || s.keyboard) continue;
+        pads |= 1u << i;
+        if (s.vid == 0x3537) matched |= 1u << i;
+        // In Xbox One mode Windows may show its own IDs. A pad that is clearly another one never gets the G7's data.
+        if (!s.vid || (s.vid == ub::sony::kMicrosoft && s.pid != ub::sony::kViGEm360)) possible |= 1u << i;
+    }
+    unsigned slots = matched ? matched : pads == possible ? pads : 0;
+    if (slots & (slots-1)) slots = 0; // two candidates, no way to tell
+    ub::pad::Extras e{};
+    const bool live = slots && readExtras(e);
+    // Publish eligibility even when the device hasn't sent its first
+    // report. The game can then take it immediately, between two probes.
+    static bool wasLive;
+    const unsigned before = extraRoute.load(std::memory_order_relaxed);
+    if ((before & 15) != slots || (fresh & slots) || (wasLive && !live))
+        extraRoute.store(((before + 16) & ~15u) | slots);
+    wasLive = live;
+    const uint32_t down = live ? Mapped(e.buttons) : 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        if (fresh & (1u << i)) g_slot[i].heldExtras = 0;
+        ExtraUse(g_slot[i], slots & (1u << i) ? down : 0, activity[i]);
+    }
 }
 
 bool PollDirect(int previous, int* activity, bool& changed, bool& unplugged, double now) {
@@ -199,21 +260,25 @@ bool PollDirect(int previous, int* activity, bool& changed, bool& unplugged, dou
         if (same && fresh) {
             ds.order = old.order;
             ds.reference = old.reference;
+            ds.heldExtras = old.heldExtras;
             ds.clicked = old.clicked;
         }
         retained |= same || (slot == previous && !fresh);
         // Neutral for the game, but only a real release can rearm takeover.
         if (s.report.silent) {
-            ds.st.pad = {};
+            ds.st.pad = ds.native = {};
             continue;
         }
-        const Pad next = ToGamePad(s.report);
-        if (const WORD released = WORD(ds.st.pad.buttons & ~next.buttons)) {
+        const Pad native = ToGamePad(s.report);
+        const uint32_t extra = Edge(s.report,s.id);
+        if (const WORD released = WORD(ds.native.buttons & ~native.buttons)) {
             ds.released = released;
             ds.releasedAt = now;
         }
-        ds.st.pad = next;
+        ds.st.pad = ds.native = native;
+        ub::pad::ApplyButtons(ds.st.pad,extra);
         activity[slot] = fresh && !same ? FirstUse(ds.st.pad, ds.reference) : InUse(ds.st.pad, ds.reference);
+        ExtraUse(ds,extra,activity[slot]);
         if (s.report.touchpadClick && !ds.clicked) activity[slot] = 2;
         ds.clicked = s.report.touchpadClick;
     }
@@ -239,6 +304,7 @@ DWORD WINAPI Poll(LPVOID) {
         short analogLx = 0, analogLy = 0;
         const bool analogActive = analogRead && analogRead(&analogLx, &analogLy);
         int assignedKeys = -1;
+        unsigned fresh = 0;
         for (DWORD i = 0; i < 4; ++i) {
             Slot s; AcquireSRWLockShared(&g_lock); s = g_slot[i]; ReleaseSRWLockShared(&g_lock);
             if (!s.connected && !arrived && now < s.probeAt) continue;
@@ -274,10 +340,12 @@ DWORD WINAPI Poll(LPVOID) {
                     assignedKeys = int(i);
                 }
                 activity[i] = s.connected ? InUse(st.pad, s.reference) : FirstUse(st.pad, s.reference);
+                if (!s.connected) fresh |= 1u << i;
                 s.connected = true; s.st = st;
             }
             AcquireSRWLockExclusive(&g_lock); g_slot[i] = s; ReleaseSRWLockExclusive(&g_lock);
         }
+        if (readExtras) PollExtras(activity, fresh);
         g_directKeys.store(assignedKeys, std::memory_order_relaxed);
         {
             Slot vs; AcquireSRWLockShared(&g_lock); vs = g_slot[kVirtualKbSlot]; ReleaseSRWLockShared(&g_lock);
@@ -337,6 +405,7 @@ DWORD WINAPI Poll(LPVOID) {
                     if (g_slot[j].connected && Echo(slot, g_slot[j], now)) hide = true;
             if (hide) {
                 slot.reference = slot.st.pad;
+                slot.heldExtras = slot.extras;
                 slot.order = 0;
                 continue;
             }
@@ -351,6 +420,7 @@ DWORD WINAPI Poll(LPVOID) {
         if (strongest) {
             g_slot[best].order = ++g_order;
             g_slot[best].reference = g_slot[best].st.pad;
+            g_slot[best].heldExtras = g_slot[best].extras;
         }
         if (strongest || unplugged || (best >= 0 && best != previous && g_slot[best].keyboard))
             InterlockedExchange(&ub::Shared().padLast, strongest && !g_slot[best].keyboard);
@@ -377,16 +447,27 @@ DWORD WINAPI Poll(LPVOID) {
     return 0;
 }
 
+// Do not carry a swipe through a short switch to a pad with no motion
+// source. Only the game's slot zero owns this state.
+bool looking;
+void StopLook() {
+    if (looking && direct && direct->look) direct->look(-1,0,{},false);
+    looking = false;
+}
+
 // The game's only XInputGetState call. Its slot 0 is the player. A connected pad answers in 2.4 us (empty slots take 84), so it is asked at this very
 // moment. What the thread saw last can be 1 ms old, and is the answer only if the pad has just gone away.
 DWORD WINAPI GameGetState(DWORD index, State* out) {
+    ub::slow::Scope in(ub::Shared().watch.game, "XInputGetState");
     if (!g_running) return originalGet(index, out);
     LONG a = ub::Shared().active;
-    if (index != 0 || a < 0 || a >= kTotalSlots) return ERROR_DEVICE_NOT_CONNECTED;
+    if (index != 0) return ERROR_DEVICE_NOT_CONNECTED;
+    if (a < 0 || a >= kTotalSlots) { StopLook(); return ERROR_DEVICE_NOT_CONNECTED; }
 #ifndef UB_RELEASE
     const bool measuring = direct && direct->observe;
     const double start = measuring ? ub::Now() : 0;
     if (measuring && a == 1 && ub::Shared().testPad && ub::Shared().testPad(out)) {
+        StopLook();
         ShapePad(out->pad);
         direct->observe(out->pad, ub::Now() - start);
         return ERROR_SUCCESS;
@@ -395,9 +476,18 @@ DWORD WINAPI GameGetState(DWORD index, State* out) {
     if (io::DirectSlot(a)) {
         ub::dualsense::InputReport report{};
         io::DeviceId id{};
-        if (!DirectInput(a, report, id)) return ERROR_DEVICE_NOT_CONNECTED;
+        if (!DirectInput(a, report, id)) { StopLook(); return ERROR_DEVICE_NOT_CONNECTED; }
         out->packet = report.counter + (report.silent ? 256u : 0u);
         out->pad = ToGamePad(report);
+        ub::pad::ApplyButtons(out->pad,Edge(report,id));
+        if (direct && direct->trigger) {
+            report.r2 = out->pad.rt;
+            out->pad.rt = direct->trigger(a, report);
+        }
+        if (direct && direct->look) {
+            direct->look(a, id.session, report.look, report.touchpadClick);
+            looking = true;
+        }
         ShapePad(out->pad);
 #ifndef UB_RELEASE
         if (measuring) direct->observe(out->pad, ub::Now() - start);
@@ -405,6 +495,7 @@ DWORD WINAPI GameGetState(DWORD index, State* out) {
         return ERROR_SUCCESS;
     }
     if (a == kVirtualKbSlot) {
+        StopLook();
         short lx = 0, ly = 0;
         if (!analogRead || !analogRead(&lx, &ly)) return ERROR_DEVICE_NOT_CONNECTED;
         *out = State{};
@@ -419,6 +510,7 @@ DWORD WINAPI GameGetState(DWORD index, State* out) {
         ok = g_slot[a].connected; *out = g_slot[a].st;
         ReleaseSRWLockShared(&g_lock);
     }
+    bool motion = false;
     if (ok) {
         if (g_kbSlot[a].load(std::memory_order_relaxed)) {
             short lx = 0, ly = 0;
@@ -427,12 +519,24 @@ DWORD WINAPI GameGetState(DWORD index, State* out) {
                 out->pad.ly = ly;
             }
         } else {
+            const unsigned route = extraRoute.load();
+            ub::pad::Extras e{};
+            if (readExtras && (route & (1u << a)) && readExtras(e)) {
+                ub::pad::ApplyButtons(out->pad, Mapped(e.buttons));
+                if (direct && direct->look) {
+                    direct->look(a, route >> 4, e.look, false);
+                    motion = true;
+                }
+            }
             ShapePad(out->pad);
         }
     }
+    if (motion) looking = true;
+    else StopLook();
     return ok ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
 DWORD WINAPI GameSetState(DWORD index, Vib* v) {
+    ub::slow::Scope in(ub::Shared().watch.game, "XInputSetState");
     if (!g_running) {
         // The first poll can finish during the driver call. Publish the raw
         // slot under the takeover lock or stop it ourselves if routing changed.
@@ -477,11 +581,13 @@ bool Early() {
     if (!xGet || !xSet) return false;
     bool ok = ub::HookImport("XINPUT1_3.dll", (const char*)2, (void*)GameGetState, (void**)&originalGet)
            && ub::HookImport("XINPUT1_3.dll", (const char*)3, (void*)GameSetState, (void**)&originalSet);
-    return ok && ub::Offer("XInput.PadVendor", (void*)PadVendor) && ub::Offer("XInput.PadSony", (void*)PadSony);
+    return ok && ub::Offer("XInput.PadVendor", (void*)PadVendor) && ub::Offer("XInput.PadSony", (void*)PadSony) &&
+           ub::Offer("XInput.HasExtras", (void*)HasExtras);
 }
 void Ready() {
     direct = (const ub::dualsense::PadServices*)ub::Want("Controller.Pad");
     readDevice = (io::ReadSlot)ub::Want("Controller.ReadDevice");
+    readExtras = (ub::pad::ReadExtras)ub::Want("GameSir.Read");
     analogRead = (AnalogRead_t)ub::Want("AnalogKeys.Read");
     analogDevicesChanged = (DevicesChanged_t)ub::Want("AnalogKeys.DevicesChanged");
     analogTakeListChanged = (TakeListChanged_t)ub::Want("AnalogKeys.TakeListChanged");

@@ -521,11 +521,12 @@ bool Parameters(Row* c, const Site& site, void* v) {
     Vec dx = right*(2.f/(w*proj[0][0])), dy = up*(-2.f/(h*proj[1][1]));
     c[0] = {eye,distance};
     c[1] = {normal,407};
-    c[2] = {dx,0};
-    c[3] = {dy,0};
-    c[4] = {forward + dx*(.5f-x-w*.5f*(1+proj[2][0])) + dy*(.5f-y-h*.5f*(1-proj[2][1])),0};
-    c[5] = {site.lower,0};
-    c[6] = {site.upper,0};
+    const Vec centre = site.Center();
+    c[2] = {dx,centre.x};
+    c[3] = {dy,centre.y};
+    c[4] = {forward + dx*(.5f-x-w*.5f*(1+proj[2][0])) + dy*(.5f-y-h*.5f*(1-proj[2][1])),centre.z};
+    c[5] = {site.lower,1.f/dx.Dot(dx)};
+    c[6] = {site.upper,1.f/dy.Dot(dy)};
     return true;
 }
 

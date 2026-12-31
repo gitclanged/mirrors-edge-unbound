@@ -417,3 +417,28 @@ Glass patches of 8 x 8 pixels on the floor, followed from picture to picture, ga
 
 Speed, 8 to 20 s, while other programs were busy: 629.5 and 603.3 FPS (1 % low 360, 342) before both changes, 619.9 and 602.3 (366, 349) after. Input delay 4.64 ms
 before, 4.67 ms after, one run each. Not looked at: glass in other levels.
+
+## Ground fog
+
+The storm drain's fog (`GroundFog_high_movement`, up to 6,484 particles) slides over the floor. PhysXCore 2.8.0.7 (`+184B40`) raises a floor friction of zero to 0.001 *per contact step*, so more steps per second stop it sooner. Measured offline with the game's own library, mean speed over 20 s after a push of 15 uu/s:
+
+| Steps per second | Before | Now |
+|---:|---:|---:|
+| 62 | 2.076 | 2.076 |
+| 144 | 1.716 | 2.086 |
+| 500 | 0.990 | 2.087 |
+| 1000 | 0.634 | 2.088 |
+
+`src/phys/effects.cpp` (`GroundFog`, `FogClock`) gives such fluids a PhysX compartment of their own at the original 62 Hz. Glass, sparks and smoke in the air keep their own clock. `SpriteStep` in `src/phys/debris.cpp` draws the fog in between.
+
+On screen (`Gate1` checkpoint, 2560×1440, 20 s, one pair each) the speed of the fog changed less than from one run to the next, because the full fog had held the effects at 75 to 79 steps per second anyway. What the change brings there:
+
+| | Before | Now |
+|---|---:|---:|
+| Effects steps per second, limit 500 | 79 | 172 |
+| Effects steps per second, no limit | 76 | 168 |
+| Average / 1 % low, limit 500 | 500 / 432 | 500 / 434 |
+| Average / 1 % low, no limit | 684 / 563 | 689 / 561 |
+| 1 % low with a glass burst, limit 500 | 355 | 370 |
+
+The original game fell to 37 FPS at this place on the same PC. It gives the effects at most 0.02 s per picture, so its fog ran at 0.70 to 0.75 of real time and drifted longer: 0.72 uu/s after 12 s, against 0.22 to 0.33 in the mod. At a real 62 FPS the fog slows down as it does here. All fog is at rest after about 20 s until something pushes it, and its sprites keep turning.

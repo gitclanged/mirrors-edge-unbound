@@ -66,13 +66,15 @@ public:
         while (ok && now < to) put(zero, size_t(std::min<uint64_t>(sizeof zero, to - now)));
     }
     // last: what else is to be done with the finished file before anybody sees it
-    bool finish(void (*last)(const std::filesystem::path&) = nullptr) {
+    bool finish(void (*last)(const std::filesystem::path&) = nullptr,
+                bool (*allowed)(const std::filesystem::path&) = nullptr) {
         if (!f) return false;
         ok = ok && !fflush(f) && !_commit(_fileno(f));
         ok = !fclose(f) && ok;
         f = nullptr;
         if (ok && last) last(temp);
         for (int i = 0; ok && i < 20; ++i) { // a scanner may hold one of them just now
+            if (allowed && !allowed(end)) break;
             if (replace(temp, end)) return true;
             Sleep(100);
         }

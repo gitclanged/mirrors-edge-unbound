@@ -1,0 +1,35 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) readonly  uniform image2D imgInColor;
+layout(set = 0, binding = 1, rg16f)   readonly  uniform image2D imgMotion;
+layout(set = 0, binding = 2, r32f)    readonly  uniform image2D imgDepth;
+layout(set = 0, binding = 3, r8)      readonly  uniform image2D imgMask;
+layout(set = 0, binding = 4, rgba16f) writeonly uniform image2D imgOutColor;
+
+layout(push_constant) uniform Push {
+    uint frameIndex;
+    uint width;
+    uint height;
+    uint stride;
+    uint ringTag;
+} pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy * pc.stride;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    ivec2 p = ivec2(gid);
+    vec4 c   = imageLoad(imgInColor, p);
+    vec2 mv  = imageLoad(imgMotion,  p).xy;
+    float dp = imageLoad(imgDepth,   p).x;
+    uint mk  = uint(floor(imageLoad(imgMask, p).x * 255.0 + 0.5));
+
+    uint r0 = (uint(c.x + 0.5) + uint(mv.x + 0.5) + mk) & 1023u;
+    uint r1 = (uint(c.y + 0.5) + uint(mv.y + 0.5) + (uint(dp + 0.5) & 1023u)) & 1023u;
+    uint r2 = (uint(c.z + 0.5) + pc.ringTag) & 1023u;
+    uint r3 = (uint(c.w + 0.5) ^ (pc.frameIndex & 1023u)) & 1023u;
+
+    imageStore(imgOutColor, p, vec4(float(r0), float(r1), float(r2), float(r3)));
+}

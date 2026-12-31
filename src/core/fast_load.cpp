@@ -37,6 +37,7 @@ double Ms(i64 ticks) {
 Counter probes, matches, projected, probeTicks;
 HRESULT WINAPI DeviceIds(IWbemServices* services, BSTR name, long flags,
                          IWbemContext* context, IEnumWbemClassObject** result) {
+    ub::slow::Scope in(ub::Shared().watch.game, "WMI device query");
     if (!flags && !context && name && !wcscmp(name, L"Win32_PNPEntity")) {
         BSTR language = SysAllocString(L"WQL");
         BSTR query = SysAllocString(L"SELECT DeviceID FROM Win32_PNPEntity");

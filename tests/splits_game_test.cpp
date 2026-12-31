@@ -21,6 +21,77 @@ Event StartAt(int64_t now, int chapter = -1, bool fixed = false) {
     }
     return e;
 }
+void TogglePanel() {
+    Worker w;
+    w.wake = CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    assert(w.wake);
+    auto& s = w.session;
+    assert(!s.pipe.IsEnabled());
+    auto drain = [&] {
+        while (w.read.load() != w.write.load()) s.Handle(w.queue[w.read++ % Worker::capacity]);
+        assert(!w.overflow);
+    };
+    auto panel = [&](bool on,int64_t now=0,int64_t game=-1) {
+        worker = &w;
+        Event opt{Kind::Options,now,game};
+        opt.panel = panelOn = on;
+        capture.Options(w,opt);
+        drain();
+    };
+    capture.Record(StartAt(1000000,0,true));
+    capture.Record({Kind::Checkpoint,2000000,-1,"Roof"});
+    capture.Record({Kind::Loading,3000000});
+    assert(!capture.active && !w.write && capture.count==3);
+    panel(true,5000000);
+    assert(s.show && s.local.timer->Elapsed()==2000000 && s.whole.timer->Elapsed()==2000000);
+    assert(s.local.timer->CurrentRun().times[0].gameUs==1000000);
+    assert(s.local.timer->CurrentRun().mode==kMode62);
+    unsigned revision = s.revision;
+    panel(false);
+    capture.Record({Kind::Resume,6000000});
+    capture.Record({Kind::Checkpoint,8000000,-1,"Door"});
+    panel(true,10000000);
+    assert(s.revision!=revision && s.revision==w.bitmap.requestedRevision);
+    assert(s.local.timer->Elapsed()==6000000 && s.local.timer->Elapsed(Clock::Real)==9000000);
+    assert(s.local.timer->CurrentRun().times[1].gameUs==4000000);
+    assert(s.local.timer->GetRoute().attempts==1 && !s.sending);
+    panel(false);
+    capture.Record({Kind::Finish,11000000});
+    drain();
+    assert(!s.local.timer && !s.whole.timer);
+
+    capture.Record(StartAt(12000000));
+    capture.Record({Kind::Checkpoint,14000000,1550000,"Gate"});
+    panel(false);
+    assert(!capture.active && !s.local.timer && capture.count==2);
+    panel(true,16000000,3123456);
+    assert(s.local.timer->Elapsed()==3123456 && s.local.timer->CurrentRun().times[0].gameUs==1550000);
+    capture.Record({Kind::Finish,18000000,4789123});
+    drain();
+    assert(s.local.timer->IsFinished() && s.local.timer->Elapsed()==4789123);
+    panel(false);
+    capture.Leave();
+    auto race = StartAt(20000000,2);
+    race.race = true;
+    capture.Record(race);
+    Event join{Kind::Options,23000000,1432567};
+    join.panel = panelOn = true;
+    join.send = true;
+    capture.Options(w,join);
+    drain();
+    assert(s.local.timer->Elapsed()==1432567 && !s.whole.timer);
+    assert(!s.sending && s.pipe.IsEnabled() && s.pipe.SetPipeName(L"\\\\.\\pipe\\unused-cold-join"));
+    panel(false);
+    capture.Leave();
+    capture.Record(StartAt(0));
+    for (unsigned i=0; i<std::size(capture.prefix); ++i)
+        capture.Record({Kind::Checkpoint,i,0,"Gate"});
+    panel(true,30000000,1000000);
+    assert(!s.local.timer && !capture.active);
+    panel(false);
+    worker = nullptr;
+    CloseHandle(w.wake);
+}
 void Trials(Session& s) {
     for (int i = 0; i < 2; ++i) {
         const int64_t base = 40000000LL*i;
@@ -53,6 +124,38 @@ void Trials(Session& s) {
         assert(route.runs.size()==(!strcmp(mode,kMode62) ? 1u : 2u));
         assert(route.runs[0].finished==!!strcmp(mode,kMode62));
     }
+}
+void Console(Session& s) {
+    Ready();
+    Worker w;
+    w.wake = CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    assert(w.wake && ub::consoleOpened);
+    worker = &w;
+    enabled = true;
+    source.game = &s;
+    source.running = true;
+    source.race = true;
+    ub::consoleOpened(&s);
+    source.race = false;
+    source.trial = true;
+    ub::consoleOpened(&s);
+    source.trial = false;
+    ub::consoleOpened(&w);
+    assert(source.running && !w.write.load());
+    s.Handle(StartAt(0,0));
+    s.Handle({Kind::Checkpoint,1000000,-1,"Office"});
+    ub::consoleOpened(&s);
+    assert(!source.running && source.game == &s && w.write.load() == 1);
+    assert(w.queue[0].kind == Kind::Discard);
+    s.Handle(w.queue[0]);
+    s.Handle({Kind::Finish,2000000});
+    assert(!s.local.timer && !s.whole.timer);
+    assert(s.history.routes.at(s.local.path).runs.empty());
+    assert(s.history.routes.at(s.whole.path).runs.empty());
+    source = {};
+    enabled = false;
+    worker = nullptr;
+    CloseHandle(w.wake);
 }
 void Chapters(Session& s) {
     for (int chapter=0; chapter<int(std::size(chapters)); ++chapter) {
@@ -228,12 +331,14 @@ void LocalPipe() {
 }
 }
 int main() {
+    TogglePanel();
     Session s;
     auto folder = std::filesystem::absolute("build")/("ub-splits-game-"+std::to_string(GetCurrentProcessId()));
     assert(std::filesystem::create_directory(folder));
     s.history.folder=folder;
     s.pipe.SetEnabled(false);
     Trials(s);
+    Console(s);
     Chapters(s);
     Locked(s);
     LabelsAndFutureFile(s);

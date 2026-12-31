@@ -34,6 +34,7 @@ struct ActionResult {
     std::vector<std::wstring> warnings;
     std::vector<std::wstring> keptFiles;
     std::vector<std::wstring> restoredFiles;
+    unsigned                  installedParts{};
 };
 
 // Progress callback: percent [0..100], message line.

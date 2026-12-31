@@ -16,6 +16,7 @@ struct Object {
 };
 
 struct Loaded2D { // a texture with its mips, linear values
+    std::string path;
     TextureInfo info;
     std::array<float, 256> curve[4];
 };
@@ -38,6 +39,7 @@ struct TextureStore {
             if (f != textures.end()) { f->second.used = ++clock; return f->second.tex; }
         }
         auto t = std::make_shared<Loaded2D>();
+        t->path = key;
         t->info = readTexture(lib, *o.pkg, o.id, 2 * limit, true);
         for (int c = 0; c < 4; ++c)
             for (int i = 0; i < 256; ++i) {

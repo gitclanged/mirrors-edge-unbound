@@ -15,6 +15,7 @@
 #include <dbt.h>
 
 #include "dualsense.h"
+#include "pad_motion.h"
 #include "input_power.h"
 
 #include <atomic>
@@ -117,7 +118,7 @@ struct EnumResult {
 constexpr int kMaxPads = 16;
 constexpr int kEndSlot = kDirectSlot + kMaxPads;
 constexpr bool DirectSlot(int slot) { return slot >= kDirectSlot && slot < kEndSlot; }
-struct DeviceId { uint64_t serial{}; unsigned session{}; };
+struct DeviceId { uint64_t serial{}; unsigned session{}; uint16_t product{}; };
 using ReadSlot = bool(*)(int, InputReport&, DeviceId&);
 
 // Raw Input order changes on hotplug. Reserve surviving paths before reusing holes.
@@ -306,10 +307,12 @@ inline bool SendStatePacket(HANDLE h, HANDLE ovEvent, bool bluetooth, USHORT cap
 
 using LogCallback = void(*)(const char* line);
 
-// Asks for Bluetooth feature report 0x05 with caps.FeatureReportByteLength bytes first
-// and, if that fails, with 41 bytes (kBtFeature05Bytes); logs once if both fail.
+// Bluetooth also needs this request to enable extended input. A cable
+// failure only leaves the sensors on their nominal scales.
 inline bool RequestBtFeature05(HANDLE h, USHORT capsFeatureLen, HidD_GetFeature_t getFeature,
-                               bool& loggedFail, LogCallback log) {
+                               bool& loggedFail, LogCallback log, pad::Calibration* calibration = nullptr,
+                               bool bluetooth = true) {
+    if (calibration) *calibration = {};
     uint8_t stackBuf[kMaxHidReportBytes]{};
     std::vector<uint8_t> heapBuf;
     const size_t bufLen = std::max<size_t>(capsFeatureLen, kBtFeature05Bytes);
@@ -319,15 +322,18 @@ inline bool RequestBtFeature05(HANDLE h, USHORT capsFeatureLen, HidD_GetFeature_
         buf = heapBuf.data();
     }
 
-    if (getFeature && capsFeatureLen > 0) {
+    auto request = [&](ULONG size) {
         buf[0] = kBtCalibrationFeatureId;
-        if (getFeature(h, buf, static_cast<ULONG>(capsFeatureLen))) return true;
+        if (!getFeature(h, buf, size)) return false;
+        if (calibration) calibration->Decode(buf, size);
+        return true;
+    };
+    if (getFeature && capsFeatureLen > 0) {
+        if (request(capsFeatureLen)) return true;
         std::memset(buf, 0, bufLen);
     }
-    if (getFeature) {
-        buf[0] = kBtCalibrationFeatureId;
-        if (getFeature(h, buf, static_cast<ULONG>(kBtFeature05Bytes))) return true;
-    }
+    if (!bluetooth) return false;
+    if (getFeature && request(ULONG(kBtFeature05Bytes))) return true;
 
     if (!loggedFail) {
         loggedFail = true;
@@ -413,6 +419,7 @@ struct ControllerOptions {
 #ifndef UB_RELEASE
     const TestDevice* test{};
 #endif
+    const std::atomic<unsigned>* motion{};
 };
 
 struct SoundStats {
@@ -499,7 +506,7 @@ public:
     }
     DeviceId Id() const {
         const unsigned session = Session();
-        return {m_serial.load(), session};
+        return {m_serial.load(), session, ProductId()};
     }
 
     bool IsConnected() const { return m_connected.load(); }
@@ -600,6 +607,7 @@ public:
             out.bluetooth = sample.report.bluetooth;
             out.buttons[0] = 8; // neutral hat, zero means up
             out.counter = sample.report.counter;
+            out.look = sample.report.look;
         }
         return true;
     }
@@ -678,6 +686,7 @@ private:
         const HANDLE waits[] = { self.m_readerStop, event };
         uint8_t buf[kMaxHidReportBytes]{};
         InputGap before{};
+        pad::ReaderMotion motion;
         DWORD last{};
         bool proven = false;
         while (WaitForSingleObject(self.m_readerStop, 0) == WAIT_TIMEOUT) {
@@ -709,6 +718,15 @@ private:
                 s.when = GetTickCount();
                 const DWORD elapsed = proven ? s.when - last : 0;
                 if (elapsed >= kLostMs) break;
+                const unsigned want = self.m_opts.motion ? self.m_opts.motion->load(std::memory_order_relaxed) : 0;
+                if (want) {
+                    const auto* common = buf + (s.report.bluetooth ? 2 : 1);
+                    motion.Update(s.report, common, self.m_calibration, want, (want & pad::Finger) ? SteadyNowSec() : 0,
+                                  elapsed > 50);
+                } else {
+                    motion.enabled = 0;
+                    s.report.look = motion.sum; // stay continuous even if a menu change races this publication
+                }
                 s.session = self.Session();
                 const InputGap prior = before;
                 last = s.when;
@@ -795,9 +813,8 @@ private:
             return false;
         }
         m_bluetooth = DetectBluetoothTransport(found.path, caps);
-        if (IsBluetooth()) {
-            RequestBtFeature05(h, caps.FeatureReportByteLength, hid.getFeature, m_loggedFeature05Fail, m_opts.log);
-        }
+        RequestBtFeature05(h, caps.FeatureReportByteLength, hid.getFeature, m_loggedFeature05Fail, m_opts.log,
+                           &m_calibration, IsBluetooth());
         if (m_opts.multiple) m_serial = Serial(h, caps.FeatureReportByteLength, hid.getFeature);
         if (!IsBluetooth() && m_opts.cablePath) m_opts.cablePath(m_index, found.path.c_str());
         m_inLen = caps.InputReportByteLength;
@@ -1074,6 +1091,7 @@ private:
     static constexpr int kSoundQueue = 3, kSoundFails = 5;
 
     ControllerOptions m_opts{};
+    pad::Calibration m_calibration{}; // set before starting the reader for each handle
     int m_index{};
     PathList m_paths{};
     EnumResult m_path{};

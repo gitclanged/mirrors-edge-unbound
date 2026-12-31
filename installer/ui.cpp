@@ -2,6 +2,7 @@
 #include "detect.h"
 #include "ini_merge.h"
 #include "resource.h"
+#include "startup.h"
 #include "util.h"
 #include "version.h"
 #include "ui_art.h"
@@ -84,11 +85,12 @@ void Describe(HWND control, MSAAPROPID property, const wchar_t* text) {
 }
 
 
-enum class Page { Main, Parts, Folder, Licences, Review, Mods, Remove, Working, Result };
+enum class Page { Main, Parts, Folder, Licences, Review, Mods, Remove, Working, Result, Startup };
+constexpr UINT_PTR startupTimer = 1;
 enum Id {
     Install = 100, Parts, Folder, Repair, Uninstall, Licences, Close, Details,
     Defaults, Accept, Cancel, Browse, Check, KeepMaps, RemoveMaps, Back,
-    Path, Text, Location, FirstPart
+    StartGame, Path, Text, Location, FirstPart
 };
 constexpr int partCount = static_cast<int>(std::size(ub::parts::choices));
 constexpr int settings = FirstPart + partCount;
@@ -133,6 +135,11 @@ struct InstallerWindow {
     Page page = Page::Main;
     ActionKind action{};
     std::wstring path, log, title, section, message, outcome, reading, stage;
+    startup::Log previousLog;
+    startup::Result startupResult;
+    unsigned installedParts{};
+    bool offerLaunch{};
+    ULONGLONG checkUntil{};
     std::thread worker;
     std::atomic<unsigned> inspectGen{};
 
@@ -268,6 +275,8 @@ struct InstallerWindow {
             text += L"\r\nUnbound " + info.installedVersion + L" is installed.";
             text += launchOpt.resetIni ? L" Updating resets unbound.ini." : L" Updating keeps your unbound.ini settings.";
         }
+        for (const auto& file : info.repairFiles)
+            text += L"\r\nMissing or changed. Run Repair for " + file + L".";
         if (info.interruptedInstall) text += L"\r\nInstallation was interrupted. Resume, repair or uninstall.";
         if (info.gameRunning) text += L"\r\nClose the game, then choose Check Again.";
         if (info.needsAdmin) text += L"\r\nAdministrator permission is needed to write to this folder.";
@@ -412,6 +421,7 @@ struct InstallerWindow {
     }
 
     void Show(Page next, int focus = 0) {
+        if (page == Page::Startup && next != page) KillTimer(hwnd,startupTimer);
         layingOut = true;
         for (auto& item : items) ShowWindow(item.window, SW_HIDE);
         items.clear();
@@ -457,7 +467,7 @@ struct InstallerWindow {
         case Page::Remove:
             title = L"UNINSTALL";
             message = L"Remove Unbound and the prepared maps?\n\n"
-                      L"The maps in %LOCALAPPDATA%\\Unbound\\city take up about 4.4 GB for a full set. "
+                      L"The maps in %LOCALAPPDATA%\\Unbound\\city take up about 4.5 GB for a full set. "
                       L"All buildings can prepare them again.\n\n"
                       L"Setup leaves any folder you chose with CityFolder in unbound.ini untouched.";
             Buttons({{RemoveMaps,L"REMOVE ALL"}, {KeepMaps,L"KEEP MAPS"}, {Cancel,L"CANCEL"}});
@@ -473,7 +483,16 @@ struct InstallerWindow {
             title = failed ? L"FAILED" : L"DONE";
             message = outcome;
             if (details) Read(log, L"Installation log", {122,225,714,214}, true);
-            Buttons({{Details,details ? L"HIDE DETAILS" : L"DETAILS"}, {Back,L"BACK"}, {Close,L"CLOSE"}});
+            if (!failed && action != ActionKind::Uninstall)
+                Buttons({{StartGame,offerLaunch ? L"START THE GAME" : L"CHECK STARTUP"},
+                         {Details,details ? L"HIDE DETAILS" : L"DETAILS"}, {Back,L"BACK"}, {Close,L"CLOSE"}});
+            else Buttons({{Details,details ? L"HIDE DETAILS" : L"DETAILS"}, {Back,L"BACK"}, {Close,L"CLOSE"}});
+            break;
+        case Page::Startup:
+            title = L"FIRST START";
+            message = startupResult.summary;
+            Read(startupResult.details,L"Startup report",{122,199,714,240});
+            Buttons({{Check,L"CHECK AGAIN"}, {Back,L"BACK"}, {Close,L"CLOSE"}});
             break;
         }
         SetWindowTextW(heading, (section + L" " + title).c_str());
@@ -593,11 +612,40 @@ struct InstallerWindow {
             inspection.unboundInstalled ? (launchOpt.resetIni ? L"Unbound was updated and your settings were reset." :
                                             L"Unbound was updated and your settings were kept.") :
             L"Unbound has been installed.";
-        if (!failed && action != ActionKind::Uninstall)
-            outcome += L"\n\nStart the game through Steam, then open Options \u2192 UNBOUND.";
+        if (!failed && action != ActionKind::Uninstall) {
+            installedParts = result.installedParts;
+            if (!preview) previousLog = startup::ReadLog(inspection.binariesDir);
+            // Never start Steam or the game with Setup's admin rights.
+            offerLaunch = !IsProcessElevated() && !previousLog.blocked;
+            outcome += offerLaunch ? L"\nStart the game through Steam here to check Unbound." :
+                                     L"\nStart the game in Steam, then choose Check Startup.";
+        }
         if (!result.summary.empty() && log.find(result.summary) == std::wstring::npos) AppendLog(result.summary);
         selection.reset();
         Show(Page::Result, Close);
+    }
+
+    void CheckStartup(bool begin, bool launch = false) {
+        if (preview) return;
+        if (begin) checkUntil = GetTickCount64() + 120000;
+        auto& bins = inspection.binariesDir;
+        auto result = startup::Check(previousLog,startup::ReadLog(bins),GetTickCount64() >= checkUntil);
+        if (auto missing = startup::Missing(bins,installedParts); !missing.empty()) {
+            result = {L"Check the installed files.",missing,true};
+        } else if (launch && !result.done && !IsGameProcessRunning(inspection.exePath)) {
+            offerLaunch = false;
+            if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd,L"open",L"steam://rungameid/17410",
+                                                        nullptr,nullptr,SW_SHOWNORMAL)) <= 32)
+                result = {L"Setup couldn't open Steam.",L"Open Steam, start Mirror's Edge and choose Check Again.",true};
+        }
+        if (begin && !result.done && !SetTimer(hwnd,startupTimer,1000,nullptr))
+            result = {L"Automatic checks are unavailable.",L"Choose Check Again at the main menu.",true};
+        if (result.done) KillTimer(hwnd,startupTimer);
+        else result = {L"Waiting for Unbound to start.",
+                       L"Start the game in Steam if it isn't open. Setup checks this folder for two minutes.\r\n\r\n" + bins,false};
+        if (!begin && !result.done) return;
+        startupResult = std::move(result);
+        Show(Page::Startup,begin ? Close : active);
     }
 
     void OpenLicences() {
@@ -623,6 +671,7 @@ struct InstallerWindow {
             return;
         }
         switch (id) {
+        case StartGame: CheckStartup(true,offerLaunch); break;
         case Install: StartAction(ActionKind::Install); break;
         case Repair: StartAction(ActionKind::Repair); break;
         case Uninstall: StartAction(ActionKind::Uninstall); break;
@@ -655,6 +704,7 @@ struct InstallerWindow {
         }
         case Path:
         case Check: {
+            if (page == Page::Startup) { CheckStartup(true); break; }
             if (page == Page::Main) {
                 StartInspection(path);
                 break;
@@ -681,7 +731,8 @@ struct InstallerWindow {
             break;
         case Back:
         case Cancel:
-            if (page == Page::Result) StartInspection(path);
+            if (page == Page::Startup) Show(Page::Result,StartGame);
+            else if (page == Page::Result) StartInspection(path);
             else Show(Page::Main, page == Page::Parts ? Parts : page == Page::Folder ? Folder :
                       page == Page::Licences ? Licences : page == Page::Review ? Details :
                       page == Page::Remove ? Uninstall : action == ActionKind::Repair ? Repair : Install);
@@ -884,6 +935,9 @@ struct InstallerWindow {
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_CREATE: Create(); return 0;
+        case WM_TIMER:
+            if (wp == startupTimer && page == Page::Startup && !startupResult.done) CheckStartup(false);
+            return 0;
         case WM_ACTIVATE:
             if (LOWORD(wp) != WA_INACTIVE && inspectReady && inspection.gameRunning)
                 StartInspection(path, true);

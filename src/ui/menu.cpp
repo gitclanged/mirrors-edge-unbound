@@ -11,6 +11,8 @@
 #include <cstring>
 #include <cwchar>
 #include <iterator>
+#include <string>
+#include <vector>
 #ifndef UB_MENU_TEST
 #include <unknwn.h>
 #endif
@@ -24,7 +26,9 @@ constexpr Choice limits[] = {
 constexpr Choice soundModes[] = {{"0", L"Original"}, {"1", L"On"}};
 constexpr Choice toggle[] = {{"0", L"Off"}, {"1", L"On"}};
 constexpr Choice mouseSmoothing[] = {{"auto", L"Automatic"}, {"0", L"Off"}, {"1", L"On"}};
-constexpr Choice smoothingMethods[] = {{"0", L"Off"}, {"1", L"SMAA"}, {"3", L"FSR 3.1"}};
+constexpr Choice smoothingMethods[] = {
+    {"0", L"Off"}, {"1", L"SMAA"}, {"3", L"FSR 3.1"}, {"4", L"FSR 4"}, {"5", L"DLSS"}, {"6", L"XeSS"}
+};
 constexpr Choice targets[] = {
     {"0", L"Off"}, {"60", L"60"}, {"120", L"120"}, {"144", L"144"}, {"240", L"240"},
     {"360", L"360"}, {"500", L"500"}, {"700", L"700"}, {"1000", L"1000"}
@@ -41,7 +45,13 @@ constexpr Choice stickDeadZones[] = {{"-1", L"Original"}, {"0", L"0%"}, {"5", L"
     {"20", L"20%"}, {"25", L"25%"}, {"30", L"30%"}, {"35", L"35%"}, {"40", L"40%"}};
 constexpr Choice lookCurves[] = {{"100", L"1.0 (linear)"}, {"125", L"1.25"}, {"150", L"1.5"}, {"175", L"1.75"}, {"200", L"2.0"}, {"250", L"2.5"}, {"300", L"3.0"}};
 constexpr Choice lookSpeeds[] = {{"25", L"25%"}, {"40", L"40%"}, {"50", L"50%"}, {"60", L"60%"}, {"75", L"75%"}, {"85", L"85%"}, {"100", L"100%"}};
-constexpr Choice centreDots[] = {{"0", L"Off"}, {"50", L"50%"}, {"75", L"75%"}, {"100", L"100%"}, {"125", L"125%"}, {"150", L"150%"}, {"200", L"200%"}};
+constexpr Choice percents[] = {{"0", L"Off"}, {"50", L"50%"}, {"75", L"75%"}, {"100", L"100%"}, {"125", L"125%"}, {"150", L"150%"}, {"200", L"200%"}};
+constexpr Choice gyroSpeeds[] = {{"0", L"Off"}, {"1", L"1x"}, {"1.5", L"1.5x"}, {"2", L"2x"}, {"3", L"3x"}, {"4", L"4x"}, {"5", L"5x"}};
+constexpr Choice padButtons[] = {
+    {"0", L"Off"}, {"a", L"A"}, {"b", L"B"}, {"x", L"X"}, {"y", L"Y"}, {"lb", L"LB"}, {"rb", L"RB"},
+    {"lt", L"LT"}, {"rt", L"RT"}, {"back", L"Back"}, {"start", L"Start"}, {"l3", L"L3"}, {"r3", L"R3"},
+    {"up", L"Up"}, {"down", L"Down"}, {"left", L"Left"}, {"right", L"Right"}
+};
 constexpr Choice countdowns[] = {{"1", L"2 seconds"}, {"2", L"3 seconds"}, {"3", L"4 seconds"}};
 constexpr Choice backups[] = {{"1", L"1"}, {"3", L"3"}, {"5", L"5"}, {"10", L"10"}, {"20", L"20"}};
 constexpr Choice connections[] = {{"0", L"Ask as before"}, {"1", L"Offline at once"}};
@@ -60,7 +70,8 @@ constexpr Choice views[] = {
 constexpr Choice cutscenes[] = {{"0", L"Original"}, {"1", L"Same as game"}};
 constexpr Choice brightness[] = {{"0", L"Auto"}, {"80", L"80 nits"}, {"120", L"120 nits"}, {"160", L"160 nits"}, {"200", L"200 nits"}, {"240", L"240 nits"}, {"300", L"300 nits"}, {"400", L"400 nits"}};
 constexpr Choice peak[] = {{"0", L"Auto"}, {"400", L"400 nits"}, {"600", L"600 nits"}, {"800", L"800 nits"}, {"1000", L"1000 nits"}, {"1200", L"1200 nits"}, {"1600", L"1600 nits"}, {"2000", L"2000 nits"}};
-constexpr Choice hdr[] = {{"auto", L"Auto"}, {"off", L"Off"}};
+constexpr Choice hdr[] = {{"auto", L"Auto"}, {"off", L"Off"},
+                          {"auto-black", L"Auto + true black"}, {"off-black", L"Off + true black"}};
 constexpr Choice priority[] = {{"0", L"Normal"}, {"1", L"High"}, {"2", L"Highest"}};
 constexpr Choice avoid[] = {{"0", L"Off"}, {"1", L"Prefer idle"}, {"2", L"Idle only"}};
 constexpr Choice cores[] = {{"0", L"Auto"}, {"1", L"1"}, {"2", L"2"}, {"4", L"4"}, {"6", L"6"}, {"8", L"8"}, {"12", L"12"}, {"16", L"16"}, {"24", L"24"}, {"32", L"32"}};
@@ -157,7 +168,7 @@ constexpr Setting settings[] = {
     {Video, "Graphics", "EdgeSmoothing", L"Smoothing method", "1", smoothingMethods, L"SMAA smooths edges. FSR uses Scene size and disables Anti-Aliasing (MSAA), Supersampling and Minimum frame rate.", Restart, Graphics, "EdgeSmoothing"},
     {Video, "Graphics", "HighPrecision", L"High precision", "1", toggle, L"Draw with finer color steps to reduce bands in the sky and on walls.", Restart, Graphics, "Precision"},
     {Unbound, "Graphics", "Dither", L"Dithering", "1", toggle, L"Add fine noise to hide color bands.", Restart, Graphics, "Precision"},
-    {Unbound, "Graphics", "HDR", L"HDR", "auto", hdr, L"Auto uses HDR when it is on in Windows.", Restart, Graphics, "HDR"},
+    {Unbound, "Graphics", "HDR", L"HDR", "auto", hdr, L"Auto follows Windows HDR. True black removes the faint glow in black areas in SDR and HDR.", Restart, Graphics, "HDR"},
     {Unbound, "Graphics", "PaperWhite", L"Paper white", "0", brightness, L"Set how bright white text and menus look in HDR. Auto follows Windows.", Restart, Graphics, "HDR"},
     {Unbound, "Graphics", "Peak", L"Peak brightness", "0", peak, L"Set the brightest highlights in HDR. Auto follows the display.", Restart, Graphics, "HDR"},
     {Video, "Graphics", "ShadowQuality", L"Fine shadows", "1", toggle, L"Use larger shadow maps and soften the edges.", Restart, Graphics, "Quality"},
@@ -207,7 +218,13 @@ constexpr Setting settings[] = {
     {Unbound, "Input", "AnalogKeyboards", L"Analog keyboard", "31E3", keyboards, L"Treat this keyboard's controller as a keyboard. More IDs go in unbound.ini.", Restart, Input, "XInput"},
 
     {Unbound, "Input", "ControllerFeel", L"Controller feel", "2", controllerFeel, L"Full adds movement, impacts and trigger effects. Rumble only keeps game vibration. Off keeps direct controls.", Live, Controller, "Controller"},
-    {Unbound, "Input", "Touchpad", L"Touchpad", "1", toggle, L"Hold the left half for the last checkpoint. Press the right half for Reaction Time.", Live, Controller, "Controller"},
+    {Unbound, "Input", "Touchpad", L"Touchpad", "1", toggle, L"Click and hold the left half for the last checkpoint. Click the right half for Reaction Time.", Live, Controller, "Controller"},
+    {Unbound, "Input", "TouchLook", L"Touchpad look", "100", percents, L"Swipe to look around. At 100% a full width turns you 180 degrees. Clicks work separately.", Live, Controller, "Controller"},
+    {Unbound, "Input", "GyroLook", L"Gyro look", "0", gyroSpeeds, L"Turn the controller to look around. At 1x the camera turns as far as the controller.", Live, Controller, "Controller"},
+    {Unbound, "Input", "ButtonL4", L"L4", "x", padButtons, L"Choose a button for the left paddle. X activates Reaction Time.", Live, Controller, "Controller"},
+    {Unbound, "Input", "ButtonR4", L"R4", "y", padButtons, L"Choose a button for the right paddle. Y picks up or drops a weapon.", Live, Controller, "Controller"},
+    {Unbound, "Input", "ButtonL5", L"L5", "b", padButtons, L"Choose a button for L5 (left Fn on DualSense Edge). B looks at the objective.", Live, Controller, "Controller"},
+    {Unbound, "Input", "ButtonR5", L"R5", "a", padButtons, L"Choose a button for R5 (right Fn on DualSense Edge). A uses an object.", Live, Controller, "Controller"},
     {Unbound, "Input", "ControllerSpeaker", L"Radio on controller", "1", radioModes, L"Both adds radio voices to the DualSense speaker. Controller only mutes them in the main sound while the pad plays them.", Live, Controller, "Controller"},
     {Unbound, "Input", "ControllerVolume", L"Radio volume", "100", radioVolumes, L"How loud radio voices are on the DualSense. Nothing clips at any setting.", Live, Controller, "Controller"},
     {Unbound, "Input", "StickDeadZone", L"Stick dead zone", "-1", stickDeadZones, L"Ignore small movements near the centre of both sticks. Original keeps the game's dead zone.", Live, Controller, "XInput"},
@@ -219,7 +236,7 @@ constexpr Setting settings[] = {
     {Unbound, "UI", "SharpHUD", L"Sharp HUD", "0", sharpHUD, L"Sharpen sights, icons and menu text. May lower the frame rate.", Live, Interface, "SharpHUD"},
     {Unbound, "UI", "SubtitleSize", L"Subtitle size", "100", subtitleSizes.items, L"Change subtitle size and wrap long lines to fit the screen.", Live, Interface, "HUDScale"},
     {Unbound, "UI", "SubtitleBox", L"Subtitle box", "0", toggle, L"Put a dark, transparent background behind subtitles.", Live, Interface, "HUDScale"},
-    {Unbound, "UI", "CentreDot", L"Centre dot", "100", centreDots, L"Resize or hide the dot in the middle of the screen.", Live, Interface, "HUDScale"},
+    {Unbound, "UI", "CentreDot", L"Centre dot", "100", percents, L"Resize or hide the dot in the middle of the screen.", Live, Interface, "HUDScale"},
     {Unbound, "Overlay", "FrameRate", L"Frame counter", "0", toggle, L"Shows frames per second, with the slowest 1% below.", Live, Interface, "FrameRateCounter"},
     {Unbound, "Overlay", "Detail", L"Detailed counter", "0", toggle, L"Add a graph, frame times, game steps and debris to the counter.", Restart, Interface, "FrameRateCounter"},
     {Unbound, "Overlay", "Position", L"Counter position", "right", position, L"Place the counter on the right or in the middle of the top edge.", Restart, Interface, "FrameRateCounter"},
@@ -237,7 +254,7 @@ constexpr Setting settings[] = {
     {Unbound, "Rate", "EngineRate", L"Game engine", "0", engineRates, L"Original timing for speedruns. Movement keys respond later. Free look stays quick.", Live, Speedrun, "Engine62"},
     {Unbound, "Rate", "ExactClock", L"Exact chapter clock", "1", toggle, L"Correct rounding of chapter race time and distance. Off in Original 62.", Live, Speedrun, "ExactClock"},
     {Unbound, "Rate", "StockWindows", L"Trick timing", "1", toggle, L"Match the original timing of wall boosts and other moves at high rates.", Restart, Speedrun, "StockWindows"},
-    {Unbound, "Splits", "Panel", L"Splits", "0", toggle, L"Show checkpoint times against your best without loading. Start a new run to record.", Live, Speedrun, "Splits"},
+    {Unbound, "Splits", "Panel", L"Splits", "0", toggle, L"Show or hide checkpoint times against your best, even during a run.", Live, Speedrun, "Splits"},
     {Unbound, "Splits", "LiveSplit", L"LiveSplit", "0", toggle, L"Send times to the local LiveSplit pipe from the next start. Saves runs even with Splits off.", Live, Speedrun, "Splits"},
     {Unbound, "Startup", "Countdown", L"Trial countdown", "3", countdowns, L"Time before the next offline trial starts. Original 62 keeps four seconds.", Live, Speedrun, "Countdown"},
     {Unbound, "Startup", "UnlockTrials", L"Open all races", "0", toggle, L"Choose any time trial or speedrun offline. Profile unlocks stay unchanged.", Restart, Speedrun, "UnlockTrials"},
@@ -260,7 +277,7 @@ constexpr Setting settings[] = {
     {Unbound, "FastTick", "MatrixMath", L"Fast math", "1", toggle, L"Speed up matrix calculations. Rounding can differ from the original.", Restart, Engine, "FastTick"},
     {Unbound, "FastTick", "ScriptVM", L"Fast scripts", "1", toggle, L"Reduce the work needed to run each game script.", Restart, Engine, "FastTick"},
     {Unbound, "Render", "FastVisibility", L"Fast visibility", "1", toggle, L"Check which objects are in view in batches.", Restart, Engine, "FastVisibility"},
-    {Unbound, "Render", "NeverWaitForVisibility", L"Reuse visibility", "1", toggle, L"Keep the previous visibility result while the graphics card is busy.", Restart, Engine, "RenderWaits"},
+    {Unbound, "Render", "NeverWaitForVisibility", L"Reuse visibility", "1", toggle, L"Reuse a late result for one frame. If the next is late too, draw the object.", Restart, Engine, "RenderWaits"},
     {Unbound, "Render", "FastSmallPictures", L"Light captures", "1", toggle, L"Skip objects outside the small views used for character lighting.", Restart, Engine, "FastSmallPictures"},
     {Unbound, "FastTick", "TextureStreamingRate", L"Texture updates", "1", toggle, L"Choose textures to load 62 times a second, even at higher rates.", Restart, Engine, "FastTick"},
     {Unbound, "FastTick", "OffscreenSkelRate", L"Hidden poses", "1", toggle, L"Update characters outside your view 62 times a second.", Restart, Engine, "FastTick"},
@@ -334,11 +351,49 @@ bool TryStockPreset(int aa, Read read, Write write) {
 }
 
 // Navigation and preset controls have no listener or per-row INI value.
-constexpr int selector = -1, presetRow = -2;
+constexpr int selector = -1, presetRow = -2, mapRow = -3;
 constexpr Setting sectionRow{Unbound, "", "Group", L"Group", "", sections,
     L"Use left or right to switch groups. Save Settings saves changes in all groups.", Live, Performance, "Menu"};
 constexpr Setting presetSpec{Unbound, "", "Preset", L"Preset", "", presets,
     L"Presets set Anti-Aliasing, texture quality, graphics quality and PhysX. They override individual Unbound graphics settings.", Live, Performance, "Menu"};
+constexpr Setting mapSpec{Unbound, "", "CustomMap", L"Custom map", "", sections,
+    L"Choose a map with the arrows. Press Enter or A to play offline.", Live, Interface, "Menu"};
+
+// StartGame concatenates the package name into a travel command. Never pass
+// directories, URL options, whitespace, command separators or UI markup.
+std::wstring CustomMap(const wchar_t* path) {
+    auto name = path;
+    for (auto p = path; *p; ++p) if (*p == L'\\' || *p == L'/') name = p + 1;
+    auto ext = wcsrchr(name,L'.');
+    if (!ext || _wcsicmp(ext,L".me1") || ext == name || ext - name > 63 || *name == L'-') return {};
+    for (auto p = name; p < ext; ++p)
+        if (!(*p >= L'a' && *p <= L'z') && !(*p >= L'A' && *p <= L'Z') &&
+            !(*p >= L'0' && *p <= L'9') && *p != L'_' && *p != L'-') return {};
+    std::wstring map(name,ext);
+    if (!_wcsicmp(map.c_str(),L"Entry") || !_wcsicmp(map.c_str(),L"Restart")) return {};
+    // All shipped levels, including their streamed pieces and trials.
+    for (auto root : {L"TdMainMenu",L"Tutorial",L"Edge",L"Escape",L"Stormdrain",L"Cranes",
+                      L"Subway",L"Mall",L"Factory",L"Boat",L"Convoy",L"Scraper"}) {
+        size_t n = wcslen(root);
+        if (!_wcsnicmp(name,root,n) && (name[n] == L'_' || name[n] == L'.')) return {};
+        if (!_wcsnicmp(name,L"TT_",3) && !_wcsnicmp(name+3,root,n) &&
+            map.size() == n+8 && !_wcsicmp(name+n+6,L"_p.me1")) return {};
+    }
+    return map;
+}
+
+struct MapList {
+    std::vector<std::wstring> names;
+    int selected = 0;
+    void Sort() {
+        auto cmp = [](const auto& a, const auto& b) { return _wcsicmp(a.c_str(),b.c_str()); };
+        std::sort(names.begin(),names.end(),[&](auto& a, auto& b){ return cmp(a,b) < 0; });
+        names.erase(std::unique(names.begin(),names.end(),[&](auto& a, auto& b){ return !cmp(a,b); }),names.end());
+        selected = 0;
+    }
+    void Step(int step) { selected = Cycle(selected,int(names.size())+1,step); }
+    const wchar_t* Current() const { return selected ? names[selected-1].c_str() : L"Choose"; }
+};
 struct VisibleRows {
     int items[count + 2]{}, num = 0;
     void Add(int item) {
@@ -351,13 +406,14 @@ struct Tabs {
     VisibleRows list[tabCount];
     bool available[count]{};
     int first = -1, largest = -1, num = 0;
-    template<class F> void Build(bool offerPreset, F present) {
+    template<class F> void Build(bool offerPreset, F present, bool maps = false) {
         *this = {};
         if (offerPreset) list[Performance].Add(presetRow);
         for (int i = 0; i < count; ++i) if (present(i)) {
             available[i] = true;
             list[settings[i].tab].Add(i);
         }
+        if (maps) list[Interface].Add(mapRow);
         for (int t = 0; t < tabCount; ++t) if (list[t].num) {
             ++num;
             if (first < 0) first = t;
@@ -394,19 +450,28 @@ struct Edit {
     wchar_t hzText[16];
     int saved, selected, standard, options;
     bool locked;
+    unsigned char offered[3];
 
+    Choice Option(const Setting& s, int i) const {
+        return s.choices[s.choices == smoothingMethods && i >= 3 ? offered[i-3] : i];
+    }
     int Size() const { return standard + (saved == standard); }
     bool Dirty() const { return !locked && saved != selected; }
     int Find(const Setting& s, const char* value) const {
         for (int i = 0; i < options; ++i)
-            if (!_stricmp(s.choices[i].value, value)) return i;
+            if (!_stricmp(Option(s,i).value, value)) return i;
         return options;
     }
-    void Begin(const Setting& s, const char* value, int refresh, bool readOnly = false, bool city = false, bool sony = true, bool fsr = false) {
+    void Begin(const Setting& s, const char* value, int refresh, bool readOnly = false, bool city = false, bool sony = true, bool fsr = false, uint32_t mask = 0) {
         strcpy_s(initial, value);
         locked = readOnly;
-        standard = options = s.count - (s.choices == glass && !city) - (s.mode == Prompts && !sony) -
-                             (s.choices == smoothingMethods && !fsr);
+        options = s.count - (s.choices == glass && !city) - (s.mode == Prompts && !sony);
+        if (s.choices == smoothingMethods) {
+            options = fsr ? 3 : 2;
+            for (unsigned char i = 3; fsr && i < s.count; ++i)
+                if (mask & (1u << (s.choices[i].value[0]-'0'))) offered[options++ - 3] = i;
+        }
+        standard = options;
         if (s.mode == Monitor && refresh > 1) {
             sprintf_s(hz, "%d", refresh);
             swprintf_s(hzText, L"%d", refresh);
@@ -414,16 +479,25 @@ struct Edit {
         }
         const char* shown = initial;
         // Leave a transferred profile intact on disk. Show the actual fallback.
-        if (s.choices == smoothingMethods && ((!fsr && !strcmp(initial,"3")) ||
-            !strcmp(initial,"4") || !strcmp(initial,"5") || !strcmp(initial,"6"))) shown = "1";
+        if (s.choices == smoothingMethods && initial[0] >= '3' && initial[0] <= '6' &&
+            !initial[1] && Find(s, initial) == options) shown = "1";
         if (s.choices == glass && !city && !strcmp(initial, "3")) shown = "2";
         if (s.mode == Prompts && !sony && !_stricmp(initial, "playstation")) shown = "controller";
         saved = Find(s, shown);
         if (saved == s.count && standard > s.count && strcmp(initial, hz)) ++saved;
         selected = saved;
     }
+    // A probe can finish after the player has changed this row.
+    void Offer(const Setting& s, uint32_t mask) {
+        const bool edited = Dirty();
+        const char* pending = Current(s).value;
+        char original[sizeof initial];
+        strcpy_s(original,initial);
+        Begin(s,original,0,locked,false,true,true,mask);
+        if (edited) selected = Find(s,pending);
+    }
     Choice Current(const Setting& s) const {
-        if (selected < options) return s.choices[selected];
+        if (selected < options) return Option(s,selected);
         if (selected < standard) return {hz, hzText};
         if (s.mode == Prompts && !_stricmp(initial, "stock")) return {initial, L"Game default"};
         return {initial, L"Custom"};
@@ -438,6 +512,7 @@ Apply listeners[count];
 Apply cityListener;
 double (*mouseTurnCm)();
 bool (*hasSpeaker)();
+bool (*hasExtras)();
 
 const wchar_t* MouseHelp(const Setting& s, wchar_t (&text)[160]) {
     double cm = mouseTurnCm ? mouseTurnCm() : 0;
@@ -451,7 +526,8 @@ void ApplyValue(int i, const char* value) {
     // Numeric listeners use atof. Match the decimal separator in CfgFloat.
     const auto choices = settings[i].choices;
     char number[256];
-    if ((choices == limits || choices == views || choices == stays || choices == effects) && strchr(value, ',')) {
+    if ((choices == limits || choices == views || choices == stays || choices == effects ||
+         choices == gyroSpeeds || choices == percents) && strchr(value, ',')) {
         strcpy_s(number, value);
         *strchr(number, ',') = '.';
         value = number;
@@ -477,6 +553,7 @@ bool Present(int i) {
         if (!rate || !rate->on) return false;
     }
     if ((!strcmp(s.key, "ControllerSpeaker") || !strcmp(s.key, "ControllerVolume")) && (!hasSpeaker || !hasSpeaker())) return false;
+    if (s.choices == padButtons && (!hasExtras || !hasExtras())) return false;
     return s.mode == Restart ? ub::CfgBool("Modules",s.module,true) : owner->on && listeners[i] != nullptr;
 }
 
@@ -699,6 +776,71 @@ struct Params {
         ((Process)ub::VT(self, 0xF4))(self, ev.fn, bytes, nullptr);
     }
 };
+
+struct MapLauncher {
+    void* (*offlineMenu)();
+    void* store;
+    Event start;
+    int level, mode;
+    bool ready;
+
+    void Resolve() {
+        auto menu = ub::FindObject("Class","TdGame.TdMenuGameInfo");
+        store = ub::FindObject("Class","TdGame.UIDataStore_TdGameData");
+        ready = menu && store && ub::FieldOffset(menu,"TdGameData") == 0x368 &&
+            start.Load("TdGame.UIDataStore_TdGameData.StartGame",0x1148D50,
+                {{"LevelName",level,12},{"GameMode",mode,12}}) &&
+            At<WORD>(start.fn,0xA2) == 56 && level == 0 && mode == 24 &&
+            ub::FieldOffset(start.fn,"bShouldSaveCheckpointProgress") == 48 &&
+            ub::FieldOffset(start.fn,"bAllowSPLevelAchievements") == 52 &&
+            ub::Same(0x114AB80,"\x55\x8B\xEC\x6A\xFF\x68\x58\xD6\x9C\x01",10,"map event") &&
+            ub::Same(0x10EA7C0,"\x6A\xFF\x68\xE9\x6D\x9C\x01",7,"list packages") &&
+            ub::Same(0x40C270,"\x55\x8B\xEC\x6A\xFF\x68\xB8\x0B\x8C\x01",10,"release package list");
+        if (!ready) Log("SKIP custom maps: unexpected game data or package cache");
+    }
+    void* OfflineStore() const {
+        auto game = ready ? offlineMenu() : nullptr;
+        if (!game) return nullptr;
+        auto data = At<void*>(game,0x368);
+        return Callable(data) && ub::ClassOf(data) == store ? data : nullptr;
+    }
+    bool List(MapList& maps) const {
+        if (!OfflineStore()) return false;
+        // Use the same package cache as travel. It already knows all search
+        // roots and overrides. No disk walk, and no retained engine pointers.
+        auto cache = ub::Global<void*>(0x200E450);
+        if (!cache || ub::VT(cache,0xC) != 0x10EA7C0) {
+            Log("SKIP custom maps: package list unavailable");
+            return false;
+        }
+        struct Files { String* data; int num, max; } files{};
+        using ListFiles = Files*(__thiscall*)(void*,Files*);
+        using Release = void(__thiscall*)(Files*);
+        ((ListFiles)ub::VT(cache,0xC))(cache,&files);
+        for (int i = 0; i < files.num; ++i) {
+            auto& f = files.data[i];
+            if (!f.data || f.num < 6 || f.num > f.max || f.data[f.num-1]) continue;
+            auto name = CustomMap(f.data);
+            if (!name.empty()) maps.names.push_back(std::move(name));
+        }
+        ((Release)0x40C270)(&files);
+        maps.Sort();
+        return !maps.names.empty();
+    }
+    bool Play(const wchar_t* name) const {
+        auto data = OfflineStore();
+        if (!data || At<uintptr_t>(start.fn,0xAC) != 0x1148D50) return false;
+        // Load Level's story path with no checkpoint, URL, saves or achievements.
+        constexpr wchar_t story[] = L"TdGame.TdSPStoryGame";
+        int n = int(wcslen(name))+1;
+        Params p;
+        p.Put(level,String{name,n,n});
+        p.Put(mode,String{story,_countof(story),_countof(story)});
+        p.Call(data,start);
+        return true;
+    }
+} launcher;
+
 struct {
     Event create, insert, remove, visibility, enable, update, stack, resolve, arrows, text, bind, change;
     Event caption, setFocus, disableButton, askReset, scale, wrap;
@@ -1129,7 +1271,9 @@ struct Row {
     void *button, *caption, *text;
     int item;                                                   // index into settings
     bool inserted;
-    const Setting& Spec() const { return item == selector ? sectionRow : item == presetRow ? presetSpec : settings[item]; }
+    const Setting& Spec() const {
+        return item == selector ? sectionRow : item == presetRow ? presetSpec : item == mapRow ? mapSpec : settings[item];
+    }
     bool Prepare(void* panel, void* source, int tab) {
         Params p;
         p.Put(ui.parent, panel);
@@ -1283,6 +1427,8 @@ void Watch(bool active) {
 }
 
 struct Page : Changes {
+    MapList maps;
+    Preset initialPreset;
     StockVideo video;
     StockValues original;
     void *scene, *panel, *bar, *description;
@@ -1322,6 +1468,8 @@ struct Page : Changes {
         const bool fsr = enabled("Fsr31") && enabled("TemporalInputs") && enabled("GraphicsEffects") &&
             ub::CfgBool("Graphics","ReadableDepth",true) &&
             ub::CanSmooth(ub::Smoothing::Fsr31,ub::Global<IDirect3DDevice9*>(0x2079CCC));
+        probeRow = -1;
+        probeTime = 0;
         video.nativeUltra = nativeUltra = preferNativeUltra && fsr && enabled("EdgeSmoothing");
         for (int i = 0; i < count; ++i) {
             const auto& s = settings[i];
@@ -1339,6 +1487,7 @@ struct Page : Changes {
             const bool locked = GetEnvironmentVariableA(env,nullptr,0) != 0;
 #endif
             edits[i].Begin(s,value,hz,locked,city,sony,fsr);
+            if (fsr && id == Unbound && s.choices == smoothingMethods) probeRow = i;
         }
         if (video.quality) {
             original = video.Read();
@@ -1350,6 +1499,11 @@ struct Page : Changes {
     }
     void Finish(bool save) {
         Changes::Finish(save,save,nullptr,video.quality != nullptr,[this](Preset p){ return video.Matches(p); });
+    }
+    bool Pending() const {
+        if (preset != initialPreset || (video.quality && !(video.Read() == original))) return true;
+        for (int i = 0; i < count; ++i) if (used[i] && edits[i].Dirty()) return true;
+        return false;
     }
     void Describe() {
         cityHelp = false;
@@ -1364,6 +1518,12 @@ struct Page : Changes {
         int i = focus->item;
         if (i == selector) { Text(description,sectionRow.help,true); return; }
         wchar_t help[256];
+        if (i == mapRow) {
+            swprintf_s(help,L"%s%s%s",maps.selected ? maps.Current() : L"",maps.selected ? L". " : L"",
+                       Pending() ? L"Save or discard your settings before starting a map." : mapSpec.help);
+            Text(description,help,true);
+            return;
+        }
         const wchar_t* tip = settings[i].choices == glass && edits[i].options == 4 ?
             L"Mirror follows your view. All buildings looks best and costs the most." : settings[i].help;
         wchar_t status[96], mouseStatus[160];
@@ -1380,6 +1540,7 @@ struct Page : Changes {
     }
     void Draw(Row& row) {
         Capitals(row.text,row.item == selector ? sections[section].caption :
+                 row.item == mapRow ? maps.Current() :
                  row.item == presetRow ? presets[preset].caption : edits[row.item].Current(row.Spec()).caption);
         Params{}.Call(row.button,ui.arrows);
     }
@@ -1400,6 +1561,7 @@ struct Page : Changes {
         Log("Menu: custom graphics");
     }
     void Reset() {
+        maps.selected = 0;
         Drop();
         if (id == Unbound && video.quality) video.Write(original);
         for (int i = 0; i < count; ++i) if (used[i]) {
@@ -1457,6 +1619,22 @@ struct Page : Changes {
         again = 2;
     }
     StockValues beforePreset;
+    int probeRow;
+    double probeTime;
+    void CheckMethods() {
+        if (probeRow < 0 || section != Graphics || ub::Now() < probeTime) return;
+        uint32_t mask;
+        if (ub::UpscaleMethods(ub::Global<IDirect3DDevice9*>(0x2079CCC),mask) == S_FALSE) {
+            probeTime = ub::Now() + .1;
+            return;
+        }
+        if (mask) {
+            edits[probeRow].Offer(settings[probeRow],mask);
+            Log("Menu: upscaler mask %u",mask);
+            Draw();
+        }
+        probeRow = -1;
+    }
     void Show(int next) {
         lastGroup = section = next;
         auto& visible = tabs.list[section];
@@ -1491,6 +1669,12 @@ struct Page : Changes {
         focus = &row;
         again = 2;
         if (row.item == presetRow) { Quality(step); return; }
+        if (row.item == mapRow) {
+            maps.Step(step);
+            Draw(row);
+            Describe();
+            return;
+        }
         auto& e = edits[row.item];
         if (Frozen(row.item)) return;
         e.Step(step);
@@ -1503,6 +1687,7 @@ struct Page : Changes {
     }
     void Tick() {
         if (!Alive()) { Close(false); return; }
+        if (probeRow >= 0) CheckMethods();
         if (again && (focus || qualityFocus)) { --again; Describe(); }
         else if (cityHelp && focus && described != ub::Shared().cityProgress.load()) Describe();
         if (video.quality && preset != Custom) {
@@ -1546,9 +1731,10 @@ struct Page : Changes {
         ub::ReloadSettings();
         bool offer = PresetsEnabled();
         if (offer && !video.Init(stock[4],stock[5],stock[6],stock[7])) return Missing("stock graphics controls");
-        tabs.Build(offer,Present);
+        tabs.Build(offer,Present,id == Unbound && launcher.List(maps));
         if (tabs.largest < 0) return false;
         Load();
+        initialPreset = preset;
         if (id == Video) {
             linked = true;
             video.Refresh();
@@ -1634,7 +1820,7 @@ MoveFn oldLeft, oldRight;
 int CanMove(void* self, void* edx, HasFn stock) {
     Page* page;
     if (Row* row = RowOf(self,&page)) return row->item == selector ? page->tabs.num > 1 :
-        row->item == presetRow ? page->CanChoose() : !page->Frozen(row->item);
+        row->item == presetRow ? page->CanChoose() : row->item == mapRow || !page->Frozen(row->item);
     if (pages[Video].linked && pages[Video].Alive() && self == pages[Video].video.quality) return pages[Video].video.Enabled();
     return stock(self, edx);
 }
@@ -1697,6 +1883,22 @@ void InputKey(ub::ScriptCall& c) {
     if (PageOf(c.self) == &pages[Unbound] && c.result) {
         struct Out { void* prop; void* addr; Out* next; };
         auto arg = At<Out*>(&c.f,0x18);
+        auto& page = pages[Unbound];
+        if (arg && arg->addr && At<BYTE>(arg->addr,ui.inputEvent) == 1 &&
+            page.focus && page.focus->item == mapRow && page.maps.selected) {
+            auto key = NameOf(arg->addr,ui.inputKey);
+            if (!_stricmp(key.text,"Enter") || !_stricmp(key.text,"XboxTypeS_A")) {
+                if (page.Pending()) page.Describe();
+                else {
+                    auto map = page.maps.Current();
+                    page.maps.selected = 0;
+                    page.Draw(*page.focus);
+                    if (!launcher.Play(map)) Text(page.description,L"Custom maps require the offline main menu.",true);
+                }
+                *static_cast<int*>(c.result) = 1;
+                return;
+            }
+        }
         if (arg && arg->addr && At<BYTE>(arg->addr,ui.inputEvent) == 1 &&
             !_stricmp(NameOf(arg->addr,ui.inputKey).text,"XboxTypeS_X")) {
             Params{}.Call(c.self,ui.askReset);
@@ -1754,8 +1956,11 @@ void Ready() {
     if (!PageEnabled()) { Log("Menu: page disabled"); return; }
     mouseTurnCm = (decltype(mouseTurnCm))ub::Want("MouseTurnCm");
     hasSpeaker = (decltype(hasSpeaker))ub::Want("Controller.HasSpeaker");
+    hasExtras = (decltype(hasExtras))ub::Want("XInput.HasExtras");
     Log("Menu: checking UI contract");
     if (!Resolve()) { Log("Menu: unavailable, keeping stock settings"); return; }
+    launcher.offlineMenu = (decltype(launcher.offlineMenu))ub::Want("Offline.MenuGame");
+    if (launcher.offlineMenu) launcher.Resolve();
     // Activate last. Partial installations pass every call through.
     if (!ub::HookFn(0x126C1F0, (void*)Prev, (void**)&oldPrev, "\xF6\x81\x48\x04\x00\x00\x02", 7, "Menu HasPrevValue") ||
         !ub::HookFn(0x126C220, (void*)Next, (void**)&oldNext, "\x56\x8B\xF1\xF6\x86\x48\x04\x00\x00\x02", 10, "Menu HasNextValue") ||

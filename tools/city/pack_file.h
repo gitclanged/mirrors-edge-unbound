@@ -6,6 +6,31 @@
 #include "work.h"
 
 namespace city {
+// Check both versions, even in explicit single-map mode and when a
+// damaged-pack request would otherwise force a rebuild. Never guess
+// the layout of the source table in a newer file format.
+inline bool mayWritePack(const std::filesystem::path& path) {
+    using namespace ub::city;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    FileHead h{};
+    DWORD n = 0;
+    bool ok = ReadFile(f, &h, sizeof h, &n, nullptr) && n >= offsetof(FileHead, head) &&
+              !memcmp(h.tag, kFileTag, sizeof h.tag) && h.version <= kFileVersion;
+    if (ok && h.version == kFileVersion && n == sizeof h && h.sources) {
+        LARGE_INTEGER size{};
+        ok = GetFileSizeEx(f, &size) != FALSE;
+        const LONGLONG bytes = LONGLONG(h.sources) * sizeof(Source);
+        if (ok && size.QuadPart >= LONGLONG(sizeof h) + bytes) {
+            Source first{};
+            size.QuadPart -= bytes;
+            ok = SetFilePointerEx(f, size, nullptr, FILE_BEGIN) && ReadFile(f, &first, sizeof first, &n, nullptr) &&
+                 n == sizeof first && (memcmp(first.name,"tool",5) || first.size <= revision);
+        }
+    }
+    CloseHandle(f);
+    return ok;
+}
 inline bool savePack(Scene& s, const std::filesystem::path& path, void (*last)(const std::filesystem::path&) = nullptr) {
     using namespace ub::city;
     static_assert(sizeof(Source) == kSource);
@@ -116,6 +141,6 @@ inline bool savePack(Scene& s, const std::filesystem::path& path, void (*last)(c
     out.put(s.sources.data(), s.sources.size() * sizeof(Source));
     printf("pack: %u parts, %.1f MiB, of it textures %.1f\n", h.parts, h.bytes / 1048576., (table.empty() ? at : table[0].at[0] - start) / 1048576.);
     for (auto& p : table) printf("  %-32s %8u triangles %6.1f MiB\n", p.name, p.counts[UbCityTriangles], (p.at[UbCityStreamCount - 1] + p.counts[UbCityStreamCount - 1] * 4ull - p.at[0]) / 1048576.);
-    return out.finish(last);
+    return out.finish(last, mayWritePack);
 }
 } // namespace city

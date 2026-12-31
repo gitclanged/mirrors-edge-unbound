@@ -32,6 +32,11 @@ Open **Options → UNBOUND** from the main menu or while paused. Use **Group** o
 - If saving fails, look for `profile write failed` or `Menu: write failed` in the log. Check that you can write your profile and `Binaries\unbound.ini` before trying again.
 - If you see **Custom**, check the value in the file. You can keep it while changing other settings. See [all settings](SETTINGS.md).
 
+## Frame drops with Steam's window open
+
+Steam keeps drawing its library window behind the game. On the test PC that cut the 1% low from about 570 to 270 FPS, the average by 6%.
+**Minimize Steam's window before you play.** In Steam you can also turn on **Settings → Library → Low Performance Mode**. We haven't measured that one.
+
 ## Switching single settings or modules off
 
 You can isolate any issue in `Binaries\unbound.ini` without uninstalling the mod. Delete a line to restore its default, or set `0` to turn individual parts off:
@@ -102,7 +107,7 @@ On variable-refresh (FreeSync / VRR) monitors with Vulkan borderless fullscreen,
 **Options → UNBOUND → World → Window glass → All buildings** (`[Graphics] GlassReflections=3`) runs `Binaries\city.exe` in the background to build ray-tracing packs from your local cooked maps into `%LOCALAPPDATA%\Unbound\city` ([GRAPHICS.md](GRAPHICS.md)). It uses up to eight processors the game does not use. If the game uses all of them, it works on a single one, which takes longer but keeps the frame rate:
 
 - Requires `Backend=dxvk` with Unbound's bundled `unbound\d3d9.dll` and `Binaries\city.exe`.
-- Needs at least **2 GiB** of free disk space to start each map (about **4.4 GB** kept across all 34 maps with NTFS compression, up to **10.6 GB** while packing or without compression).
+- Needs at least **2 GiB** of free disk space to start each map (about **4.5 GB** kept across all 34 maps with NTFS compression, up to **11 GB** while packing or without compression).
 - Check the **Window glass** description under **UNBOUND → World** for live map progress or error messages, and check both `Binaries\unbound.log` and `%LOCALAPPDATA%\Unbound\city\prepare.log`. If antivirus software removed `Binaries\city.exe`, run `UnboundSetup.exe` and select **Repair**.
 
 ## How to report a problem

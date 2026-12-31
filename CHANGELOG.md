@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.95
+
+Second test version. Run the new Setup over 0.9.0 to update, your settings stay.
+
+* **All buildings** shows the sky and neighbouring buildings in more windows, including distant towers. Reflections soften with distance. **Sharp**, **Mirror** and **All buildings** bend reflections slightly from pane to pane. Existing city files rebuild in the background (about five minutes for all maps). Frame rates stay the same in the benchmark flight.
+* Added [Steam Deck and Linux instructions](docs/LINUX.md) for Proton. Fixed a crash when calling a missing DirectInput export and waits that could get stuck after a system call failed. Proton is still untested.
+* Swipe the DualSense touchpad to turn the camera, or turn on **Gyro look** to aim by turning the pad. Both work beside the right stick, and the touchpad clicks stay as they were. Tested with a simulated pad so far.
+* Choose **Auto + true black** or **Off + true black** on the **HDR** row to remove the faint glow in black areas.
+* Choose an installed [custom map](docs/OTHER_MODS.md#custom-maps) under **Interface** at the offline main menu.
+* Setup can start the game through Steam and check which parts of Unbound loaded or were skipped.
+* Show or hide **Splits** during a run. The panel keeps the original start time and earlier checkpoints.
+* Choose **FSR 4** beside FSR 3.1 under **Smoothing method** on supported cards. Setup installs it with Graphics. It costs far more than FSR 3.1: 274 against 654 FPS at 67% scene size in the Escape flight on a Radeon RX 7900 XTX. [Details](docs/FSR.md#fsr-4)
+* Use the paddles and Fn buttons of a DualSense Edge. Not tried on a real pad yet.
+* Experimental, off by default: gyro, back buttons and Share of the [GameSir G7 Pro](docs/CONTROLLER.md#gamesir-g7-pro). Not tried on a real pad yet.
+* With **Controller feel → Full** every gun fires where the trigger of the DualSense clicks, and the sniper rifle has the heaviest pull.
+* Ground fog drifts as long as at 62 frames per second.
+* In **Every frame** mode, side jumps with an early strafe keep their full speed at high frame rates, and the jump window after a weapon switch is as long as at 62 Hz.
+* The log records where long frames spent time, including waits for work on the renderer's threads.
+* Assign a [developer console key](docs/QUICK_KEYS.md#developer-console) for offline story play. It starts unassigned.
+
 ## 0.9.0
 
 First public release, for testing. 1.0 follows when the reported problems are solved.

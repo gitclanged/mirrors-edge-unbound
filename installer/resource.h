@@ -8,6 +8,11 @@
 #define IDR_PAYLOAD_SOUND    106
 #define IDR_PAYLOAD_CONFIG   107
 
+#define IDR_FSR4_LOADER      108
+#define IDR_FSR4_UPSCALER    109
+#define IDR_FSR4_HELPER      110
+#define IDR_FSR4_HASHES      111
+
 #define IDI_SETUP            201
 #define IDR_SKYLINE          301
 #define IDR_REGULAR          302

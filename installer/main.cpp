@@ -193,6 +193,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
             if (!info.exeSha256.empty()) out.WriteLine(L"ExeSha256: " + Utf8ToWide(info.exeSha256));
             out.WriteLine(std::wstring(L"UnboundInstalled: ") + (info.unboundInstalled ? L"yes" : L"no"));
             out.WriteLine(std::wstring(L"InterruptedInstall: ") + (info.interruptedInstall ? L"yes" : L"no"));
+            for (const auto& file : info.repairFiles) out.WriteLine(L"Missing or changed. Run Repair for " + file);
             for (const auto& note : info.modNotes) out.WriteLine(L"OtherMod: " + note);
             out.WriteLine(std::wstring(L"GameRunning: ") + (info.gameRunning ? L"yes" : L"no"));
             out.WriteLine(std::wstring(L"NeedsAdmin: ") + (info.needsAdmin ? L"yes" : L"no"));

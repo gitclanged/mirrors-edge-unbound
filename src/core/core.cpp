@@ -295,9 +295,21 @@ static void __fastcall EngineTick(void* self, void* edx, float dt) {
         if (steps::Find("Smooth") && CfgBool("Smooth", "LogInBackground", true)) LogInBackground();
         Log("engine ready");
     }
-    for (Module* m = g_modules; m; m = m->next) if (m->on && m->preTick) m->preTick(dt);
-    g_engineTick(self, edx, dt);
-    for (Module* m = g_modules; m; m = m->next) if (m->on && m->postTick) m->postTick(dt);
+    const double begin = Now();
+    auto& step = Shared().watch.game;
+    for (Module* m = g_modules; m; m = m->next) if (m->on && m->preTick) {
+        slow::Scope in(step, m->name);
+        m->preTick(dt);
+    }
+    {
+        slow::Scope in(step, "engine tick");
+        g_engineTick(self, edx, dt);
+    }
+    for (Module* m = g_modules; m; m = m->next) if (m->on && m->postTick) {
+        slow::Scope in(step, m->name);
+        m->postTick(dt);
+    }
+    Shared().frameCosts.engine = float((Now() - begin) * 1000);
 }
 
 void Start(HMODULE self) {

@@ -1,0 +1,36 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) writeonly uniform image2D imgInColor;
+layout(set = 0, binding = 1, rg16f)   writeonly uniform image2D imgMotion;
+layout(set = 0, binding = 2, r32f)    writeonly uniform image2D imgDepth;
+layout(set = 0, binding = 3, r8)      writeonly uniform image2D imgMask;
+
+layout(push_constant) uniform Push {
+    uint frameIndex;
+    uint width;
+    uint height;
+    uint stride;
+} pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy * pc.stride;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    uint x = gid.x;
+    uint y = gid.y;
+    uint n = pc.frameIndex;
+
+    uint h  = (x * 73u + y * 151u + n * 197u) & 1023u;
+    uint m0 = ((x + n) * 13u) & 511u;
+    uint m1 = ((y + n * 3u) * 17u) & 511u;
+    uint d  = ((x ^ (y << 1u)) + n * 31u) & 65535u;
+    uint mk = (x + y + n) & 255u;
+
+    ivec2 p = ivec2(gid);
+    imageStore(imgInColor, p, vec4(float(h), float(n & 1023u), float((x + n) & 1023u), float((y + n) & 1023u)));
+    imageStore(imgMotion,  p, vec4(float(m0), float(m1), 0.0, 0.0));
+    imageStore(imgDepth,   p, vec4(float(d), 0.0, 0.0, 0.0));
+    imageStore(imgMask,    p, vec4(float(mk) / 255.0, 0.0, 0.0, 0.0));
+}

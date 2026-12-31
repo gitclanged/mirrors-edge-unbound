@@ -183,6 +183,21 @@ OBS that runs as administrator raises its own priority on the graphics card ("D3
 Flight, 1 % low, recording: 232 FPS on average over 14 runs with administrator rights, 363 over 5 runs without them; 440 to 460 without a recording.
 Display Capture and Game Capture cost the same. A higher priority class of the game on the card changed nothing. For numbers: measure without a recording program.
 
+## Steam's window behind the game
+On 30 December every flight had 250 to 320 pictures over 4 ms, spread over the whole flight, with the graphics card late (`wait_render`). The evening before
+there were none to two. Builds of both days did the same, so it was not the code: Steam's own window stood open on the same screen, behind the game. Steam keeps
+drawing it (about 1.2 cores and 3 % of the card, on all cores) although nobody can see it. Escape flight, 2560x1440, Frames, uncapped, no recording:
+
+| Steam's window | Build | Flights | Average | 1 % low | Pictures over 4 ms |
+|---|---|---:|---:|---:|---:|
+| open behind the game | 29 December | 1 | 1034 | 272 | 256 |
+| open behind the game | 30 December | 3 | 1037 | 267 | 268 to 274 |
+| minimized | 29 December | 1 | 1102 | 570 | 47 |
+| minimized | 30 December | 1 | 1108 | 570 | 43 |
+
+A high priority for the game on the graphics card (`D3DKMTSetProcessSchedulingPriorityClass`, class 4) changed nothing: 1039 and 259. The mod does not touch
+other programs. For measurements minimize Steam, for playing see [Troubleshooting](../TROUBLESHOOTING.md#frame-drops-with-steams-window-open).
+
 ## What is left
 - **The first 0.1 s of a level**: every texture in view is copied and every shadow drawn for the first time, four to six pictures of 5 to 20 ms. They weigh
   so much that a measurement of 7.5 s from the start shows a 1 % low of 380 where the 20 s after them show 580. Say which part was measured.
@@ -372,3 +387,175 @@ counted only with the whole level loaded and the game in front. Delay: from the 
 
 The measured build has the repaired glass (DEBRIS.md). It lacks only the limit for made-up time (`MadeUp`), which was added afterwards. The older build
 loses shards in skipped steps and throws some out twice, so the two do not draw the same number of pieces.
+
+## Where a frame can wait for graphics
+
+This inventory covers the calls in `src` and the changes in `third_party/dxvk`. Numbers such as
+`0009` name the patch files. A poll asks once and accepts an unavailable result. An unbounded call
+has no wall-clock deadline in the code here. Even a poll can lose CPU time or encounter a driver lock.
+The bounds below come from the source. They are separate from measured frame times.
+
+| Place | Dependency and worst case |
+|---|---|
+| Game thread, `rate/frame.cpp` FrameFence | Calls the engine render fence once at 0x404DA7. The original completion condition protects frame data and limits how far the game gets ahead. No local timeout. A stalled renderer can hold the game here. |
+| Before input, `rate/frame.cpp` and `late_input.h` | The optional cap waits to its deadline, rechecking after each timer wait of up to 100 ms. Late input uses at most 90% of its filtered interval and halves the previous delay after a break. These are pacing decisions. Neither polls the card. |
+| Anti-Lag, `render/backend.cpp`, 0001, 0009, 0010 | Input tries the lock and skips a busy slot. The driver input call may sleep, with the lock released. The matching submit marker and mode change also call the driver. No local timeout. Removing the input control can increase queued work. |
+| Visibility, `render/waits.cpp` Answer | Reuse history on the first late picture. A second late picture outside the skyline calls the RHI again with the game's blocking flag. It can spin for about half a second per query in the worst case, plus time inside the driver. On 30 December drawing the late objects instead was tried: up to 200,000 hidden objects in 5 s against 4,000 waits, 1075 FPS against 1108 in the Escape flight, 1 % low 566 against 597. One wait clears all late answers at once, so the wait stayed. |
+| Frame completion, `render/waits.cpp` FrameEvent | After Present the game waits for the preceding event before issuing the next one. This bounds outstanding work. The helper checks elapsed time between retries, but a single driver call and the outer event loop have no absolute deadline. Retain the wait and measure it. |
+| Timings, `render/scale.cpp`, `harness/gpu_time.cpp` and `harness/delay.cpp` | GetData with flags zero. No flush or loop on a pending result. Scene scale polls up to eight slots, four queries each, stops at the first pending slot and drops a new measurement if full. |
+| Query pools, 0003, 0005, 0007 and 0012 | Reset only returned blocks or allocate a pool. Submission, city and FSR timestamps use 64-bit reads without the wait flag. Missing stamps are discarded. Allocation and driver calls have no local deadline. |
+| Dynamic maps, `render/particle_reset.cpp`, `smooth_arms.cpp` Upload, `character_shadows.cpp`, `temporal_objects.h` | Whole-buffer or whole-texture DISCARD locks let the driver give out fresh storage. No explicit wait for the previous contents. No bound on allocation or driver back pressure. The particle staging lock itself points at CPU memory. |
+| Initial maps, `render/effects.cpp`, `smooth_arms.cpp` Fill, `character_best.cpp`, `glint.cpp`, `ui/overlay_style.cpp` | Fill a fresh triangle or model buffer, stage texture levels in system memory, read six cube faces and fill a new managed cube, or read managed font pages once. No explicit fence. Locks, page faults and upload calls have no deadline. |
+| Panel maps, `ui/counter.cpp`, `practice.cpp`, `splits.cpp`, `photo.cpp` Help | Lock system memory for writing, then update and copy the surface. No deliberate wait for an older frame. A driver can block on staging space or resource reuse without a timeout. |
+| Readback, `ui/photo.cpp` Capture, `render/temporal_aa.cpp` Snapshot, `harness/capture_probe.cpp` and `harness/shot.cpp` | GetRenderTargetData followed by a read lock can drain all preceding work. No local timeout. A requested photo needs that exact picture. Diagnostic snapshots can read seven surfaces, and burst or comparison tools can read every picture. Keep these off for measurements. |
+| Uploads, 0004 and 0005 | Required uploads can throttle on the staging fence, with no time bound. The 32-bit thresholds are 10 MiB per submission and 30 MiB in flight. Optional upload ahead checks headroom before each strip of at most 256 KiB and stops on pressure. Its 60–4,000 µs budget cannot interrupt a driver call. |
+| Mapping, 0005 and 0012 | BAR reservation maps outside the allocator lock. Ordinary maps and FSR's persistent mapping have no driver deadline. FSR checks a ticket before reusing one of 12 slots and fails on a busy slot. Under address pressure the file pool can unmap queued views synchronously and wait without timeout for the last one already being unmapped. |
+| Device and swap-chain Present, `render/present.cpp`, `precision.cpp`, `hdr.cpp`, 0002, 0005 and 0009 | Nested calls pass through once. Changed output settings and status can contend on surface and blitter locks. Flush and front acquisition can wait for the command stream or previous present. Present itself has no local deadline, including VSync and overlay time. |
+| Frame latency, 0001, 0003 and 0009 | SyncFrameLatency waits for the frame ID minus the allowed latency. No timeout. Signalling already precedes cleanup. Bypassing this wait would let more pictures queue. |
+| Submit and completion, 0005 and 0009 | Command submission synchronizes pending descriptor copies and calls the driver. No local bound. The completion thread waits on timeline semaphores with DXVK's `submissionTimeout` and treats expiry as device loss. The patch does not define its numeric value. Both threads may sleep indefinitely awaiting work. |
+| Display ownership, 0001 and 0009 | Queue present has no local deadline. Release waits on a signalled swap-chain fence with an infinite timeout. Acquire requests the next image with an infinite timeout. Reusing a semaphore or image early is unsafe. |
+| Overlay, `render/overlay_wait.cpp` | Closed overlay paint polls with zero timeout for the identified event. Open paint keeps Steam's timeout (10 ms observed). Unrelated waits retain the caller's timeout, possibly infinite. A long wait label alone cannot identify a culprit. |
+| Reset and shutdown, `render/backend.cpp`, `precision.cpp`, 0001, 0005, 0007, 0008 and 0012 | Resource release and device Reset, teardown without present fences, device idle and worker joins can block without a deadline. City Clear cancels the job since 0008. Only teardown joins that worker. |
+
+Other CPU stalls can resemble a fence. A duplicate pipeline build in 0005 spins until the shared
+result changes. Its spin parameter gives no wall-clock bound. The shader cache writer can sleep
+200 ms to batch writes or indefinitely while idle. City tree building runs on a worker while the
+old state is drawn. Patch 0011 checks the output status once and keeps the ordinary reflection
+until recording succeeds. Patch 0006 changes cube filtering only. The waits in
+`render/city_mirrors.cpp` for a map builder process can last indefinitely on a worker.
+These background sleeps do not hold a picture by design.
+
+The D3D9 helper at 0x18B49B0 sets `D3DGETDATA_FLUSH` even for a one-shot read. On a pending
+answer it returns immediately if waiting is disabled, otherwise it retries until elapsed time
+exceeds 0.5 seconds. Our poll never asks it to wait. Reading without the flush was tried on
+30 December and taken out: the answers came later, 13,000 to 36,000 objects per five seconds were
+drawn for nothing instead of 2,000 to 4,000, and the Escape flight lost 1 % (1097 and 1100 FPS
+against 1108 and 1111, 1 % low 552 and 577 against 570 and 597). The separate event loop at
+0x18B4AA0 can ask again if a successful read returns false. The end-of-frame path at
+0x18B9C80 waits before issuing the next event at 0x18B4A80.
+
+The game checks the returned pixel count for zero and uses it to calculate visible area
+(`FSceneViewState::UpdateOcclusion`, function at 0x103B590). The new fallback uses the same
+nonzero estimate as the skyline. It trades a wait for possible extra drawing and can affect later
+query frequency. In the 29 December end log the largest five-second report counted 308 blocking
+requests at 21:18:38.772. It gives no duration. Check occlusion at doorways, fast turns and heavy
+overdraw before claiming a gain. No queue length, presentation order or input deadline changed.
+
+## Half a second, once
+
+The first reported stop on 29 December remains unexplained. In `dip_1229/unbound_210751.log`
+lines 1034–1044 the five-second reports bracket it as follows. The cap was 500 FPS, or 2 ms per
+frame in this session. A step plus a skip count estimates the number of opportunities for effects
+work. Subtract that count times the target interval from wall time.
+
+| Local end time | Wall time | Steps + skips | Excess over target |
+|---|---:|---:|---:|
+| 21:06:53.578 | 5,000 ms | 742 + 1,728 | 60 ms |
+| 21:06:58.579 | 5,001 ms | 609 + 1,662 | 459 ms |
+| 21:07:03.581 | 5,002 ms | 797 + 1,704 | 0 ms |
+
+The 10,000-tick reports at 21:06:47.475 and 21:07:08.229 also show a slower stretch.
+The middle interval is compatible with a single long frame or a cluster. The log reports
+855 substituted visibility answers and zero blocking retries around that interval. The 11.9 ms
+physics “longest pause” measures accumulated simulation time on skipped effects submissions
+(`phys/effects.cpp`), so it cannot bound a wall-clock stall. The nearby 3,534 sprites do not prove
+that fog or glass caused the drop. The unused-object searches at 21:06:47–48 were earlier.
+
+The saved counter at about 21:10 had already advanced to 331,684 writes. Its 4,096 intervals
+totalled 8.386 seconds and the longest was 53.62 ms. The interval log starts at 21:11:46.
+Neither preserves the 21:06 event. The later samples in `long_frames.txt` at approximately
+21:21:59.369 and 21:35:27.621 measured 514.6 and 507.3 ms. The background graphics test
+reset a Direct3D 9 device during those later stops. There is no matching test record for 21:06.
+The game's own half-second query cutoff is another timing coincidence. There is no record
+of the frame event's duration at 21:06, or even of a single frame lasting that long.
+
+Measured on 29 December in the idle menu at 500 FPS, 2560x1440, Radeon RX 7900 XTX, game on cores 0-7 and the other program on 8-15. One small
+program did one thing at a time:
+
+| What the other program did | Longest frame of the game |
+|---|---:|
+| created a Direct3D 9 device, drew, read a picture back, used 4 samples, presented 20 times, filled 40 targets of 4096x4096 | under 25 ms |
+| reset its device three times | 519 ms |
+| `city_shader_test`, which also resets three times, first run | 514 to 516 ms |
+| `city_shader_test` again within seconds, 11 runs | 195 to 215 ms |
+
+The reset reproduction took 515 and 514 ms with Anti-Lag on and off. A thread inside a driver
+call can be the first to see the stall. That can charge the interval to `Anti-Lag`, `driver present`
+or another call. This experiment does not identify the cause of the earlier stop.
+Do not run the offline tests while somebody plays.
+
+Leaving the game and coming back is not it either. Tested on 30 December in a time trial at 500 FPS with a real change of the window in front, four times each way,
+and with screenshots: the longest picture was 27 to 96 ms after a change, screenshots cost nothing.
+
+## Reading a slow frame in a player log
+
+Search for `slow frame:`. A gap over 25 ms between engine ticks or between calls to Present qualifies. Loading
+and travel are excluded. Normally the recorder skips menus, pauses and the first five seconds of game time,
+and reports at most once a second. Gaps over 150 ms bypass those restrictions and carry the applicable flags
+`menu`, `paused` and `first 5s`. The cap remains 200 reports per process. The log prefix gives the writer's local
+time. The number after `at` is the observation time in seconds on the performance counter. Durations are in
+milliseconds.
+
+* `tick CPU` or `picture CPU` tells which interval was longer. The two CPU estimates use each thread's cycle
+  count divided by the time stamp counter delta and scaled by elapsed time. Both end readings are direct.
+  `peer lead` gives the age in whole milliseconds of the other thread's starting reading. A recent reading
+  can be reused for under 4 ms. Clock rates and scheduling affect precision. A small number during a long
+  interval suggests a wait or descheduling. A large number can include spinning.
+* `front` gives foreground status at both ends of that interval. `messages` counts forwarded game-window
+  notifications for activation, focus, capture, display, settings, power, devices and window placement.
+  The last kind can help explain a switch away and back even when both endpoints are in front.
+* `sampled` gives the actual offset when the sleeping writer saw the interval reach 200 ms, with the game
+  and render steps active at that moment. An offset of zero with dashes means no matching sample, for
+  example when all threads were suspended. A step names an enclosing call. Its presence alone cannot
+  distinguish a wait in that call from an interruption by an outside program.
+* `game` includes the engine tick and module callbacks. `physics` covers starting the scene and waiting for the main
+  scene. `main wait` is part of that time. `effects finish` times a forced fetch before a scene change.
+* `effects updates` times the PhysX systems updating their emitters. `collisions` sums completed particle collision
+  stages on the effects threads. These can overlap play. `skipped` counts submissions left out while the previous
+  step ran. `kept` counts new particles held until the next submission. `flying` excludes laid and resting debris.
+  `sprites` counts all simulated flat particles, including fog. Some debris also uses sprites.
+* `render wait` is the game thread waiting for the render thread. `visibility` times blocking retries. With
+  the hook disabled the game's visibility waits are unmeasured. `D3D9 event` sums completed frame event calls on the registered
+  render thread. Zero can also mean the hook never ran, for example with Performance left out.
+  Look for `D3D9 frame event` in the sample
+  if the call was still in progress.
+  `Present` times the D3D9 call. `long present gap` gives the interval between calls when it exceeded the threshold.
+  A gap can include work outside the call itself. `limit`, `late` and `input` cover the frame cap, late input delay
+  and the remaining pre-input work including Anti-Lag.
+* With DXVK timing support, `GPU wait` times the frame latency wait, `GPU queue` the queue thread waiting for
+  completion and `driver present` the Vulkan present call. `flush` and `acquire front` cover the render thread's
+  handoff and acquisition. `Anti-Lag` measures the input call. `marker`, `release`, `acquire` and `submit` are
+  driver calls on the submission thread. Completed calls can refer to adjacent pictures. Adding the columns
+  double counts time. A negative reading means unavailable. Optional hooks that never ran contribute zero.
+* `submit idle` and `queue idle` are completed waits for new work on DXVK's submission and completion
+  threads. `presents` counts returned Vulkan present calls between samples. None measures hardware
+  utilisation. An open call contributes only when it returns. `interval start` is the start of the selected
+  tick or picture interval in performance-counter milliseconds modulo 2³². Use it to align a delayed
+  picture report with a local trace instead of relying on the writer's timestamp.
+
+### Evidence needed for the next unexplained stop
+
+In a separate diagnostic run set `UNBOUND_Harness_WaitLog` to a local CSV path and use
+`DXVK_FRAME_TIMES` for the renderer timeline. Match the interval to the Windows wait, its
+caller, timeout and return value. Keep tracing separate from latency measurements. For another
+recorder pass, capture the active submit and completion calls at the 200 ms sample, their start
+times, frame IDs and last completed fence values. Record reset or device-loss begin and end,
+plus actual results. Use a local graphics and scheduling trace to distinguish waiting on another
+process's device reset from ready time without a CPU, paging or GPU execution. A matching
+duration alone cannot establish which program started it.
+
+The two circular buffers in a process dump are `gameFrames` and `presentFrames`. Read `ms` backwards from
+`(next - 1) % capacity` until the sum reaches 60,000, an empty entry or one full circuit. Each holds 131,072
+intervals. The oldest intervals roll off sooner above about 2,184 frames per second. The writer retains the first
+200 qualifying samples separately in `reports` even after the intervals roll off.
+
+## Comparing two builds
+
+For a paired capture use `python tools/stutter.py --help` with two **test** build directories, an isolated lab
+profile and a free game turn. Supply the expected spawn with `--near` and a required visible level part with
+`--part`. Run once at normal speed and repeat with `--speed .25 --reverse` and a fresh output directory to test
+slow motion. Compare builds within each pair. Each run saves pre-Present timestamps, 60 seconds of intervals,
+the pawn track and the log. The script rejects short captures and checks game speed against elapsed time.
+Use a separate normal-speed pair with `--delay` to measure synthetic strafe input to GPU completion. This adds
+movement and GPU queries during the run. With the lab turn system, the caller takes and releases the turn.
+The script marks both runs as measurements so other builds wait.

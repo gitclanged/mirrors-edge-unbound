@@ -1,0 +1,15 @@
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, r32ui) coherent uniform uimage2D uLatch;
+
+layout(push_constant) uniform Push {
+    uint slot;
+    uint pendingVal;
+    uint finishedVal;
+} pc;
+
+void main() {
+    imageAtomicCompSwap(uLatch, ivec2(int(pc.slot), 0), pc.pendingVal, pc.finishedVal);
+}

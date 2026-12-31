@@ -4,6 +4,7 @@
 #include "../core/step_hooks.h"
 #include "shortcuts.h"
 #include "dualsense_io.h"
+#include "pad_buttons.h"
 #include "controller_audio.h"
 #include "pad_sound.h"
 #include <new>
@@ -53,8 +54,11 @@ bool RumbleRequest(int slot, WORD left, WORD right) {
     if (!value && (slot != ub::Shared().active || !ub::Shared().padLast) && wake) SetEvent(wake);
     return io::DirectSlot(slot) || slot == wgiSlot.load();
 }
+uint8_t GunTrigger(int slot, const InputReport& input);
+std::atomic<ub::pad::ButtonMap> bindings{};
+uint32_t MapButtons(uint8_t extras) { return bindings.load(std::memory_order_relaxed).Map(extras); }
 PadServices services{ Read, RumbleRequest, [](int slot) { xboxSlot = slot; }, [] { return feel == Off; },
-                      [] { return pad ? pad->Notices() : 0u; } };
+                      [] { return pad ? pad->Notices() : 0u; }, GunTrigger };
 
 bool Foreground();
 bool RadioBlock(const short* pcm, unsigned frames, unsigned channels, unsigned rate, float gain, unsigned line = 1) {
@@ -337,8 +341,25 @@ void Hit(ub::ScriptCall& c) {
 }
 void Shot(ub::ScriptCall& c) {
     if (player && c.self == held)
-        current.voices[Frame::Recoil] = { Event::Shot, io::SteadyNowSec(), .2f, .52f, HapticKind::LandingMedium };
+        current.voices[Frame::Recoil] = Recoil(io::SteadyNowSec(), current.weapon);
     c.original();
+}
+
+// Asked every tick, looked up only when the class in the hand changes. Names keep their number for the session.
+int WeaponInHand(void* weapon) {
+    static unsigned known;
+    static bool sniper;
+    if (!weapon || !ub::IsA(weapon, weaponClass)) return NoWeapon;
+    auto cls = ub::ClassOf(weapon);
+    if (const unsigned id = At<unsigned>(cls, 0x2C); id != known) {
+        char name[160];
+        ub::ObjectPath(cls, name, sizeof name);
+        known = id;
+        sniper = ClassifyWeapon(name, Heavy) == Sniper;
+        ub::Log("Controller: %s in hand%s", name, sniper ? ", heavy trigger" : "");
+    }
+    const int type = At<BYTE>(weapon, 0x460);
+    return sniper && (type == Heavy || type == Light) ? Sniper : type <= Light ? type : NoWeapon;
 }
 
 struct Position { float x, y, z; };
@@ -422,6 +443,109 @@ void Idle(int direct) { // the selected DualSense, -1 for another device
     if (changed) SetEvent(wake);
 }
 
+// Called by the game's own controller poll, on the same thread as Update.
+uint8_t GunTrigger(int slot, const InputReport& input) {
+    static TriggerGate gate;
+    static int gateSlot = -1, notes = 0;
+    static uint8_t before = 0;
+    if (gateSlot != slot) { gate = {}; gateSlot = slot; }
+    const auto* device = pad ? pad->ForSlot(slot) : nullptr;
+    // The Edge has switches that shorten the pull. Its guns could never reach the click.
+    const bool gun = device && device->ProductId() != kProductDualSenseEdge && current.slot == slot && current.feel == Full &&
+                     feel.load() == Full && io::SteadyNowSec() - current.updated <= .2;
+    const int click = gun ? Click(current.weapon) : 0;
+    const bool was = gate.down;
+    const uint8_t given = gate.Pass(input.r2, click);
+    // The first few pulls tell where the real pad clicks.
+    if (const uint8_t state = input.r2State >> 4; click && notes < 12 && (gate.down != was || state != before)) {
+        ++notes;
+        ub::Log("Controller: trigger at %d of 255, click %d, %s, pad state %d stop %d", input.r2, click, gate.down ? "fires" : "waits",
+                state, input.r2State & 15);
+        before = state;
+    }
+    return given;
+}
+
+std::atomic<unsigned> motion{};
+ub::pad::Spread spread;
+float touchLook, gyroLook;
+void (*adjustMouse)(float&, float&, bool);
+bool (*exactLook)();
+ub::pad::WantExtras wantExtras;
+
+// Game thread, right in the viewport poll. Axis events with mouse names
+// would clear bUsingGamepad and silence pad feedback.
+void Camera(int slot, unsigned session, const ub::pad::Look& look, bool clicked) {
+    if (slot < 0) { spread = {}; return; }
+    const double now = ub::Now();
+    auto move = spread.Poll(slot, session, look, clicked, now);
+    if (!touchLook || !io::DirectSlot(slot)) move.touchX = move.touchY = 0;
+    if (!gyroLook) move.yaw = move.pitch = 0;
+    if (!move.Any()) return;
+    void* in = ub::controllerLook();
+    if (!in) { spread = {slot, session, look, now, now}; return; }
+    float sx = 1, sy = 1;
+    if (adjustMouse) adjustMouse(sx, sy, false);
+    const unsigned flags = At<unsigned>(in,0xE4);
+    const bool inverted = bool(flags & 2) != bool((flags & 1) && (At<unsigned>(in,0x170) & 4));
+    const auto m = move.Mouse(touchLook, gyroLook, At<float>(in,0xF8), sx, sy, inverted);
+    if (!m.x && !m.y) return;
+    const bool exact = exactLook && exactLook();
+    if (m.x) { At<float>(in,0x108) += m.x; if (!exact) ++At<uint8_t>(in,0x155); }
+    if (m.y) { At<float>(in,0x10C) += m.y; if (!exact) ++At<uint8_t>(in,0x156); }
+    if (!ub::Shared().padLast && spread.Active(move, now) && slot == ub::Shared().active)
+        InterlockedExchange(&ub::Shared().padLast, 1);
+}
+
+void Demand() {
+    // Always the buttons: with all of them off the menu must still know that this pad has them.
+    if (wantExtras) wantExtras(gyroLook > 0, true);
+}
+void SetLook(float swipe, float rotation) {
+    touchLook = std::clamp(swipe, 0.f, 400.f);
+    gyroLook = std::clamp(rotation, 0.f, 10.f);
+    const unsigned next = (touchLook ? unsigned(ub::pad::Finger) : 0) | (gyroLook ? unsigned(ub::pad::Rotation) : 0);
+    if (motion.exchange(next) != next) spread = {};
+    services.look = next ? Camera : nullptr;
+    Demand();
+}
+void BindButton(unsigned i, const char* value) {
+    auto b = bindings.load();
+    if (!value || !b.Set(i,value)) b.Set(i,ub::pad::buttonDefaults[i]);
+    bindings.store(b);
+}
+template<unsigned I> void ChangeButton(const char* value) { BindButton(I,value); Demand(); }
+float LookValue(const char* s, float fallback) {
+    char* end{};
+    const float value = std::strtof(s,&end);
+    return end != s && !*end && std::isfinite(value) ? value : fallback;
+}
+void Controls() {
+    services.map = MapButtons;
+    for (unsigned i = 0; i < std::size(ub::pad::buttonKeys); ++i) {
+        char value[32];
+        ub::CfgStr("Input",ub::pad::buttonKeys[i],ub::pad::buttonDefaults[i],value,sizeof value);
+        BindButton(i,value);
+    }
+    ub::RegisterMenuSetting("Input","ButtonL4",ChangeButton<0>);
+    ub::RegisterMenuSetting("Input","ButtonR4",ChangeButton<1>);
+    ub::RegisterMenuSetting("Input","ButtonL5",ChangeButton<2>);
+    ub::RegisterMenuSetting("Input","ButtonR5",ChangeButton<3>);
+
+    auto in = ub::FindObject("Class","TdGame.TdPlayerInput");
+    if (!ub::controllerLook || !in || ub::FieldOffset(in,"aMouseX") != 0x108 || ub::FieldOffset(in,"aMouseY") != 0x10C ||
+        ub::FieldOffset(in,"bXAxis") != 0x155 || ub::FieldOffset(in,"bYAxis") != 0x156 ||
+        ub::FieldOffset(in,"MouseSensitivity") != 0xF8 || ub::FieldOffset(in,"bUsingGamepad") != 0xE4 ||
+        ub::FieldOffset(in,"bInvertMouse") != 0xE4 || ub::FieldOffset(in,"bInvertGamepadYAxis") != 0x170) {
+        ub::Log("SKIP Controller look: missing player input or unexpected axis layout");
+        Demand();
+        return;
+    }
+    SetLook(ub::CfgFloat("Input","TouchLook",100), ub::CfgFloat("Input","GyroLook",0));
+    ub::RegisterMenuSetting("Input","TouchLook",[](const char* s) { SetLook(LookValue(s,100), gyroLook); });
+    ub::RegisterMenuSetting("Input","GyroLook",[](const char* s) { SetLook(touchLook, LookValue(s,0)); });
+}
+
 void Update() {
     const int slot = ub::Shared().active;
 #ifndef UB_RELEASE
@@ -472,8 +596,7 @@ void Update() {
     if (layout && mode == Full) {
         current.health = std::clamp(At<int>(pawn, 0x2B8), 0, 100);
         auto weapon = held = At<void*>(pawn, 0x398);
-        current.weapon = weapon && ub::IsA(weapon, weaponClass) ? At<BYTE>(weapon, 0x460) : 0;
-        if (current.weapon > 2) current.weapon = 0;
+        current.weapon = WeaponInHand(weapon);
         const auto movement = At<BYTE>(pawn, 0x4FE);
         if (movement != previousMove) {
             current.voices[Frame::Motion] = Movement(movement, now);
@@ -540,6 +663,10 @@ bool Early() {
 }
 void Ready() {
     if (!ub::steps::Find("XInput")) return;
+    wantExtras = (ub::pad::WantExtras)ub::Want("GameSir.Want");
+    adjustMouse = (decltype(adjustMouse))ub::Want("AdjustMouse");
+    exactLook = (decltype(exactLook))ub::Want("ExactLook");
+    Controls();
     soundRadio = reinterpret_cast<bool(*)()>(ub::Want("Sound.Radio"));
     feel = std::clamp(ub::CfgInt("Input", "ControllerFeel", Full), 0, 2);
     touchpad = ub::CfgBool("Input", "Touchpad", true);
@@ -553,6 +680,7 @@ void Ready() {
     ub::RegisterMenuSetting("Input", "ControllerVolume", [](const char* s) { radio.volume = ParseRadioVolume(s); });
     Events();
     io::ControllerOptions options{};
+    options.motion = &motion;
     options.log = [](const char* s) { ub::Log("%s", s); };
     options.multiple = true;
     options.cablePath = [](int i, const wchar_t* path) { container[i].Store(DeviceContainer(path)); };

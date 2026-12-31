@@ -409,6 +409,17 @@ GameInspection InspectGameFolder(const std::wstring& dir) {
     if (hasManifest && m.installed) {
         info.unboundInstalled = true;
         info.installedVersion = Utf8ToWide(m.installerVersion);
+        // A setup predating FSR 4 has no records for these files.
+        const DWORD folder = GetFileAttributesW(JoinPath(info.binariesDir, L"unbound").c_str());
+        for (const char* rel : Fsr4Files) {
+            if (!FindFile(m.installedFiles, rel)) continue;
+            const auto path = JoinPath(info.binariesDir, JsonToRelPath(rel));
+            std::string sha;
+            if ((folder & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                (GetFileAttributesW(path.c_str()) & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+                !Sha256File(path, sha) || !FindFile(m.installedFiles, rel, sha))
+                info.repairFiles.push_back(JsonToRelPath(rel));
+        }
     }
 
     PendingJournal pj;

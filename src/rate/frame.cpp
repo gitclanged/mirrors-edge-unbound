@@ -51,6 +51,7 @@ void SayHowLate(double now, double waited) {                  // now and then on
         next = now + 60; sum = rest = 0; n = 0; }
 }
 void __fastcall FrameFence(void* fence, void* edx, int left, int messages) {
+    ub::slow::Scope in(ub::Shared().watch.game, "frame fence");
     double t = EngineNow(); ((void(__fastcall*)(void*, void*, int, int))0xB30CA0)(fence, edx, left, messages); g_idle = EngineNow() - t;
 }
 
@@ -62,18 +63,30 @@ void __cdecl UpdateTime() {
         return;
     }
     const double came = EngineNow();
+    auto& step = ub::Shared().watch.game;
     if (g_limit > 0) {
+        ub::slow::Scope in(step, "frame limit");
         double period = 1.0 / g_limit, now = came;
         g_next += period;
         if (g_next < now - period || g_next > now + 2 * period) g_next = now;       // late or restarted: begin a new schedule
         WaitUntil(g_next);
     }
     double begun = EngineNow();
-    if (g_late) WaitUntil(begun + g_lateInput.Next(g_idle, ub::Global<double>(kDelta)));
+    if (g_late) {
+        ub::slow::Scope in(step, "late input");
+        WaitUntil(begun + g_lateInput.Next(g_idle, ub::Global<double>(kDelta)));
+    }
     const double read = EngineNow();
-    ub::BeforeInput();                                                               // may wait for the display queue to empty
-    ((void(__cdecl*)())0x10ED590)();                                                 // key presses that arrived during the waits
+    {
+        ub::slow::Scope in(step, "Anti-Lag input");
+        ub::BeforeInput();                                                          // may wait for the display queue to empty
+    }
+    {
+        ub::slow::Scope in(step, "message pump");
+        ((void(__cdecl*)())0x10ED590)();                                             // key presses that arrived during the waits
+    }
     double now = EngineNow();
+    ub::slow::Scope in(step, "picture pace");
     SayHowLate(now, now - begun); ub::PicturePace(begun - came, read - begun, now - read, g_idle);
     ub::Global<double>(kNow) = now;
     ub::Global<double>(kDelta) = now - ub::Global<double>(kLast);

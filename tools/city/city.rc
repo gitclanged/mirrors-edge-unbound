@@ -1,5 +1,11 @@
 #include <winresrc.h>
 #include "version.h"
+#include "city_version.h"
+
+UB_CITY_RESOURCE RCDATA
+BEGIN
+    UB_CITY_SIGNATURE, UB_CITY_PACK_VERSION, UB_CITY_REVISION
+END
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION RC_VERSION

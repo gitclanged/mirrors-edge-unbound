@@ -1,7 +1,14 @@
 // The log queue, the patched places (run as x86 code) and the rules of src/core/smooth.cpp.
 #define GAME_DELETING 0x5C107FF0
 #define GAME_CLOCK 0x5C00FBF7
+#include "../src/core/core.h"
+static DWORD watchResult;
+static bool watcherStarted;
+#define MsgWaitForMultipleObjects(...) watchResult
+#define CreateThread(...) (watcherStarted = true, nullptr)
 #include "../src/core/smooth.cpp"
+#undef CreateThread
+#undef MsgWaitForMultipleObjects
 #include "../src/core/logqueue.h"
 #include <cstdio>
 #include <string>
@@ -89,6 +96,13 @@ void TestClock() {
 }
 
 int main() {
+    g_first = 1;
+    Ready();
+    Check("no watcher without a wake event", !watcherStarted);
+    watchResult = WAIT_FAILED;
+    Check("stop after a failed wait", !WaitForChange());
+    watchResult = WAIT_OBJECT_0;
+    Check("normal wake", WaitForChange());
     TestQueue(); TestClock();
     for (bool rare : { false, true }) for (int hz : { 30, 62, 72, 100, 144, 500, 650, 1000, 4000 }) {    // rare: something else lets the streamer run only 62 times a second
         Scan s; float clock = 0, dt = hz == 62 ? (float)ub::kStockDt : 1.f / hz; double sum = 0, phase = 0, skipped = 0; uint32_t most = 0; int runs = 0;

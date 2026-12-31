@@ -1,0 +1,1109 @@
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 394bd21..767a79b 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -1,4 +1,5 @@
+ #include "d3d9_device.h"
++#include "d3d9_upscale.h"
+ 
+ #include "d3d9_annotation.h"
+ #include "d3d9_common_texture.h"
+@@ -219,6 +220,9 @@ namespace dxvk {
+       return S_OK;
+     }
+ 
++    if (riid == __uuidof(IUbUpscale))
++      return queryUpscale(this, ppvObject);
++
+     if (riid == __uuidof(IUbCity)) {
+       D3D9DeviceLock lock = LockDevice();
+ 
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index eecffb1..93a2ba1 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -235,6 +235,7 @@ namespace dxvk {
+     friend D3D9VkInteropDevice;
+     friend class D3D9City;
+     friend class D3D9Fsr;
++    friend class D3D9Upscale;
+ 
+     using CbvIndex = D3D9ShaderResourceMapping::CbvIndex;
+   public:
+diff --git a/src/d3d9/d3d9_upscale.cpp b/src/d3d9/d3d9_upscale.cpp
+new file mode 100644
+index 0000000..5c8f6d5
+--- /dev/null
++++ b/src/d3d9/d3d9_upscale.cpp
+@@ -0,0 +1,962 @@
++#include "d3d9_device.h"
++#include "d3d9_upscale.h"
++
++#include "d3d9_texture.h"
++#include "../util/com/com_object.h"
++#include "../util/util_env.h"
++#include "upscale_protocol.h" // tools/upscale/protocol.h, staged by tools/build_dxvk.py
++
++#include <d3d9_upscale_latch.h>
++#include <d3d9_upscale_resolve.h>
++
++#include <atomic>
++#include <memory>
++#include <mutex>
++#include <array>
++#include <chrono>
++#include <cstring>
++#include <string>
++#include <thread>
++#include <vector>
++
++namespace dxvk {
++  using namespace ub::upscale;
++
++  namespace {
++    constexpr auto General = VK_IMAGE_LAYOUT_GENERAL;
++    constexpr VkImageSubresourceRange Color = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
++    constexpr DWORD ProbeTimeoutMs = 15000;
++    constexpr uint32_t Final = kSharedImageCount, Scene = Final + 1, ImageCount = Scene + 1;
++    using Images = std::array<Rc<DxvkImage>, 5>; // color, motion, depth, mask, output
++
++    void check(VkResult result, const char* what) {
++      if (result != VK_SUCCESS)
++        throw DxvkError(str::format("upscale64: ", what, " ", result));
++    }
++
++    std::wstring helperPath() {
++      HMODULE self = nullptr;
++      if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++          reinterpret_cast<LPCWSTR>(&helperPath), &self))
++        return {};
++      wchar_t path[MAX_PATH * 2] = {};
++      DWORD n = GetModuleFileNameW(self, path, MAX_PATH * 2);
++      if (!n || n >= MAX_PATH * 2) return {};
++      std::wstring s(path, n);
++      size_t cut = s.find_last_of(L'\\');
++      if (cut == std::wstring::npos) return {};
++      s = s.substr(0, cut + 1) + L"upscale64.exe";
++      return GetFileAttributesW(s.c_str()) == INVALID_FILE_ATTRIBUTES ? std::wstring() : s;
++    }
++
++    // Fields the helper writes, read with a full barrier (C++17 has no atomic_ref).
++    uint32_t sharedLoad(uint32_t& v) {
++      return uint32_t(InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&v), 0, 0));
++    }
++
++    uint64_t nowMs() {
++      return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count());
++    }
++
++    // Starts the helper without a window, in a job that ends it with the game.
++    // Only the listed handles are inherited.
++    bool spawn(const std::wstring& exe, const std::wstring& args, HANDLE* inherit, uint32_t count,
++               HANDLE job, DWORD priority, HANDLE& process) {
++      process = nullptr;
++      SIZE_T bytes = 0;
++      InitializeProcThreadAttributeList(nullptr, 1, 0, &bytes);
++      std::vector<char> storage(bytes);
++      auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
++      if (!InitializeProcThreadAttributeList(list, 1, 0, &bytes)) return false;
++      bool ok = !count || UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++        inherit, count * sizeof(HANDLE), nullptr, nullptr);
++      STARTUPINFOEXW si = {};
++      si.StartupInfo.cb = sizeof(si);
++      si.lpAttributeList = list;
++      PROCESS_INFORMATION pi = {};
++      std::wstring line = L"\"" + exe + L"\" " + args;
++      ok = ok && CreateProcessW(exe.c_str(), line.data(), nullptr, nullptr, count != 0,
++        CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | priority,
++        nullptr, nullptr, &si.StartupInfo, &pi);
++      DeleteProcThreadAttributeList(list);
++      if (!ok) return false;
++      if (!AssignProcessToJobObject(job, pi.hProcess)) {
++        TerminateProcess(pi.hProcess, 1);
++        CloseHandle(pi.hThread);
++        CloseHandle(pi.hProcess);
++        return false;
++      }
++      if (ResumeThread(pi.hThread) == DWORD(-1)) {
++        TerminateProcess(pi.hProcess, 1);
++        CloseHandle(pi.hThread);
++        CloseHandle(pi.hProcess);
++        return false;
++      }
++      CloseHandle(pi.hThread);
++      process = pi.hProcess;
++      return true;
++    }
++
++    HANDLE killOnCloseJob() {
++      HANDLE job = CreateJobObjectW(nullptr, nullptr);
++      if (!job) return nullptr;
++      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limit = {};
++      limit.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
++      if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limit, sizeof(limit))) {
++        CloseHandle(job);
++        return nullptr;
++      }
++      return job;
++    }
++
++    uint32_t qualityFor(uint32_t mode) {
++      if (mode <= 3) return mode; // the FSR 3.1 presets use the same order
++      // A custom scene size: the nearest mode at or above it.
++      return mode >= 9500 ? 0 : mode >= 6200 ? 1 : mode >= 5400 ? 2 : 3;
++    }
++  }
++
++  // The watcher owns process handles. A retired command list only asks
++  // it to stop, even during a resize while the helper is still starting.
++  struct Session {
++    Rc<DxvkDevice> owner;
++    Rc<DxvkFence> fence;
++    HANDLE mapping = nullptr, wake = nullptr, stop = nullptr, host = nullptr;
++    HANDLE job = nullptr, process = nullptr;
++    HANDLE exports[kSharedImageCount + 1] = {};
++    UbUpscaleShared* shared = nullptr;
++    Coordinator coord;
++    std::atomic<bool> retired{false};
++    ~Session();
++    void launch(const std::wstring& exe);
++    void watch();
++  };
++
++  // Optional lab check. Read just the first decision at normal command
++  // list retirement, never synchronously from the renderer.
++  struct FirstDecision : RcObject {
++    Rc<vk::DeviceFn> vk;
++    VkBuffer buffer = VK_NULL_HANDLE;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    uint32_t* mapped = nullptr;
++    uint32_t expected = 0;
++
++    void init(DxvkDevice* device) {
++      vk = device->vkd();
++      auto dev = vk->device();
++      VkBufferCreateInfo b = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++      b.size = 4;
++      b.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++      check(vk->vkCreateBuffer(dev, &b, nullptr, &buffer), "test buffer");
++      VkMemoryRequirements req;
++      vk->vkGetBufferMemoryRequirements(dev, buffer, &req);
++      const auto& props = device->adapter()->memoryProperties();
++      constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++      for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
++        if (!(req.memoryTypeBits & (1u << i)) || (props.memoryTypes[i].propertyFlags & flags) != flags) continue;
++        VkMemoryAllocateInfo a = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, i};
++        check(vk->vkAllocateMemory(dev, &a, nullptr, &memory), "test memory");
++        check(vk->vkBindBufferMemory(dev, buffer, memory, 0), "test bind");
++        check(vk->vkMapMemory(dev, memory, 0, 4, 0, reinterpret_cast<void**>(&mapped)), "test map");
++        *mapped = 0;
++        return;
++      }
++      throw DxvkError("upscale64: test memory unavailable");
++    }
++    ~FirstDecision() {
++      if (mapped) {
++        if (expected) Logger::info(str::format("upscale64: first GPU latch ", *mapped == expected ? "finished" : "fallback"));
++        vk->vkUnmapMemory(vk->device(), memory);
++      }
++      if (buffer) vk->vkDestroyBuffer(vk->device(), buffer, nullptr);
++      if (memory) vk->vkFreeMemory(vk->device(), memory, nullptr);
++    }
++  };
++
++  // Only the lab path creates a query pool. Read completed slots at reuse,
++  // before the helper can overwrite them. No waits or extra submissions.
++  struct Trace {
++    static constexpr uint32_t Count = 5, Batch = 256;
++    VkQueryPool pool = VK_NULL_HANDLE;
++    uint32_t bits = 0, samples = 0, direct = 0;
++    uint64_t ticks[8][Batch] = {};
++    double us = 0;
++    bool sampled[kRingSize] = {};
++
++    void init(DxvkDevice* device) {
++      bits = device->queues().graphics.properties.core.queueFamilyProperties.timestampValidBits;
++      us = device->properties().core.properties.limits.timestampPeriod * .001;
++      VkQueryPoolCreateInfo q = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
++      q.queryType = VK_QUERY_TYPE_TIMESTAMP;
++      q.queryCount = Count * kRingSize;
++      auto vk = device->vkd();
++      if (!bits || !device->features().khrCalibratedTimestamps ||
++          vk->vkCreateQueryPool(vk->device(), &q, nullptr, &pool) != VK_SUCCESS) {
++        pool = VK_NULL_HANDLE;
++        Logger::warn("upscale64: calibrated GPU timestamps unavailable");
++      }
++    }
++
++    void begin(vk::DeviceFn* vk, VkCommandBuffer cmd, UbUpscaleShared& shared,
++               const BeginFrameDecision& d, bool sourceView) {
++      const uint32_t base = Count*d.slot;
++      if (d.bridgeIndex >= kRingSize) {
++        uint64_t game[Count], delta[8];
++        auto& h = shared.timestamps[d.slot];
++        const uint32_t expected = FrameEpoch(d.bridgeIndex-kRingSize);
++        if (sharedLoad(h.epoch) == expected &&
++            vk->vkGetQueryPoolResults(vk->device(), pool, base, Count, sizeof(game), game,
++                                      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
++            GpuIntervals(game, h, expected, bits, delta)) {
++          for (unsigned i = 0; i < 8; i++) ticks[i][samples] = delta[i];
++          direct += sampled[d.slot];
++          ++samples;
++        }
++        if ((d.bridgeIndex-kRingSize+1) % Batch == 0) {
++          auto median = [&](unsigned i) {
++            auto t = ticks[i];
++            if (!samples) return -1.;
++            std::sort(t, t+samples);
++            return (t[(samples-1)/2] + t[samples/2]) * (.5 * us);
++          };
++          Logger::info(str::format("upscale64: GPU medians us n=", samples,
++            " input=", median(0), " to_helper=", median(1), " setup=", median(2),
++            " dispatch=", median(3), " commit=", median(4), " to_game=", median(5),
++            " resolve=", median(6), " output=", median(7), " direct=", direct));
++          samples = direct = 0;
++        }
++      }
++      sampled[d.slot] = sourceView;
++      vk->vkCmdResetQueryPool(cmd, pool, base, Count);
++    }
++  };
++
++  class BridgePass final : public RcObject {
++  public:
++    explicit BridgePass(DxvkDevice* device)
++    : m_device(device), m_vk(device->vkd()), m_dev(m_vk->device()) { }
++    ~BridgePass();
++    void init(uint32_t w, uint32_t h, uint32_t mode, uint32_t method);
++    bool usable() const { return !m_session->retired.load(); }
++    UbFsrInfo info() const {
++      UbFsrInfo i = m_info;
++      i.frames = m_frames.load();
++      return i;
++    }
++    void record(DxvkContext* ctx, const Images& src, const UbFsrFrame& f);
++
++  private:
++    struct Pipe {
++      VkDescriptorSetLayout bindings = VK_NULL_HANDLE;
++      VkPipelineLayout layout = VK_NULL_HANDLE;
++      VkPipeline pipeline = VK_NULL_HANDLE;
++      VkDescriptorSet set = VK_NULL_HANDLE;
++    };
++
++    DxvkDevice* m_device;
++    Rc<vk::DeviceFn> m_vk;
++    VkDevice m_dev;
++    UbFsrInfo m_info = {};
++    VkImage m_image[ImageCount] = {};
++    VkDeviceMemory m_memory[ImageCount] = {};
++    VkImageView m_scene = VK_NULL_HANDLE, m_helper = VK_NULL_HANDLE, m_latch = VK_NULL_HANDLE, m_final = VK_NULL_HANDLE;
++    VkSampler m_sampler = VK_NULL_HANDLE;
++    VkDescriptorPool m_pool = VK_NULL_HANDLE;
++    Pipe m_latchPipe, m_resolvePipe;
++    std::shared_ptr<Session> m_session = std::make_shared<Session>();
++    std::atomic<uint32_t> m_frames = 0;
++    bool m_first = true;
++    Rc<FirstDecision> m_proof;
++    std::unique_ptr<Trace> m_trace;
++    // Only reuse a source descriptor once its post command list retires.
++    struct Ticket : RcObject {
++      Rc<BridgePass> owner;
++      uint32_t slot;
++      ~Ticket() { owner->m_busy[slot] = false; }
++    };
++    std::atomic<bool> m_busy[kRingSize] = {};
++    VkDescriptorSet m_direct[kRingSize] = {};
++    VkDescriptorSet sceneSet(const Rc<DxvkImage>& scene, Rc<Ticket>& ticket);
++    VkCommandBuffer m_cmd = VK_NULL_HANDLE;
++
++    void createImage(uint32_t index, VkFormat format, uint32_t w, uint32_t h, VkImageUsageFlags usage, HANDLE* exported);
++    VkImageView view(uint32_t index, VkFormat format);
++    void pipe(Pipe& p, const uint32_t* code, size_t size, const VkDescriptorSetLayoutBinding* b, uint32_t count);
++    void barrier(VkPipelineStageFlags src, VkPipelineStageFlags dst);
++    void ownership(bool release);
++    void latch(DxvkCommandList* list, uint32_t slot, uint32_t mode, uint32_t pending, uint32_t fallback);
++  };
++
++  BridgePass::~BridgePass() {
++    // Runs only after every command list that used this pass has retired,
++    // so no GPU work waits on the helper any more.
++    if (m_session->stop) SetEvent(m_session->stop);
++    if (m_trace && m_trace->pool) m_vk->vkDestroyQueryPool(m_dev, m_trace->pool, nullptr);
++    m_vk->vkDestroyPipeline(m_dev, m_latchPipe.pipeline, nullptr);
++    m_vk->vkDestroyPipelineLayout(m_dev, m_latchPipe.layout, nullptr);
++    m_vk->vkDestroyDescriptorSetLayout(m_dev, m_latchPipe.bindings, nullptr);
++    m_vk->vkDestroyPipeline(m_dev, m_resolvePipe.pipeline, nullptr);
++    m_vk->vkDestroyPipelineLayout(m_dev, m_resolvePipe.layout, nullptr);
++    m_vk->vkDestroyDescriptorSetLayout(m_dev, m_resolvePipe.bindings, nullptr);
++    m_vk->vkDestroyDescriptorPool(m_dev, m_pool, nullptr);
++    m_vk->vkDestroySampler(m_dev, m_sampler, nullptr);
++    for (VkImageView v : {m_scene, m_helper, m_latch, m_final})
++      m_vk->vkDestroyImageView(m_dev, v, nullptr);
++    for (uint32_t i = 0; i < ImageCount; ++i) {
++      m_vk->vkDestroyImage(m_dev, m_image[i], nullptr);
++      m_vk->vkFreeMemory(m_dev, m_memory[i], nullptr);
++    }
++  }
++
++  void BridgePass::createImage(uint32_t index, VkFormat format, uint32_t w, uint32_t h,
++                               VkImageUsageFlags usage, HANDLE* exported) {
++    VkExternalMemoryImageCreateInfo ext = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO};
++    ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++    VkImageCreateInfo ici = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
++    ici.pNext = exported ? &ext : nullptr;
++    ici.imageType = VK_IMAGE_TYPE_2D;
++    ici.format = format;
++    ici.extent = {w, h, 1};
++    ici.mipLevels = 1;
++    ici.arrayLayers = 1;
++    ici.samples = VK_SAMPLE_COUNT_1_BIT;
++    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
++    ici.usage = usage;
++    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
++    check(m_vk->vkCreateImage(m_dev, &ici, nullptr, &m_image[index]), "image");
++    VkMemoryRequirements req;
++    m_vk->vkGetImageMemoryRequirements(m_dev, m_image[index], &req);
++    VkMemoryDedicatedAllocateInfo dedicated = {VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
++    dedicated.image = m_image[index];
++    VkExportMemoryAllocateInfo exportInfo = {VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO};
++    exportInfo.pNext = &dedicated;
++    exportInfo.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++    const auto& props = m_device->adapter()->memoryProperties();
++    uint32_t type = UINT32_MAX;
++    for (uint32_t i = 0; i < props.memoryTypeCount && type == UINT32_MAX; ++i)
++      if ((req.memoryTypeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++        type = i;
++    if (type == UINT32_MAX) throw DxvkError("upscale64: no device memory type");
++    VkMemoryAllocateInfo a = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++    a.pNext = exported ? static_cast<const void*>(&exportInfo) : static_cast<const void*>(&dedicated);
++    a.allocationSize = req.size;
++    a.memoryTypeIndex = type;
++    check(m_vk->vkAllocateMemory(m_dev, &a, nullptr, &m_memory[index]), "memory");
++    check(m_vk->vkBindImageMemory(m_dev, m_image[index], m_memory[index], 0), "bind");
++    m_info.memoryKiB += uint32_t((req.size + 1023) / 1024);
++    if (exported) {
++      VkMemoryGetWin32HandleInfoKHR get = {VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR};
++      get.memory = m_memory[index];
++      get.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++      check(m_vk->vkGetMemoryWin32HandleKHR(m_dev, &get, exported), "export");
++    }
++  }
++
++  VkImageView BridgePass::view(uint32_t index, VkFormat format) {
++    VkImageViewCreateInfo v = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++    v.image = m_image[index];
++    v.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    v.format = format;
++    v.subresourceRange = Color;
++    VkImageView out = VK_NULL_HANDLE;
++    check(m_vk->vkCreateImageView(m_dev, &v, nullptr, &out), "view");
++    return out;
++  }
++
++  void BridgePass::pipe(Pipe& p, const uint32_t* code, size_t size, const VkDescriptorSetLayoutBinding* b, uint32_t count) {
++    VkDescriptorSetLayoutCreateInfo l = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
++    l.bindingCount = count;
++    l.pBindings = b;
++    check(m_vk->vkCreateDescriptorSetLayout(m_dev, &l, nullptr, &p.bindings), "set layout");
++    VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
++    VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
++    pl.setLayoutCount = 1;
++    pl.pSetLayouts = &p.bindings;
++    pl.pushConstantRangeCount = 1;
++    pl.pPushConstantRanges = &push;
++    check(m_vk->vkCreatePipelineLayout(m_dev, &pl, nullptr, &p.layout), "pipeline layout");
++    VkShaderModuleCreateInfo sm = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
++    sm.codeSize = size;
++    sm.pCode = code;
++    VkShaderModule module = VK_NULL_HANDLE;
++    check(m_vk->vkCreateShaderModule(m_dev, &sm, nullptr, &module), "shader");
++    VkComputePipelineCreateInfo c = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
++    c.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, module, "main"};
++    c.layout = p.layout;
++    VkResult vr = m_vk->vkCreateComputePipelines(m_dev, VK_NULL_HANDLE, 1, &c, nullptr, &p.pipeline);
++    m_vk->vkDestroyShaderModule(m_dev, module, nullptr);
++    check(vr, "pipeline");
++    VkDescriptorSetAllocateInfo a = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++    a.descriptorPool = m_pool;
++    a.descriptorSetCount = 1;
++    a.pSetLayouts = &p.bindings;
++    check(m_vk->vkAllocateDescriptorSets(m_dev, &a, &p.set), "descriptor set");
++  }
++
++  void BridgePass::init(uint32_t w, uint32_t h, uint32_t mode, uint32_t method) {
++    const auto& features = m_device->features();
++    const auto& props = m_device->properties();
++    if (!features.khrExternalMemoryWin32 || !features.khrExternalSemaphoreWin32 || !props.vk11.deviceLUIDValid)
++      throw DxvkError("upscale64: external memory, semaphores or adapter LUID unavailable");
++    const std::wstring exe = helperPath();
++    if (exe.empty()) throw DxvkError("upscale64: upscale64.exe not found beside d3d9.dll");
++
++    m_info.outputWidth = w;
++    m_info.outputHeight = h;
++    const uint32_t scale = mode > 3 ? mode : QualityScale(mode);
++    m_info.width = ScaledDimension(w, scale);
++    m_info.height = ScaledDimension(h, scale);
++    if (m_info.width < 100 || m_info.height < 100 || w > 16384 || h > 16384) throw DxvkError("upscale64: invalid size");
++    m_info.phases = JitterPhaseCount(m_info.width, w);
++
++    if (env::getEnvVar("DXVK_UNBOUND_UPSCALE_TRACE") == "1") {
++      m_proof = new FirstDecision;
++      m_proof->init(m_device);
++      m_trace = std::make_unique<Trace>();
++      m_trace->init(m_device);
++    }
++    Session& state = *m_session;
++    state.owner = m_device;
++    auto& handles = state.exports;
++    {
++      for (uint32_t i = 0; i < kSharedImageCount; ++i) {
++        const bool out = i == kImgOutColor, latchImage = i == kImgLatch;
++        createImage(i, VkFormat(kImageVkFormat[i]), latchImage ? kRingSize : out ? w : m_info.width,
++                    latchImage ? 1u : out ? h : m_info.height, VkImageUsageFlags(kImageUsageBits), &handles[i]);
++      }
++      // A dead helper can leave shared color in a vendor-specific layout.
++      // Sample the original scene. Keep a private copy path for unsampleable views.
++      createImage(Scene, VK_FORMAT_R16G16B16A16_SFLOAT, m_info.width, m_info.height,
++                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, nullptr);
++      createImage(Final, VK_FORMAT_R16G16B16A16_SFLOAT, w, h,
++                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, nullptr);
++      m_scene = view(Scene, VK_FORMAT_R16G16B16A16_SFLOAT);
++      m_helper = view(kImgOutColor, VK_FORMAT_R16G16B16A16_SFLOAT);
++      m_latch = view(kImgLatch, VK_FORMAT_R32_UINT);
++      m_final = view(Final, VK_FORMAT_R16G16B16A16_SFLOAT);
++
++      VkSamplerCreateInfo s = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
++      s.magFilter = s.minFilter = VK_FILTER_LINEAR;
++      s.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
++      s.addressModeU = s.addressModeV = s.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
++      check(m_vk->vkCreateSampler(m_dev, &s, nullptr, &m_sampler), "sampler");
++      VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 + 3*kRingSize},
++                                      {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1 + kRingSize}};
++      VkDescriptorPoolCreateInfo pool = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
++      pool.maxSets = 2 + kRingSize;
++      pool.poolSizeCount = 2;
++      pool.pPoolSizes = sizes;
++      check(m_vk->vkCreateDescriptorPool(m_dev, &pool, nullptr, &m_pool), "descriptor pool");
++      constexpr auto Compute = VK_SHADER_STAGE_COMPUTE_BIT;
++      VkDescriptorSetLayoutBinding latchBinding = {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, Compute};
++      pipe(m_latchPipe, d3d9_upscale_latch, sizeof(d3d9_upscale_latch), &latchBinding, 1);
++      VkDescriptorSetLayoutBinding resolveBindings[] = {
++        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, Compute}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, Compute},
++        {2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, Compute}, {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, Compute}};
++      pipe(m_resolvePipe, d3d9_upscale_resolve, sizeof(d3d9_upscale_resolve), resolveBindings, 4);
++      // The helper, latch and destination stay fixed for the whole pass.
++      VkDescriptorImageInfo images[] = {{m_sampler, m_scene, General}, {VK_NULL_HANDLE, m_helper, General},
++                                        {VK_NULL_HANDLE, m_latch, General}, {VK_NULL_HANDLE, m_final, General}};
++      VkWriteDescriptorSet writes[5] = {};
++      for (uint32_t i = 0; i < 5; ++i) {
++        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
++        writes[i].descriptorCount = 1;
++        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
++      }
++      writes[0].dstSet = m_latchPipe.set;
++      writes[0].pImageInfo = &images[2];
++      for (uint32_t i = 0; i < 4; ++i) {
++        writes[1 + i].dstSet = m_resolvePipe.set;
++        writes[1 + i].dstBinding = i;
++        writes[1 + i].pImageInfo = &images[i];
++      }
++      writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++      m_vk->vkUpdateDescriptorSets(m_dev, 5, writes, 0, nullptr);
++      VkDescriptorSetAllocateInfo a = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
++      a.descriptorPool = m_pool;
++      a.descriptorSetCount = 1;
++      a.pSetLayouts = &m_resolvePipe.bindings;
++      for (auto& set : m_direct) {
++        check(m_vk->vkAllocateDescriptorSets(m_dev, &a, &set), "source set");
++        for (uint32_t i = 2; i < 5; i++) writes[i].dstSet = set;
++        m_vk->vkUpdateDescriptorSets(m_dev, 3, &writes[2], 0, nullptr);
++      }
++
++      DxvkFenceCreateInfo fence = {};
++      fence.initialValue = 0;
++      fence.sharedType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_WIN32_BIT;
++      state.fence = m_device->createFence(fence);
++      handles[kSharedImageCount] = state.fence->sharedHandle();
++      if (!handles[kSharedImageCount] || handles[kSharedImageCount] == INVALID_HANDLE_VALUE)
++        throw DxvkError("upscale64: timeline export");
++
++      SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), nullptr, TRUE};
++      state.mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &inheritable, PAGE_READWRITE, 0, sizeof(UbUpscaleShared), nullptr);
++      state.wake = CreateEventW(&inheritable, FALSE, FALSE, nullptr);
++      state.stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++      if (!state.mapping || !state.wake || !state.stop ||
++          !DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &state.host, SYNCHRONIZE, TRUE, 0))
++        throw DxvkError("upscale64: process objects");
++      state.shared = static_cast<UbUpscaleShared*>(MapViewOfFile(state.mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(UbUpscaleShared)));
++      if (!state.shared) throw DxvkError("upscale64: shared memory");
++      std::memset(state.shared, 0, sizeof(*state.shared));
++      auto& s0 = *state.shared;
++      s0.magic = kSharedMagic;
++      s0.version = kProtocolVersion;
++      s0.trace = m_trace && m_trace->pool;
++      s0.method = method;
++      s0.scaleTenThousandths = scale;
++      s0.quality = qualityFor(mode);
++      s0.renderWidth = m_info.width;
++      s0.renderHeight = m_info.height;
++      s0.upscaleWidth = w;
++      s0.upscaleHeight = h;
++      std::memcpy(s0.adapterLuid, props.vk11.deviceLUID, 8);
++      s0.jitterPhases = m_info.phases;
++      s0.memoryKiB = m_info.memoryKiB;
++      for (uint32_t i = 0; i < kSharedImageCount; ++i)
++        s0.imgHandles[i] = uint64_t(uintptr_t(handles[i]));
++      s0.semHandle = uint64_t(uintptr_t(handles[kSharedImageCount]));
++      s0.hostProcHandle = uint64_t(uintptr_t(state.host));
++      s0.wakeEventHandle = uint64_t(uintptr_t(state.wake));
++    }
++    std::thread([session = m_session, exe] {
++      try {
++        session->launch(exe);
++      } catch (...) {
++        session->retired = true;
++        Logger::warn("upscale64: could not launch helper");
++      }
++    }).detach();
++    Logger::info(str::format("upscale64: method ", method, ", ", m_info.width, "x", m_info.height,
++                             " -> ", w, "x", h, ", quality ", state.shared->quality));
++  }
++
++  Session::~Session() {
++    if (shared) UnmapViewOfFile(shared);
++    for (HANDLE h : exports) if (h && h != INVALID_HANDLE_VALUE) CloseHandle(h);
++    for (HANDLE h : {job, process, host, wake, mapping, stop}) if (h) CloseHandle(h);
++  }
++
++  void Session::launch(const std::wstring& exe) {
++    job = killOnCloseJob();
++    if (!job) throw DxvkError("upscale64: job");
++    HANDLE inherit[kSharedImageCount + 4] = {};
++    uint32_t count = 0;
++    for (HANDLE h : exports) {
++      if (!SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT))
++        throw DxvkError("upscale64: handle");
++      inherit[count++] = h;
++    }
++    inherit[count++] = mapping;
++    inherit[count++] = wake;
++    inherit[count++] = host;
++    if (!spawn(exe, L"--run " + std::to_wstring(uint64_t(uintptr_t(mapping))), inherit, count, job, 0, process))
++      throw DxvkError("upscale64: process");
++    for (HANDLE& h : exports) { CloseHandle(h); h = nullptr; }
++    CloseHandle(host);
++    host = nullptr;
++    watch();
++  }
++
++  void Session::watch() {
++    const HANDLE events[] = {stop, process};
++    StallWatch stall;
++    const uint64_t start = nowMs();
++    for (;;) {
++      DWORD result = WaitForMultipleObjects(2, events, FALSE, 5);
++      if (result == WAIT_OBJECT_0) {
++        InterlockedExchange(reinterpret_cast<volatile LONG*>(&shared->stopRequested), 1);
++        SetEvent(wake);
++        return;
++      }
++      const bool exited = result == WAIT_OBJECT_0 + 1;
++      const bool ready = sharedLoad(shared->helperReady) != 0;
++      const uint32_t failed = sharedLoad(shared->helperFailed);
++      const uint64_t now = nowMs();
++      const bool hung = ready && stall.hung(now, fence->getValue());
++      const bool late = !ready && now - start > kStartTimeoutMs;
++      if (!exited && !failed && !hung && !late && !coord.isFaulted()) continue;
++      uint64_t target = 0;
++      coord.triggerFault(target);
++      retired = true;
++      if (!exited) {
++        TerminateProcess(process, 1);
++        // The helper never queues GPU timeline signals. Once its CPU
++        // is gone we own the even values for every outstanding picture.
++        WaitForSingleObject(process, 1000);
++      }
++      const auto& vk = owner->vkd();
++      for (;;) {
++        uint64_t signal = 0;
++        const auto a = Coordinator::nextDrainStep(fence->getValue(), target, signal);
++        if (a == DrainAction::Complete) break;
++        if (a == DrainAction::SignalEven) {
++          VkSemaphoreSignalInfo info = {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO};
++          info.semaphore = fence->handle();
++          info.value = signal;
++          if (vk->vkSignalSemaphore(vk->device(), &info) != VK_SUCCESS) break;
++        } else if (WaitForSingleObject(stop, 1) == WAIT_OBJECT_0) return;
++      }
++      Logger::warn(str::format("upscale64: helper ", exited ? "ended" : hung ? "hung" : late ? "never ready" : "failed",
++                               " (code ", failed, "), smoothing falls back"));
++      return;
++    }
++  }
++
++  void BridgePass::barrier(VkPipelineStageFlags src, VkPipelineStageFlags dst) {
++    VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++    b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++    b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++    m_vk->vkCmdPipelineBarrier(m_cmd, src, dst, 0, 1, &b, 0, nullptr, 0, nullptr);
++  }
++
++  void BridgePass::ownership(bool release) {
++    VkImageMemoryBarrier b[kSharedImageCount] = {};
++    const uint32_t family = m_device->queues().graphics.queueFamily;
++    for (uint32_t i = 0; i < kSharedImageCount; ++i) {
++      b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++      b[i].oldLayout = b[i].newLayout = General;
++      b[i].srcQueueFamilyIndex = release ? family : VK_QUEUE_FAMILY_EXTERNAL;
++      b[i].dstQueueFamilyIndex = release ? VK_QUEUE_FAMILY_EXTERNAL : family;
++      b[i].srcAccessMask = release ? VK_ACCESS_MEMORY_WRITE_BIT : 0;
++      b[i].dstAccessMask = release ? 0 : VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++      b[i].image = m_image[i];
++      b[i].subresourceRange = Color;
++    }
++    m_vk->vkCmdPipelineBarrier(m_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                               0, 0, nullptr, 0, nullptr, kSharedImageCount, b);
++  }
++
++  void BridgePass::latch(DxvkCommandList* list, uint32_t slot, uint32_t mode, uint32_t pending, uint32_t fallback) {
++    const uint32_t push[4] = {slot, mode, pending, fallback};
++    m_vk->vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_latchPipe.pipeline);
++    m_vk->vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_latchPipe.layout, 0, 1, &m_latchPipe.set, 0, nullptr);
++    m_vk->vkCmdPushConstants(m_cmd, m_latchPipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), push);
++    list->cmdDispatch(DxvkCmdBuffer::ExecBuffer, 1, 1, 1);
++  }
++
++  VkDescriptorSet BridgePass::sceneSet(const Rc<DxvkImage>& scene, Rc<Ticket>& ticket) {
++    // Never read the helper's copy for alpha or fallback. DXVK keeps the
++    // unexported source alive until the post command list retires.
++    const uint32_t slot = m_frames.load() % kRingSize;
++    if (m_busy[slot] || !(scene->info().usage & VK_IMAGE_USAGE_SAMPLED_BIT))
++      return m_resolvePipe.set;
++    DxvkImageViewKey key = {};
++    key.viewType = VK_IMAGE_VIEW_TYPE_2D;
++    key.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
++    key.format = VK_FORMAT_R16G16B16A16_SFLOAT;
++    key.aspects = VK_IMAGE_ASPECT_COLOR_BIT;
++    key.mipCount = 1;
++    key.layerCount = 1;
++    key.layout = General;
++    Rc<DxvkImageView> view;
++    try { view = scene->createView(key); }
++    catch (const DxvkError&) { return m_resolvePipe.set; }
++    if (!view || !view->handle()) return m_resolvePipe.set;
++    ticket = new Ticket;
++    ticket->owner = this;
++    ticket->slot = slot;
++    m_busy[slot] = true;
++    VkDescriptorImageInfo image = {m_sampler, view->handle(), General};
++    VkWriteDescriptorSet write = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
++    write.dstSet = m_direct[slot];
++    write.descriptorCount = 1;
++    write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
++    write.pImageInfo = &image;
++    m_vk->vkUpdateDescriptorSets(m_dev, 1, &write, 0, nullptr);
++    return write.dstSet;
++  }
++
++  void BridgePass::record(DxvkContext* ctx, const Images& src, const UbFsrFrame& f) {
++    constexpr auto All = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
++    Session& state = *m_session;
++    auto& shared = *state.shared;
++    const uint64_t completed = uint64_t(InterlockedCompareExchange64(
++        reinterpret_cast<volatile LONG64*>(&shared.framesCompleted), 0, 0));
++    auto begin = [&] {
++      auto list = ctx->beginExternalRendering();
++      m_cmd = list->externalBuffer();
++      for (uint32_t i = 0; i < src.size(); ++i)
++        if (src[i]) list->track(src[i], i == kImgOutColor ? DxvkAccess::Write : DxvkAccess::Read);
++      list->track(Rc<BridgePass>(this));
++      return list;
++    };
++
++    for (const auto& img : src)
++      if (img) ctx->transformImage(img, img->getAvailableSubresources(), img->info().layout, General);
++    auto list = begin();
++    Rc<Ticket> ticket;
++    const VkDescriptorSet resolve = sceneSet(src[0], ticket);
++    const auto d = state.coord.beginFrame(sharedLoad(shared.helperReady) != 0,
++                                          sharedLoad(shared.helperFailed) != 0, completed);
++    const bool send = d.route == FrameRoute::Bridge;
++
++    // Raw Vulkan commands alone do not mark an exec buffer as used. Route
++    // both copies and dispatches through DXVK, including in an empty list.
++    auto copy = [&](VkImage from, VkImage to, uint32_t width, uint32_t height) {
++      VkImageCopy2 region = {VK_STRUCTURE_TYPE_IMAGE_COPY_2};
++      region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++      region.extent = {width, height, 1};
++      VkCopyImageInfo2 ci = {VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
++      ci.srcImage = from;
++      ci.dstImage = to;
++      ci.srcImageLayout = ci.dstImageLayout = General;
++      ci.regionCount = 1;
++      ci.pRegions = &region;
++      list->cmdCopyImage(DxvkCmdBuffer::ExecBuffer, &ci);
++    };
++
++    if (m_first) {
++      VkImageMemoryBarrier b[ImageCount] = {};
++      for (uint32_t i = 0; i < ImageCount; ++i) {
++        b[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++        b[i].newLayout = General;
++        b[i].srcQueueFamilyIndex = b[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++        b[i].dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++        b[i].image = m_image[i];
++        b[i].subresourceRange = Color;
++      }
++      m_vk->vkCmdPipelineBarrier(m_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, All, 0, 0, nullptr, 0, nullptr, ImageCount, b);
++      m_first = false;
++    }
++    // The prior post is on this same graphics queue and already waits
++    // for 2k. A second wait would hold up the game's unrelated draws.
++    constexpr auto Compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
++    constexpr auto Transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
++    barrier(All, Transfer | Compute);
++    const bool trace = send && m_trace && m_trace->pool;
++    auto stamp = [&](uint32_t i) {
++      if (trace) m_vk->vkCmdWriteTimestamp(m_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++                                          m_trace->pool, Trace::Count*d.slot + i);
++    };
++    if (trace) m_trace->begin(m_vk.ptr(), m_cmd, shared, d, ticket != nullptr);
++    stamp(0);
++    if (!ticket) copy(src[0]->handle(), m_image[Scene], m_info.width, m_info.height);
++    if (send) {
++      latch(list.ptr(), d.slot, 0, LatchPending(d.epoch), 0);
++      for (uint32_t i = 0; i < 4; ++i) {
++        if (src[i]) {
++          copy(src[i]->handle(), m_image[i], m_info.width, m_info.height);
++        } else {
++          VkClearColorValue zero = {};
++          m_vk->vkCmdClearColorImage(m_cmd, m_image[i], General, &zero, 1, &Color);
++        }
++      }
++      ownership(true);
++      stamp(1);
++      list->invalidateDescriptorHeapBinding();
++      ctx->signalFence(state.fence, d.signalAfterPre);
++
++      UbUpscaleRingSlot& slot = shared.ring[d.slot];
++      slot.frameEpoch = d.epoch;
++      slot.renderWidth = m_info.width;
++      slot.renderHeight = m_info.height;
++      slot.upscaleWidth = m_info.outputWidth;
++      slot.upscaleHeight = m_info.outputHeight;
++      slot.jitterX = f.jitterX;
++      slot.jitterY = f.jitterY;
++      slot.frameTimeMs = f.elapsedMs;
++      slot.cameraNear = f.nearPlane;
++      slot.fovVerticalRad = f.fovY;
++      slot.preExposure = 1.f;
++      slot.reset = (f.reset || d.forceReset) ? 1u : 0u;
++      // Published last: the helper reads the slot once it sees this number.
++      InterlockedExchange64(reinterpret_cast<volatile LONG64*>(&slot.sequence), LONG64(d.bridgeIndex + 1));
++      SetEvent(state.wake);
++      ctx->flushCommandList(nullptr, 0);
++
++      ctx->waitFence(state.fence, d.waitBeforePost);
++      list = begin();
++      stamp(2);
++      // The acquire already makes the helper's writes visible to the latch.
++      ownership(false);
++      latch(list.ptr(), d.slot, 1, LatchPending(d.epoch), LatchFallback(d.epoch));
++    }
++    if (ticket) list->track(std::move(ticket));
++    // Local copy (if needed) and the latch decision must precede resolve.
++    barrier(Compute | Transfer, Compute);
++    struct Push { uint32_t slot, finished; float jitterX, jitterY; };
++    const Push push = {d.slot, send ? LatchFinished(d.epoch) : 0u, f.jitterX, f.jitterY};
++    m_vk->vkCmdBindPipeline(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_resolvePipe.pipeline);
++    m_vk->vkCmdBindDescriptorSets(m_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, m_resolvePipe.layout, 0, 1, &resolve, 0, nullptr);
++    m_vk->vkCmdPushConstants(m_cmd, m_resolvePipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
++    list->cmdDispatch(DxvkCmdBuffer::ExecBuffer, (m_info.outputWidth + 7) / 8, (m_info.outputHeight + 7) / 8, 1);
++    barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
++    stamp(3);
++    copy(m_image[Final], src[kImgOutColor]->handle(), m_info.outputWidth, m_info.outputHeight);
++    stamp(4);
++    if (send && m_proof) {
++      VkBufferImageCopy region = {};
++      region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
++      region.imageOffset.x = int32_t(d.slot);
++      region.imageExtent = {1,1,1};
++      m_vk->vkCmdCopyImageToBuffer(m_cmd, m_image[kImgLatch], General, m_proof->buffer, 1, &region);
++      VkMemoryBarrier b = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++      b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++      b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
++      m_vk->vkCmdPipelineBarrier(m_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
++      m_proof->expected = push.finished;
++      list->track(std::move(m_proof));
++    }
++    barrier(Compute | Transfer, All);
++    list->invalidateDescriptorHeapBinding();
++    for (const auto& img : src)
++      if (img) ctx->transformImage(img, img->getAvailableSubresources(), General, img->info().layout);
++    ++m_frames;
++  }
++
++  // Menu-only discovery. Each adapter has its own answer. A crash, timeout
++  // or invalid exit code cannot grant support to any other method.
++  struct Probe {
++    std::atomic<uint32_t> answer{UINT32_MAX};
++    void run(const std::wstring& exe, const std::wstring& hex) {
++      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++      uint32_t mask = 0;
++      HANDLE job = killOnCloseJob();
++      if (job) {
++        for (uint32_t method = 4; method <= 6; ++method) {
++          HANDLE process = nullptr;
++          const uint32_t bit = 1u << method;
++          if (!spawn(exe, L"--probe " + hex + L" " + std::to_wstring(bit), nullptr, 0, job,
++                     BELOW_NORMAL_PRIORITY_CLASS, process)) continue;
++          DWORD code = 0;
++          uint32_t result = 0;
++          if (WaitForSingleObject(process, ProbeTimeoutMs) != WAIT_OBJECT_0)
++            TerminateProcess(process, 1);
++          else if (GetExitCodeProcess(process, &code) && ProbeAnswer(code, result) && result == bit)
++            mask |= result;
++          CloseHandle(process);
++        }
++        CloseHandle(job);
++      }
++      answer = mask;
++      Logger::info(str::format("upscale64: offered methods mask ", mask));
++    }
++  };
++
++  class D3D9Upscale final : public ComObject<IUbUpscale> {
++  public:
++    explicit D3D9Upscale(D3D9DeviceEx* parent) : m_parent(parent) { }
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** result) final {
++      if (!result) return E_POINTER;
++      *result = nullptr;
++      if (id != __uuidof(IUnknown) && id != __uuidof(IUbUpscale) && id != __uuidof(IUbFsr))
++        return E_NOINTERFACE;
++      *result = ref(this);
++      return S_OK;
++    }
++    HRESULT STDMETHODCALLTYPE Methods(uint32_t* mask) final;
++    HRESULT STDMETHODCALLTYPE Start(uint32_t method, uint32_t scale) final;
++    HRESULT STDMETHODCALLTYPE GetInfo(UbFsrInfo* info) final;
++    HRESULT STDMETHODCALLTYPE Resolve(const UbFsrFrame* frame) final;
++  private:
++    Com<D3D9DeviceEx> m_parent;
++    Rc<BridgePass> m_pass;
++  };
++
++  HRESULT queryUpscale(D3D9DeviceEx* parent, void** result) {
++    auto device = parent->GetDXVKDevice();
++    if (!device->properties().vk11.deviceLUIDValid || !device->features().khrExternalMemoryWin32 ||
++        !device->features().khrExternalSemaphoreWin32 || !D3D9Fsr::supported(parent))
++      return E_NOINTERFACE;
++    auto object = new (std::nothrow) D3D9Upscale(parent);
++    if (!object) return E_OUTOFMEMORY;
++    *result = ref(object);
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D9Upscale::Methods(uint32_t* mask) {
++    if (!mask) return E_POINTER;
++    *mask = 0;
++    try {
++      wchar_t luid[17];
++      LuidToHex(m_parent->GetDXVKDevice()->properties().vk11.deviceLUID, luid);
++      static std::mutex mutex;
++      static std::vector<std::pair<std::wstring, std::shared_ptr<Probe>>> probes;
++      std::lock_guard<std::mutex> lock(mutex);
++      for (auto& p : probes) if (p.first == luid) {
++        uint32_t result = p.second->answer.load();
++        if (result == UINT32_MAX) return S_FALSE;
++        *mask = result;
++        return S_OK;
++      }
++      auto exe = helperPath();
++      if (exe.empty()) return S_OK;
++      auto probe = std::make_shared<Probe>();
++      std::thread([probe, exe, hex = std::wstring(luid)] {
++        try { probe->run(exe, hex); }
++        catch (...) { probe->answer = 0; }
++      }).detach();
++      probes.emplace_back(luid, probe);
++      return S_FALSE;
++    } catch (...) { return E_FAIL; }
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D9Upscale::Start(uint32_t method, uint32_t scale) {
++    if (!ValidMethod(method) || scale < 4 || scale > 10000 || m_pass) return E_INVALIDARG;
++    D3DPRESENT_PARAMETERS params = {};
++    IDirect3DSwapChain9* chain = nullptr;
++    if (FAILED(m_parent->GetSwapChain(0, &chain)) || !chain) return D3DERR_NOTAVAILABLE;
++    HRESULT hr = chain->GetPresentParameters(&params);
++    chain->Release();
++    if (FAILED(hr)) return hr;
++    try {
++      Rc<BridgePass> pass = new BridgePass(m_parent->GetDXVKDevice().ptr());
++      pass->init(params.BackBufferWidth, params.BackBufferHeight, scale, method);
++      m_pass = pass;
++      return S_OK;
++    } catch (const DxvkError& e) {
++      Logger::warn(str::format("upscale64 unavailable: ", e.message()));
++    } catch (const std::exception& e) {
++      Logger::warn(str::format("upscale64 unavailable: ", e.what()));
++    }
++    return D3DERR_NOTAVAILABLE;
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D9Upscale::GetInfo(UbFsrInfo* info) {
++    if (!info || info->version != UbFsrVersion || info->bytes != sizeof(*info)) return E_INVALIDARG;
++    if (!m_pass || !m_pass->usable()) return D3DERR_NOTAVAILABLE;
++    *info = m_pass->info();
++    return S_OK;
++  }
++
++  HRESULT STDMETHODCALLTYPE D3D9Upscale::Resolve(const UbFsrFrame* frame) {
++    if (!frame || frame->version != UbFsrVersion || frame->bytes != sizeof(*frame)) return E_INVALIDARG;
++    D3D9DeviceLock lock = m_parent->LockDevice();
++    if (!m_pass || !m_pass->usable()) return D3DERR_NOTAVAILABLE;
++    auto f = *frame;
++    const auto size = m_pass->info();
++    if (f.width != size.width || f.height != size.height || f.outputWidth != size.outputWidth ||
++        f.outputHeight != size.outputHeight || !(f.nearPlane > 0.f && std::isfinite(f.nearPlane)) ||
++        !(f.fovY > 0.f && f.fovY < 3.142f) || !(f.elapsedMs >= 0.f && std::isfinite(f.elapsedMs)) ||
++        !(std::abs(f.jitterX) <= 1 && std::abs(f.jitterY) <= 1) || f.composition != f.reactive) return E_INVALIDARG;
++    Images images;
++    IDirect3DTexture9* textures[] = {f.color, f.motion, f.depth, f.reactive, f.output};
++    for (uint32_t i = 0; i < images.size(); ++i) {
++      if (!textures[i]) {
++        if (i == kImgInMask) continue;
++        return E_INVALIDARG;
++      }
++      IDirect3DDevice9* owner = nullptr;
++      if (FAILED(textures[i]->GetDevice(&owner))) return E_INVALIDARG;
++      owner->Release();
++      if (owner != m_parent.ptr()) return E_INVALIDARG;
++      images[i] = static_cast<D3D9Texture2D*>(textures[i])->GetCommonTexture()->GetImage();
++      if (!images[i]) return E_INVALIDARG;
++      const auto& desc = images[i]->info();
++      const bool dest = i == kImgOutColor;
++      if (desc.format != VkFormat(kImageVkFormat[i]) || desc.sampleCount != VK_SAMPLE_COUNT_1_BIT ||
++          desc.extent.width != (dest ? f.outputWidth : f.width) || desc.extent.height != (dest ? f.outputHeight : f.height) ||
++          !(desc.usage & (dest ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : VK_IMAGE_USAGE_TRANSFER_SRC_BIT))) return E_INVALIDARG;
++    }
++    if (images[0] == images[kImgOutColor]) return E_INVALIDARG;
++    f.color = f.depth = f.motion = f.reactive = f.composition = f.output = nullptr;
++    m_parent->EmitCs([pass = m_pass, images, f] (DxvkContext* ctx) {
++      pass->record(ctx, images, f);
++    });
++    return S_OK;
++  }
++}
+diff --git a/src/d3d9/d3d9_upscale.h b/src/d3d9/d3d9_upscale.h
+new file mode 100644
+index 0000000..09783ac
+--- /dev/null
++++ b/src/d3d9/d3d9_upscale.h
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include "d3d9_fsr_api.h"
++#include "d3d9_upscale_api.h" // staged from tools/upscale/upscale_api.h
++
++namespace dxvk {
++  class D3D9DeviceEx;
++  HRESULT queryUpscale(D3D9DeviceEx* parent, void** result);
++}
+diff --git a/src/d3d9/meson.build b/src/d3d9/meson.build
+index 09a8574..9c6dae0 100644
+--- a/src/d3d9/meson.build
++++ b/src/d3d9/meson.build
+@@ -16,6 +16,8 @@ d3d9_shaders = files([
+   'shaders/d3d9_fixed_function_vert.vert',
+   'shaders/d3d9_fixed_function_frag.frag',
+   'shaders/d3d9_fixed_function_frag_sample.frag',
++  'shaders/d3d9_upscale_latch.comp',
++  'shaders/d3d9_upscale_resolve.comp',
+ ])
+ 
+ d3d9_src = [
+@@ -56,6 +58,7 @@ d3d9_src = [
+   'd3d9_bridge.cpp',
+   'd3d9_city.cpp',
+   'd3d9_fsr.cpp',
++  'd3d9_upscale.cpp',
+   'd3d9_shader_analysis.cpp',
+ ]
+ 
+diff --git a/src/d3d9/shaders/d3d9_upscale_latch.comp b/src/d3d9/shaders/d3d9_upscale_latch.comp
+new file mode 100644
+index 0000000..f374a20
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_upscale_latch.comp
+@@ -0,0 +1,23 @@
++#version 450
++
++// Per-picture completion latch, renderer side (tools/upscale/protocol.h).
++// mode 0: before the inputs go out, mark the slot PENDING(epoch).
++// mode 1: after the helper's turn, lock out a late helper commit.
++layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
++
++layout(set = 0, binding = 0, r32ui) coherent uniform uimage2D uLatch;
++
++layout(push_constant) uniform Push {
++  uint slot;
++  uint mode;
++  uint pending;
++  uint fallback;
++} pc;
++
++void main() {
++  ivec2 c = ivec2(int(pc.slot), 0);
++  if (pc.mode == 0u)
++    imageStore(uLatch, c, uvec4(pc.pending));
++  else
++    imageAtomicCompSwap(uLatch, c, pc.pending, pc.fallback);
++}
+diff --git a/src/d3d9/shaders/d3d9_upscale_resolve.comp b/src/d3d9/shaders/d3d9_upscale_resolve.comp
+new file mode 100644
+index 0000000..acdd016
+--- /dev/null
++++ b/src/d3d9/shaders/d3d9_upscale_resolve.comp
+@@ -0,0 +1,38 @@
++#version 450
++
++// Writes the final picture. Only a picture the helper marked FINISHED for
++// this very epoch uses its output; any other picture is the current scene,
++// filtered to output size. Alpha always comes from the scene (depth of field).
++layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
++
++layout(set = 0, binding = 0) uniform sampler2D uScene;
++layout(set = 0, binding = 1, rgba16f) uniform readonly image2D uHelper;
++layout(set = 0, binding = 2, r32ui) uniform readonly uimage2D uLatch;
++layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uFinal;
++
++layout(push_constant) uniform Push {
++  uint slot;
++  uint finished;
++  vec2 jitter;
++} pc;
++
++void main() {
++  ivec2 p = ivec2(gl_GlobalInvocationID.xy);
++  ivec2 size = imageSize(uFinal);
++  if (any(greaterThanEqual(p, size))) return;
++  vec2 stepUV = 1.0 / vec2(textureSize(uScene, 0));
++  vec2 uv = (vec2(p) + 0.5) / vec2(size) + pc.jitter * stepUV;
++  vec4 color = textureLod(uScene, uv, 0.0);
++  if (pc.finished != 0u && imageLoad(uLatch, ivec2(int(pc.slot), 0)).x == pc.finished) {
++    color.rgb = imageLoad(uHelper, p).rgb;
++  } else {
++    // Spatial smoothing of the current scene until temporal AA is ready.
++    vec2 dx = vec2(stepUV.x, 0.0), dy = vec2(0.0, stepUV.y);
++    vec3 lr = textureLod(uScene, uv-dx, 0.0).rgb + textureLod(uScene, uv+dx, 0.0).rgb;
++    vec3 tb = textureLod(uScene, uv-dy, 0.0).rgb + textureLod(uScene, uv+dy, 0.0).rgb;
++    vec3 avg = 0.25 * (lr + tb);
++    float contrast = length(color.rgb - avg) / max(0.1, length(avg));
++    color.rgb = mix(color.rgb, avg, min(0.35, contrast));
++  }
++  imageStore(uFinal, p, color);
++}

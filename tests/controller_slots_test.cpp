@@ -1,4 +1,5 @@
 // Run the real output loop one wake at a time. No device, window, COM or audio stream.
+#undef NDEBUG
 #include "../src/input/dualsense_io.h"
 #include "../src/input/controller_audio.h"
 #include "../src/input/pad_sound.h"
@@ -18,6 +19,7 @@ struct TestPads {
         Connect(root, true);
         Connect(*root.m_extra[0], false);
     }
+    static void Product(ControllerIo& pad, uint16_t id) { pad.m_pid = id; }
     static OutputState State(const ControllerIo& pad) { return pad.m_desired; }
     static int Pending(const ControllerIo& pad) { return pad.m_soundCount; }
     static void Report(ControllerIo& pad, DWORD age) {
@@ -42,6 +44,7 @@ static HRESULT NoCom() { return E_FAIL; }
 #undef WaitForMultipleObjects
 
 void ub::ScriptCall::original() {}
+double ub::Now() { return io::time; }
 bool ub::HookScript(const char*, void (*)(ScriptCall&)) { return false; }
 ub::Module* ub::steps::Find(const char*) { return nullptr; }
 bool ub::dualsense::PadOpus::Open() { assert(false); return false; }
@@ -95,6 +98,102 @@ static DWORD Step() {
     return WAIT_OBJECT_0+1;
 }
 
+// What the game hears of the right trigger, through the service the input poll calls.
+static void GunTriggers(io::ControllerIo& root) {
+    auto given = [](int slot, int raw) { InputReport in{}; in.r2 = uint8_t(raw); return int(services.trigger(slot, in)); };
+    auto rest = [&] { given(kDirectSlot, 0); };
+    io::time = 50;
+    current = {};
+    current.slot = kDirectSlot;
+    current.updated = 50;
+    current.feel = Full;
+    feel = Full;
+    for (int weapon : {Heavy, Light, Sniper}) {
+        current.weapon = weapon;
+        rest();
+        assert(given(kDirectSlot, 40) <= 30 && given(kDirectSlot, Click(weapon)-1) <= 30);
+        assert(given(kDirectSlot, Click(weapon)) == Click(weapon));
+    }
+    current.weapon = NoWeapon;
+    rest(); assert(given(kDirectSlot, 40) == 40);
+    current.weapon = Heavy;
+    rest(); feel = Rumble; assert(given(kDirectSlot, 40) == 40); // no resistance, no click
+    rest(); feel = Full; assert(given(kDirectSlot, 40) == 30);
+    rest(); io::time = 50.3; assert(given(kDirectSlot, 40) == 40); // the resistance is parked as well
+    io::time = 50;
+    rest(); io::TestPads::Product(root, kProductDualSenseEdge); assert(given(kDirectSlot, 40) == 40);
+    rest(); io::TestPads::Product(root, kProductDualSense); assert(given(kDirectSlot, 40) == 30);
+    assert(given(kDirectSlot+1, 40) == 40); // another pad than the one that feels the gun
+    current = {};
+}
+
+// The service adds to any mouse counts already present. No key or axis
+// event is needed, and neither checks nor prompts run for an idle frame.
+static void CameraInput() {
+    alignas(4) static unsigned char input[0x180]{};
+    static int checks;
+    static bool allowed;
+    ub::controllerLook = []() -> void* { ++checks; return allowed ? input : nullptr; };
+    adjustMouse = [](float& x, float& y, bool steep) { assert(!steep); x *= 2; y *= 2/1.78f; };
+    ub::Shared().active = kDirectSlot;
+    ub::Shared().padLast = 0;
+    ub::pad::Look value{};
+    auto poll = [&] {
+        io::time += .01;
+        ++value.reports;
+        services.look(kDirectSlot,1,value,false);
+    };
+    auto& x = At<float>(input,0x108);
+    auto& y = At<float>(input,0x10C);
+    x = 7;
+    y = 8;
+    At<float>(input,0xF8) = .5f;
+    At<uint8_t>(input,0x155) = 255;
+    SetLook(100,1);
+    poll(); poll();
+    assert(!checks);
+    value.touchX = 65536;
+    poll();
+    assert(checks == 1 && x == 7 && !ub::Shared().padLast);
+    allowed = true;
+    poll();
+    assert(checks == 1 && x == 7);
+    value.touchX += 32768;
+    poll();
+    assert(x == 7 + 16384 && y == 8 && ub::Shared().padLast);
+    assert(At<uint8_t>(input,0x155) == 0 && At<uint8_t>(input,0x156) == 0);
+    ub::Shared().padLast = 0;
+    SetLook(0,0);
+    assert(!services.look);
+    value.pitch += 123456;
+    SetLook(0,1);
+    poll();
+    assert(y == 8);
+    for (unsigned flags : {0u,1u,2u,3u}) {
+        At<unsigned>(input,0xE4) = flags;
+        At<unsigned>(input,0x170) = 4;
+        y = 8;
+        value.pitch += 45*65536;
+        poll();
+        float expected = flags == 1 || flags == 2 ? -8192.f : 8192.f;
+        assert(std::abs(y-8-expected) < .002f && At<unsigned>(input,0xE4) == flags);
+    }
+    assert(At<uint8_t>(input,0x156) == 4 && ub::Shared().padLast);
+    // With the mouse module there, this movement skips the original's smoothing and must not look like mouse events.
+    static int skips;
+    exactLook = [] { ++skips; return true; };
+    y = 8;
+    value.pitch += 45*65536;
+    poll();
+    assert(y != 8 && skips == 1 && At<uint8_t>(input,0x155) == 0 && At<uint8_t>(input,0x156) == 4);
+    poll();
+    assert(skips == 1);
+    exactLook = nullptr;
+    SetLook(0,0);
+    adjustMouse = nullptr;
+    ub::controllerLook = nullptr;
+}
+
 static BOOLEAN WINAPI Address(HANDLE, PVOID data, ULONG size) {
     auto* p = static_cast<BYTE*>(data);
     assert(size == 64 && *p == 9);
@@ -117,6 +216,8 @@ int main() {
     pad = &root;
     io::TestPads::Attach(root);
     assert(!root.ForSlot(4) && !root.ForSlot(io::kEndSlot) && !root.ForSlot(kDirectSlot+2));
+    GunTriggers(root);
+    CameraInput();
     ub::Shared().active = kDirectSlot;
     accepting = true;
     speakerMode = SpeakerOnly;

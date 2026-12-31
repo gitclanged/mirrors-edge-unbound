@@ -60,6 +60,7 @@ void __cdecl Async(int limited, float seconds) {
     // Leave the separate 3 ms map transition path alone. The 20 ms world
     // request is additional to StaticTick and cannot sustain 1.24 CPU s/s.
     if (!ub::Global<int>(0x204A378)) { normal.debt = priority.debt = 0; return; }
+    ub::slow::Scope step(ub::Shared().watch.game, limited ? "streaming" : "streaming flush");
     double outer = deadline;
     deadline = 0;
     if (!limited || (seconds != .005f && seconds != .020f) || !Playing()) {
@@ -83,6 +84,7 @@ void __cdecl Async(int limited, float seconds) {
 
 void __cdecl Purge(int limited, float seconds) {
     if (!ub::Global<int>(0x204A308)) { purge.debt = 0; return; }
+    ub::slow::Scope step(ub::Shared().watch.game, "object purge");
     if (!limited || !Playing()) return collect(limited, seconds);
     double available = purge.allowance(seconds, PurgeDt());
     double start = ub::Now();

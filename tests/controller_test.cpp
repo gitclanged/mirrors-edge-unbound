@@ -75,6 +75,26 @@ void Events() {
     f.voices[Frame::Recoil] = {Event::Shot,100,.2f,.52f,HapticKind::LandingMedium};
     m = Evaluate(f,100.01,0,false);
     assert(m.output.rightTrigger == TriggerVibration(2,6,32) && m.rightTrigger > .5f);
+    // The sniper rifle: full force from the first zone to its click, and a longer, stronger kick.
+    assert(ClassifyWeapon("TdSharedContent.TdWeapon_Sniper_BarretM95",Heavy) == Sniper);
+    assert(ClassifyWeapon("TdGame.TdWeapon_Heavy",Heavy) == Heavy && ClassifyWeapon("X.TdWeapon_Pistol_Colt1911",Light) == Light);
+    assert(ClassifyWeapon("X.TdWeapon_Sniper_BarretM95",0) == NoWeapon && ClassifyWeapon("TdGame.TdDmgType_Sniper_Bullet",Heavy) == Heavy);
+    const auto usual = f.voices[Frame::Recoil];
+    f.voices[Frame::Recoil] = {};
+    f.weapon = Sniper;
+    const auto pull = Evaluate(f,100,0,false).output.rightTrigger;
+    const int last = (Click(Sniper)-1)*10/255; // the zone just before the click
+    assert(pull.bytes[0] == 0x21 && last == 5);
+    for (int zone = 0; zone <= last; ++zone)
+        assert((pull.bytes[1] >> zone & 1) && (ReadLe32(pull.bytes.data()+3) >> 3*zone & 7) == 7);
+    assert(!(pull.bytes[1] >> (last+1)) && !pull.bytes[2]);
+    f.voices[Frame::Recoil] = Recoil(100,Sniper);
+    const auto kick = Evaluate(f,100.01,0,false);
+    assert(kick.output.rightTrigger == TriggerVibration(0,8,18) && kick.rightTrigger > m.rightTrigger);
+    assert(kick.output.motorLeft > m.output.motorLeft && kick.output.motorRight > m.output.motorRight);
+    assert(Evaluate(f,100.1,0,false).playing && Evaluate(f,100.13,0,false).output.rightTrigger == pull);
+    f.voices[Frame::Recoil] = usual;
+    assert(Recoil(100,Heavy).left == usual.left && Recoil(100,Heavy).wave == usual.wave);
     f.weapon = 0;
     assert(Evaluate(f,100.02,0,false).output.rightTrigger == TriggerOff());
     f.voices[Frame::Recoil] = {};
@@ -111,6 +131,52 @@ void Events() {
     assert(Evaluate(f,100.21,~0u,false).output == MakeGoodbyeState());
     f.slot = -1;
     assert(Evaluate(f,100,~0u,false).output == MakeGoodbyeState());
+}
+
+// The game presses at more than 30 of 255. Guns fire where the resistance gives way.
+void GunFiresAtTheClick() {
+    for (int raw = 0; raw < 256; ++raw) { // nothing in the hand: the same as without the mod
+        TriggerGate g;
+        assert(g.Pass(uint8_t(raw),0) == raw);
+    }
+    assert(!Click(NoWeapon) && Click(Heavy) == 128 && Click(Light) == 128 && Click(Sniper) == 153);
+    for (int weapon : {Heavy,Light,Sniper}) {
+        const int click = Click(weapon);
+        TriggerGate g;
+        int shots = 0;
+        bool pressed = false;
+        auto to = [&](int raw, int at) {
+            const int given = g.Pass(uint8_t(raw),at);
+            const bool now = given > 30;
+            shots += now && !pressed;
+            return pressed = now;
+        };
+        for (int raw = 0; raw < 256; ++raw) assert(to(raw,click) == (raw >= click));
+        assert(shots == 1);
+        // the kick of an automatic gun pushes the finger back a little: still one long burst
+        for (int raw : {255,click+3,click-1,click-30,click+8,click-38}) assert(to(raw,click));
+        assert(shots == 1);
+        // a quick tap needs no full release
+        assert(!to(click-39,click) && to(click,click) && shots == 2);
+        // a pull straight from rest to the end, as fast as a report
+        assert(!to(0,click) && to(255,click) && shots == 3);
+        // resting half way, then the gun is gone or the game pauses: no punch until the finger has let go
+        assert(!to(0,click) && !to(100,click) && !to(100,0) && !to(60,0) && !to(30,0));
+        assert(to(31,0) && shots == 4);
+        // a held press survives the end of the gun and ends with the finger
+        to(0,click); assert(to(255,click) && to(255,0) && !to(10,0));
+        // gun picked up while the trigger is half way down
+        to(0,0); to(60,0); assert(!to(60,click) && to(click,click));
+    }
+    // the point travels with the report, by cable and by radio
+    for (bool bt : {false,true}) {
+        uint8_t raw[78]{};
+        raw[0] = bt ? kBtReportId : kUsbInputReportId;
+        raw[(bt ? 2 : 1) + 5] = 140;
+        raw[(bt ? 2 : 1) + 41] = 0x25;
+        InputReport r;
+        assert(DecodeInput(raw,bt ? 78 : 64,bt,r,false) && r.r2 == 140 && r.r2State == 0x25);
+    }
 }
 
 void CableAudio() {
@@ -450,6 +516,7 @@ int main() {
     Reports();
     Touchpad();
     Events();
+    GunFiresAtTheClick();
     CableAudio();
     SpeakerWireBytes();
     std::puts("controller_test: all checks passed");

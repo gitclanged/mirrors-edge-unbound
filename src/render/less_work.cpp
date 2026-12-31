@@ -41,6 +41,7 @@ unsigned g_rolls;
 // CE8122 is the main scene, unlike the capture calls to CE6C80. Sample even on
 // frames with no eligible primitives. Float timestamps can repeat after hours in one level.
 void __fastcall Render(void* renderer, void* edx) {
+    ub::slow::Scope step(ub::Shared().watch.render, "scene draw");
     using Clock = std::chrono::steady_clock;
     const double now = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
     void* view = ub::At<int>(renderer, 0x48) == 1 ? ub::At<void*>(renderer, 0x44) : nullptr;

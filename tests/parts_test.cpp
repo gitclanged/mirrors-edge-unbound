@@ -45,6 +45,8 @@ int main() {
         };
         assert(included("Renderer") == !!(subset & (Rate | Speed | Graphics | Interface)));
         assert(included("LoadAlso"));
+        assert(included("WindowMessages") && included("SlowFrames"));
+        assert(included("CloseRequest") == !!(subset & Interface));
         assert(included("Sound") == !!(subset & Sound));
         assert(included("Supersampling") == !!(subset & Speed));
         assert(included("Bloom") == !!(subset & Graphics));

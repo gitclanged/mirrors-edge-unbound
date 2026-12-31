@@ -20,6 +20,8 @@
 - **Screen-space sunbeams:** In `0` of `18` ordinary chapter views is the sun inside the viewport, the best-case angle looked pasted on, and the pass cost `0.05 ms` on the GPU plus up to `0.03 ms` on the render thread. The game already has its own directional sun haze.
 - **Cleaned lightmaps and 24 cm ray-traced contact shadows:** Hardly visible in normal play for up to `0.07 ms` per frame; the 25 cm screen-space sun contact shadow inside `ao_gtao.hlsl` was kept instead ([EFFECTS.md](EFFECTS.md)).
 - **Sharp ray-traced sun shadows baked into game lightmaps:** Changed more than `16/255` in only `0.3%–1.0%` of pixels, introduced stepped shadow edges on the Cranes tank platform, caused a `19.6 ms` frame during sublevel streaming (`10.6 ms` without), required `882 MB` on disk and up to `192 MB` in 32-bit process memory, and cost `0.015 ms` steady GPU time.
+- **Two-radius ambient occlusion (60 and 250 cm):** Same cost as the current pass (median `1.33` against `1.34 ms` per frame), a finer level cost `0.08–0.14 ms` more. In eight frozen 1440p views (two roofs, storm drain, office, mall, two guards in the lobby, one on a roof) nobody would find the difference without a magnified cut-out, even with the strength at `1.0` instead of `0.35`: the baked light already darkens corners, and bright floors clip to white.
+- **Rounder pipes, tanks and wheels:** In 27,492 views from checkpoints and paths the outline moved by `0.24` pixels in the middle case. With the contact protection only `44` of `6,992` visible placements gained more than 2 pixels, `4.4` per chapter.
 
 ## Known open limits
 

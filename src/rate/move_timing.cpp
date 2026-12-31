@@ -214,19 +214,72 @@ bool LongTap(float elapsed, float dt) {
     return elapsed - .5f * dt > 9 * H && elapsed < .15f;
 }
 int accelTime, playerInput, forward, strafe;
+// The short-tap clock stops in the air. After a dodge and a running
+// jump, the first neutral poll on landing can see only the short run
+// between jumps. At stock rate that poll is still in the air. Keep the
+// clock until the first grounded stock poll, without holding any input.
+struct SideRun {
+    void* pawn{};
+    int yaw{};
+    double run{}, flight{}, until{};
+    bool grounded{}, polled{}, released{};
+
+    void Tick(float previous) {
+        auto pc = Controller();
+        auto p = pc ? At<void*>(pc, 0x1C0) : nullptr;
+        if (!p || (At<unsigned>(p, 0x44) & 0x100)) { *this = {}; return; }
+        auto move = At<uint8_t>(p, 0x4FE);
+        // Dodge uses PlayerGrabbing, so observe it outside PlayerMove.
+        if (move == 33) { *this = {p}; return; }
+        if (!pawn) return;
+        auto world = At<void*>(p, 0x9C);
+        if (p != pawn || !world || At<float>(world, 0xC40) != previous ||
+            !(previous > 0 && previous < H)) { *this = {}; return; }
+        if (flight && !polled) { *this = {}; return; }
+        polled = false;
+        if (move == 11 && !flight) {
+            if (!grounded) { *this = {}; return; }
+            yaw = At<int>(pc, 0xF8);
+        } else if (!flight) {
+            if (move == 1 && At<float>(pc, accelTime) < .15f) grounded = true;
+            else if (move != 2 || grounded) *this = {};
+            return;
+        } else if (move == 1 && !until) {
+            int turn = std::abs(int(int16_t(At<unsigned>(pc, 0xF8) - unsigned(yaw))));
+            if (run < .15 || turn < 65536/6 || turn > 65536/3) { *this = {}; return; }
+            // flight is the start of the sweep that found the ground.
+            until = std::ceil(flight / ub::kStockDt) * ub::kStockDt;
+        } else if (until ? move != 1 : (move != 11 && move != 2)) { *this = {}; return; }
+        flight += previous;
+        if (until && flight >= until) *this = {};
+    }
+};
+SideRun sideRun;
 void Walk(ub::ScriptCall& c) {
     auto& elapsed = c.field<float>(accelTime);
     auto input = c.field<void*>(playerInput);
     auto pawn = c.field<void*>(0x1C0);
     float dt = c.local<float>(0);
-    if (!LongTap(elapsed, dt) || !Variable(dt) || !input || !Local(pawn) ||
+    bool early = false;
+    if (sideRun.pawn && sideRun.flight && Local(pawn)) {
+        sideRun.polled = true;
+        if (!input || pawn != sideRun.pawn || dt != step || At<float>(input, strafe) != 0 ||
+            At<float>(input, forward) < 0) sideRun = {};
+        else if (sideRun.until) {
+            if (At<float>(input, forward) != 0 || !(elapsed > 0 && elapsed < .15f)) sideRun = {};
+            else early = true;
+        } else if (At<float>(input, forward) == 0) sideRun.released = true;
+        else if (sideRun.released) sideRun = {};
+        else sideRun.run += dt;
+    }
+    if ((!early && !LongTap(elapsed, dt)) || !Variable(dt) || !input || !Local(pawn) ||
         At<uint8_t>(pawn, 0x68) != 1 || At<uint8_t>(pawn, 0x4FE) != 1 ||
         At<float>(input, forward) != 0 || At<float>(input, strafe) != 0) return c.original();
     float saved = elapsed;
     elapsed = .15f;
     c.original();
     // An already playing stop may have bypassed the release branch.
-    if (elapsed == .15f) elapsed = saved;
+    if (elapsed == .15f || (early && elapsed == 0)) elapsed = saved;
 }
 
 // Keep the game's ring, including the next-write index used by both the
@@ -444,6 +497,8 @@ void ClimbAction(ub::ScriptCall& c) {
 }
 
 void Pre(float dt) {
+    if (playerInput > 0 && dt < H && Variable(dt)) sideRun.Tick(step);
+    else sideRun = {};
     step = dt;
     ++frame;
     if (!Variable(dt)) {
@@ -490,9 +545,11 @@ void Ready() {
     forward = ub::FieldOffset(input, "aForward");
     strafe = ub::FieldOffset(input, "aStrafe");
     const char* walking = "TdGame.TdPlayerController.PlayerWalking.PlayerMove";
-    if (accelTime < 0 || playerInput < 0 || forward < 0 || strafe < 0 ||
-        ub::FieldOffset(ub::FindObject("Function", walking), "DeltaTime") != 0 || !ub::HookScript(walking, Walk))
+    if (accelTime < 0 || playerInput < 0 || forward < 0 || strafe < 0 || ub::FieldOffset(pc, "Rotation") != 0xF4 ||
+        ub::FieldOffset(ub::FindObject("Function", walking), "DeltaTime") != 0 || !ub::HookScript(walking, Walk)) {
+        playerInput = -1;
         ub::Log("SKIP MoveTiming: walking tap");
+    }
 
     if (ub::FieldOffset(pawn, "ASPollInterval") == 0x578 && ub::FieldOffset(pawn, "ASDistanceData") == 0x598 &&
         ub::Same(sampleDone, "\x5E\x83\xC4\x14\xC2\x04\x00", 7, "speed history return"))

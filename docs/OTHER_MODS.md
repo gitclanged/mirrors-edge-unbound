@@ -22,10 +22,24 @@ each job. Check unbound.log for SKIP messages after combining mods.
   A private DXVK load resolving to the imported DLL falls back to the
   original entry point. These checks do not establish ReShade compatibility.
 
+## Custom maps
+
+Install a trusted map as its author directs, usually under `TdGame\CookedPC\Maps`.
+Restart and open **Options → UNBOUND → Interface** from the offline main menu.
+On **Custom map**, use left or right to choose the package and press Enter or A.
+Save or discard any pending settings first. The game starts in story mode with
+checkpoint saving and level achievements off.
+
+The row appears only when the game finds an extra `.me1` package.
+Names can have up to 63 English letters, digits, underscores or hyphens.
+Avoid a leading hyphen and the game's own chapter prefixes.
+If a map comes in several packages, choose the main one, often ending in `_p`.
+Unbound cannot tell whether every piece can run by itself. Launching a community map
+still needs an in-game test.
+
 ## Should work, not tested
 
-- **Map-only mods** add level packages under TdGame\CookedPC. Unbound does
-  not install or select maps. Map Manager's Custom Map Menu dependency and
+- **Map-only mods** can use the [custom map list](#custom-maps). Map Manager's Custom Map Menu dependency and
   packs that also replace scripts need separate testing. Check any map-specific
   effects and glass data on new maps.
 - **Mirror's Edge Tweaks** settings that touch unrelated files, such as

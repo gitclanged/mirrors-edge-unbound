@@ -13,8 +13,11 @@ NOTICES = {
     'LICENSES/Archivo.txt': 'Copyright 2020 The Archivo Project Authors',
     'LICENSES/MinHook.txt': 'Hacker Disassembler Engine 32',
     'LICENSES/Opus.txt': 'Xiph.Org',
+    'LICENSES/SDL.txt': 'Copyright (C) 1997-2026 Sam Lantinga <slouken' '@libsdl.org>',
+    'LICENSES/G7InputBridge.txt': 'Copyright (c) 2026 broroeror',
     'LICENSES/DXVK.txt': 'zlib/libpng license',
     'LICENSES/dxbc-spirv.txt': 'Philip Rebohle',
+    'LICENSES/FidelityFX-FSR4.txt': 'No reverse engineering, decompilation, or disassembly',
     'LICENSES/FidelityFX.txt': 'Advanced Micro Devices, Inc.',
     'LICENSES/libdisplay-info.txt': 'libdisplay-info Contributors',
     'LICENSES/OpenVR.txt': 'Valve Corporation',
@@ -90,8 +93,8 @@ def main():
     else:
         print('UNBOUND_PRIVATE_WORDS unset. Checking built-in patterns only.')
 
-    def sensitive(text):
-        return PRIVATE.search(text) or any(w in text.casefold() for w in words)
+    def sensitive(text, public_credit=False):
+        return (not public_credit and PRIVATE.search(text)) or any(w in text.casefold() for w in words)
 
     for name in sorted(files):
         path = ROOT / name
@@ -129,7 +132,9 @@ def main():
         if re.search(r'[\x00-\x08\x0b\x0e-\x1f]', text):
             errors.append(f'{name}: binary control characters')
         for number, line in enumerate(text.splitlines(), 1):
-            if sensitive(line):
+            # SDL requires the original copyright line, including its public address.
+            credit = name == 'LICENSES/SDL.txt' and number == 1 and line == NOTICES[name]
+            if sensitive(line, credit):
                 errors.append(f'{name}:{number}: private path, address or term')
         if name in NOTICES and (NOTICES[name] not in text or
                                 (name != 'LICENSES/SHA1.txt' and len(text) < 750)):

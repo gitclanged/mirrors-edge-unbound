@@ -33,7 +33,7 @@ Both presets set **Texture Detail** and **Graphics Quality** to **Highest** and 
 | Effects physics | `[Physics] EffectsRate` | 62 a second (`62`) | Every frame (`0`) |
 | Smooth animation | `[Rate] SmoothAnimation` | On (`1`) | On (`1`) |
 
-[FSR 3.1](FSR.md) is available as a custom smoothing method on supported Vulkan devices. Select it after choosing a preset and restart. Your MSAA preference stays saved.
+Neither preset selects FSR. After choosing a preset, you can select **FSR 3.1** or **FSR 4** under **Graphics → Smoothing method** and restart. Each appears only on supported Vulkan cards. [See what we measured](FSR.md#escape-flyby-at-67-scene-size). Your MSAA preference stays saved.
 
 ## What presets leave alone
 

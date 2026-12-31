@@ -1,0 +1,71 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) readonly uniform image2D imgCheck;
+
+layout(std430, set = 0, binding = 1) coherent buffer ErrBuf {
+    uint badPixels;
+    uint firstFrame;
+    uint firstX;
+    uint firstY;
+    uvec4 got;
+    uvec4 expected;
+    uint skipHelperFrame;
+} err;
+
+layout(push_constant) uniform Push {
+    uint frameIndex;
+    uint width;
+    uint height;
+    uint stride;
+    uint ringTag;
+    uint fallbackMode;
+} pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy * pc.stride;
+    if (gid.x >= pc.width || gid.y >= pc.height) return;
+
+    if (pc.fallbackMode == 0u && err.skipHelperFrame != 0u) return;
+
+    uint x = gid.x;
+    uint y = gid.y;
+    uint n = pc.frameIndex;
+
+    uint h  = (x * 73u + y * 151u + n * 197u) & 1023u;
+    uvec4 expVal;
+    if (pc.fallbackMode != 0u) {
+        expVal = uvec4(h, n & 1023u, (x + n) & 1023u, (y + n) & 1023u);
+    } else {
+        uint m0 = ((x + n) * 13u) & 511u;
+        uint m1 = ((y + n * 3u) * 17u) & 511u;
+        uint d  = ((x ^ (y << 1u)) + n * 31u) & 65535u;
+        uint mk = (x + y + n) & 255u;
+        expVal = uvec4(
+            (h + m0 + mk) & 1023u,
+            ((n & 1023u) + m1 + (d & 1023u)) & 1023u,
+            (((x + n) & 1023u) + pc.ringTag) & 1023u,
+            (((y + n) & 1023u) ^ (n & 1023u)) & 1023u
+        );
+    }
+
+    vec4 raw = imageLoad(imgCheck, ivec2(gid));
+    uvec4 gotVal = uvec4(
+        uint(max(raw.x, 0.0) + 0.5),
+        uint(max(raw.y, 0.0) + 0.5),
+        uint(max(raw.z, 0.0) + 0.5),
+        uint(max(raw.w, 0.0) + 0.5)
+    );
+
+    if (any(notEqual(gotVal, expVal))) {
+        uint prev = atomicAdd(err.badPixels, 1u);
+        if (prev == 0u) {
+            err.firstFrame = n;
+            err.firstX = x;
+            err.firstY = y;
+            err.got = gotVal;
+            err.expected = expVal;
+        }
+    }
+}

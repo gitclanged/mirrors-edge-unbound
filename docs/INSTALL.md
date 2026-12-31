@@ -1,5 +1,7 @@
 # Installation and removal
 
+For [Steam Deck or Linux with Proton](LINUX.md), follow the manual ZIP steps and set the launch option in that guide. We haven't tested Proton yet.
+
 Close Mirror's Edge before changing files. Choose either **UnboundSetup.exe** or the **manual ZIP** from the release. The separate symbols ZIP is for crash reports. Leave it out of the game folder.
 
 ## Check the download
@@ -21,7 +23,11 @@ These files are unsigned. Windows SmartScreen may show **Windows protected your 
 2. To change folders, open **Game Folder**. Use the arrows to pick a copy or enter the full path, then choose **Check Again**. You can also **Browse** for the game folder or its `Binaries` folder.
 3. Choose **Install** for all six parts on a fresh installation. To choose parts first, open **What to Install**. Switch each part on or off and choose **OK**. Turn on **Uninstall Entry** to list Unbound under **Installed apps** in Windows Settings.
 4. Review any changes to other mods before choosing **Continue**. **Details** opens the installation log. It opens automatically for warnings and errors.
-5. At **Done**, start the game through Steam. The top of `Binaries\unbound.log` shows the version and the parts loaded.
+5. At **Done**, choose **Start the game** to launch through Steam and check Unbound. If Setup has administrator rights, start the game in Steam yourself and choose **Check Startup**. You can also close Setup and play later.
+
+At the main menu, switch back to Setup. **First Start** shows the version, the parts switched on or off and any skips or errors in the new log. A skipped feature can leave the rest of its part working. **Check Again** refreshes the report. Setup checks the selected folder for up to two minutes. Closing Setup leaves the game running.
+
+If no new log appears, check that Steam opened the copy you installed into. Look for `dinput8.dll` and `unbound.ini` in `Binaries` and make sure the game can write `unbound.log` there. Check antivirus history for blocked files. Leave protection on, verify the download, close the game and choose **Repair**. If `MirrorsEdge.exe` is missing, verify the game files in Steam first.
 
 Open **Options → UNBOUND** from the main menu or while paused. Move left or right on **Group** to find your [settings](SETTINGS.md). If you installed Graphics, try **Presets and frame rate → Preset** and choose **Save Settings**. The [two presets](PRESETS.md) also follow **Highest** on **Video → Graphics Quality**. Game Settings is unchanged.
 
@@ -36,7 +42,7 @@ For a later change, open Setup again, choose parts and press **Update**. Update 
 ## Privacy & Scope
 
 - **No network access and no telemetry.** The installer links no networking libraries and never contacts any server.
-- **Files and settings.** Installed files and backups live under `<GameRoot>\Binaries\`. All buildings prepares maps in `%LOCALAPPDATA%\Unbound\city` for the current user. It keeps about 4.4 GB and can use up to 10.6 GB while packing. Removing these files is a separate choice during uninstall. The Windows Settings entry is optional.
+- **Files and settings.** Installed files and backups live under `<GameRoot>\Binaries\`. All buildings prepares maps in `%LOCALAPPDATA%\Unbound\city` for the current user. It keeps about 4.5 GB and can use up to 11 GB while packing. Removing these files is a separate choice during uninstall. The Windows Settings entry is optional.
 - **Administrator rights only when needed.** The executable manifest requests `asInvoker`. If the selected game folder is writable by your user account, no UAC prompt is shown. If a protected folder denies write access, Setup asks for administrator rights through UAC.
 
 ## Supported Game Version
@@ -64,7 +70,7 @@ If the checksum differs, Setup refuses to install or repair Unbound. **Details**
 |---|---|
 | `Binaries\dinput8.dll` | Mirror's Edge Unbound mod DLL |
 | `Binaries\unbound\LICENSES.txt` | Credits and licence texts for every Setup installation, including the core alone. |
-| `%LOCALAPPDATA%\Unbound\city` | Created during play for All buildings. About 4.4 GB kept with compression, up to 10.6 GB while packing or without compression. |
+| `%LOCALAPPDATA%\Unbound\city` | Created during play for All buildings. About 4.5 GB kept with compression, up to 11 GB while packing or without compression. |
 | `Binaries\city.exe` | Only with Graphics. 64-bit map preparation tool for [World → Window glass → All buildings](GRAPHICS.md). All game data stays on the player's PC. |
 | `Binaries\unbound\OpenAL32.dll` and `sound.conf` | Only with [Sound](SOUND.md). Replaceable OpenAL Soft and its configuration. Leave the game’s own OpenAL32.dll directly in Binaries alone. |
 | `Binaries\unbound\d3d9.dll` | Included with Frame rate, Performance, Graphics or Interface. DXVK Direct3D 9-on-Vulkan build (loaded by path so native D3D9 and overlays remain unaffected) |

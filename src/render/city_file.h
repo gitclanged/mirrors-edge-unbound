@@ -2,6 +2,7 @@
 // piece. Arrays exactly as city_api.h wants them, in the order in which they are read. It holds the game's own data and is never shipped.
 #pragma once
 #include "city_api.h"
+#include "../../tools/city/city_version.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -9,7 +10,7 @@
 
 namespace ub::city {
 constexpr char kFileTag[8] = { 'M', 'E', 'C', 'P', 'A', 'C', 'K', 0 };
-constexpr uint32_t kFileVersion = 2;
+constexpr uint32_t kFileVersion = UB_CITY_PACK_VERSION;
 constexpr uint32_t kBlock = 1u << 20;       // no piece of a level part is larger; a texture may be (FileHead::largest)
 constexpr uint32_t kMost = 16u << 20;       // no texture size and no head is larger: the game has few addresses left
 constexpr uint32_t kSource = 64;            // bytes of a `Source`
@@ -126,7 +127,7 @@ struct Tables {
             if (!Picture(m.textures & 0xffff) || !Picture(m.textures >> 16) || (m.mirror & 1u << 16 && !Picture(m.mirror & 0xffff))) return false;
         }
 
-        uint64_t box = 0, sum = h->textures, nodes = 0, triangles = 0;
+        uint64_t box = 0, sum = h->textures, nodes = 0, triangles = 0, planes = 0;
         for (uint32_t i = 0; i < h->parts; ++i) {
             auto& p = parts[i];
             if (!p.name[0] || !memchr(p.name, 0, sizeof p.name) || !p.top || p.top > p.counts[UbCityNodes]) return false;
@@ -141,10 +142,11 @@ struct Tables {
                 const uint32_t most = p.counts[c.glass ? UbCityGlassIndices : UbCitySolidIndices];
                 if (c.glass > 1 || c.firstIndex > most || c.indexCount > most - c.firstIndex) return false;
             }
+            planes += p.counts[UbCityPlanes];
             nodes += p.counts[UbCityNodes];
             triangles += p.counts[UbCityTriangles];
         }
-        return nodes < UbCityPlaceMask && triangles < UbCityPlaceMask && at + uint64_t(h->sources) * kSource == h->bytes;
+        return planes <= UbCityPlaneLimit && nodes < UbCityPlaceMask && triangles < UbCityPlaceMask && at + uint64_t(h->sources) * kSource == h->bytes;
     }
     bool Picture(uint32_t place) const {    // of a material: a layer that is there, or none
         const uint32_t kind = place >> 10;
@@ -176,7 +178,13 @@ struct Tables {
         }
         else if (stream == UbCityGlassVertices) for (uint32_t i = 0; i < count; ++i) {
             auto& v = ((const UbCityGlassVertex*)data)[i];
-            bad |= v.plane >= p.counts[UbCityPlanes] || (v.mask != UbCityNoMask && v.mask >= masks);
+            const uint32_t layer = v.mask & UbCityNoMask;
+            bad |= v.plane >= p.counts[UbCityPlanes] || (v.mask & ~(UbCityWindow | UbCityPaint | UbCityBoost | UbCityFine | UbCityNoMask)) ||
+                   (layer != UbCityNoMask && layer >= masks) || ((v.mask & (UbCityPaint | UbCityBoost)) && !(v.mask & UbCityWindow)) ||
+                   ((v.mask & UbCityPaint) && layer == UbCityNoMask) ||
+                   ((v.mask & UbCityFine) && (!(v.mask & (UbCityPaint | UbCityBoost)) ||
+                        layer + 64 + ((v.mask & UbCityBoost) ? 1 : 0) > masks)) ||
+                   ((v.mask & UbCityBoost) && ((v.mask & UbCityPaint) || layer + 1 >= masks));
         }
         else if (stream == UbCityGlassIndices) below(p.counts[UbCityGlassVertices]);
         else if (stream == UbCitySolidIndices) below(p.counts[UbCitySolidVertices]);

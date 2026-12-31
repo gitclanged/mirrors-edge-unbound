@@ -19,7 +19,12 @@ void Name(uintptr_t a, char* out, size_t cap) {
     }
     snprintf(out, cap, "?%X", unsigned(a));
 }
-bool Code(uintptr_t a) { MEMORY_BASIC_INFORMATION i; return VirtualQuery((void*)a, &i, sizeof i) && i.State == MEM_COMMIT && (i.Protect & 0xF0); }
+bool Code(uintptr_t a) {
+    // Looking for a call instruction must not trip another program's guard page.
+    MEMORY_BASIC_INFORMATION i;
+    return VirtualQuery((void*)a, &i, sizeof i) == sizeof i && i.State == MEM_COMMIT &&
+           !(i.Protect & PAGE_GUARD) && (i.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY));
+}
 } // namespace
 void ub::LogCallers(uintptr_t esp) {
     char at[80];

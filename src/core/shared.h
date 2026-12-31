@@ -1,5 +1,6 @@
 #pragma once
 #include "viewport.h"
+#include "slow_frames.h"
 #include <atomic>
 #include <cstdint>
 #include <windows.h>
@@ -45,6 +46,13 @@ struct SharedState {
     volatile LONG padLast{}, unplug{};               // prompt signals from XInput
     viewport::InputKey_t originalKey{};
     viewport::InputAxis_t originalAxis{};
+
+    slow::Costs frameCosts{};                       // game thread, cleared at the next tick
+    slow::PresentTimes presentTimes{};
+    slow::Watch watch{};
+    std::atomic<unsigned> visibilityUs{};             // render thread
+    std::atomic<unsigned> particleUs{};               // PhysX emitter updates
+    std::atomic<unsigned> collisionUs{};             // effects workers
 
     // Test hooks and observations. Empty slots have no consumer.
     double fixedStep{};

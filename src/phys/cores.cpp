@@ -95,11 +95,26 @@ struct Pool {
         unsigned short cw; __asm fnstcw cw
         x87 = cw; sse = _mm_getcsr(); work = &w; next = 0; us = 0;
         helpers = std::min({ helpers, threads, (int)w.size() - 1 });
-        if (helpers > 0) { busy = helpers; ReleaseSemaphore(go, helpers, nullptr); }
+        if (helpers > 0) {
+            busy = helpers;
+            // If nobody was woken, the caller owns every piece and nobody will signal done.
+            if (!ReleaseSemaphore(go, helpers, nullptr)) { busy = 0; helpers = 0; }
+        }
         Take();
         if (helpers > 0) WaitForSingleObject(done, INFINITE);       // each has taken its last piece already
     }
 };
+// The stage must never collect work without the packet hook. PatchCall checks
+// the destination again and leaves read-only code alone if protection fails.
+bool HookBoth(uintptr_t packetSite, uintptr_t packetTarget, void* collect,
+              uintptr_t stageSite, uintptr_t stageTarget, void* stage) {
+    if (!ub::PatchCall(packetSite, packetTarget, collect, "PhysX packet")) return false;
+    if (ub::PatchCall(stageSite, stageTarget, stage, "PhysX stage")) return true;
+    // Collect just forwards calls without Stage, even if restoration also fails.
+    if (!ub::PatchCall(packetSite, (uintptr_t)collect, (void*)packetTarget, "restore PhysX packet"))
+        ub::Log("effects cores: could not restore the packet call, forwarding it");
+    return false;
+}
 } // namespace cores
 
 #ifndef UB_CORES_TEST
@@ -172,7 +187,9 @@ void Share() {
 int __fastcall Stage(void* self, void* edx, void* a1, void* a2, void* a3, void* a4, void* a5, void* a6, void* a7, void* a8, void* a9, void* a10, void* a11, void* a12, void* a13, void* a14) {
     if (t_collect || g_inUse.test_and_set(std::memory_order_acquire)) {
         const double t0 = ub::Now(); const int r0 = oStage(self, edx, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
-        g_alone.fetch_add(1); g_aloneUs.fetch_add((unsigned)((ub::Now() - t0) * 1e6)); return r0;
+        const unsigned us = unsigned((ub::Now() - t0) * 1e6);
+        ub::Shared().collisionUs.fetch_add(us, std::memory_order_relaxed);
+        g_alone.fetch_add(1); g_aloneUs.fetch_add(us); return r0;
     }
     const double t = ub::Now(); g_calls.clear(); t_collect = true;
     int r = oStage(self, edx, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
@@ -180,12 +197,12 @@ int __fastcall Stage(void* self, void* edx, void* a1, void* a2, void* a3, void* 
     t_collect = false;
     if (staged) Share();
     const unsigned us = (unsigned)((ub::Now() - t) * 1e6);
+    ub::Shared().collisionUs.fetch_add(us, std::memory_order_relaxed);
     g_stages.fetch_add(1, std::memory_order_relaxed); g_busyUs.fetch_add(us, std::memory_order_relaxed); if (us > g_worst.load(std::memory_order_relaxed)) g_worst = us;
     g_inUse.clear(std::memory_order_release);
     return r;
 }
 bool Is(const char* at, const void* bytes, size_t n) { return !memcmp(at, bytes, n); }
-void Aim(char* call, void* to) { DWORD old; VirtualProtect(call, 5, PAGE_EXECUTE_READWRITE, &old); *(int*)(call + 1) = (int)((char*)to - (call + 5)); VirtualProtect(call, 5, old, &old); FlushInstructionCache(GetCurrentProcess(), call, 5); }
 
 // First engine tick: the PhysX library is loaded, no scene has been moved yet.
 void Ready() {
@@ -203,7 +220,11 @@ void Ready() {
     const int want = Budget(n, ub::CfgInt("Physics", "EffectsCores", 0), ub::CfgBool("Physics", "ReserveFrameCores", true));
     if (want < 2 || !g_pool.Start(want - 1)) { ub::Log("effects cores: 1"); return; }
     oStage = (Stage_t)(m + found->stage); packet = (Packet_t)(m + found->packet);
-    Aim(m + found->packetCall, (void*)Collect); Aim(m + found->stageCall, (void*)Stage);
+    if (!HookBoth((uintptr_t)(m + found->packetCall), (uintptr_t)packet, (void*)Collect,
+                  (uintptr_t)(m + found->stageCall), (uintptr_t)oStage, (void*)Stage)) {
+        ub::Log("effects cores: SKIP, cannot patch PhysX calls");
+        return;
+    }
     ub::Log("effects cores: %d, PhysX %s, %s", g_pool.threads + 1, found->name, path.text);
 }
 void Report(float) {

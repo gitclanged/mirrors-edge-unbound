@@ -62,7 +62,7 @@ Measured on Steam PC `1.0.1.0`, `2560×1440`, in fully loaded `TT_EdgeA01_p` (pl
 | Trick | How to do it | 62 Hz | 144 Hz | 500 Hz |
 |---|---|---|---|---|
 | Side jump | From rest press strafe and jump together, turn 90° with the jump and run forward | 600 → 632 → 654 | Repaired, 600 → 630 → 653 | Repaired, 600 → 632 → 654 |
-| Alternating side jumps | Do a side jump, a forward jump, then another side jump along a wall | 12/12 | Same sequence, 12/12 | 12/12, early strafe variant −18% |
+| Alternating side jumps | Do a side jump, a forward jump, then another side jump along a wall | 12/12, early strafe 748 | Repaired, 12/12, 749 | Repaired, 12/12, 749 |
 | Wall boost | Jump into a wall and tap jump again 80 ms later | 895 | Same, 899 | Same, 901 |
 | Instant wall boost | Burst jump near wall contact | 930 | Repaired, 929 | Repaired, 929 |
 | Multiple boosts | Keep running along the same wall and jump on touchdown | Two, second 936 | Two, second −1.0% | Two, second −1.5% |
@@ -72,7 +72,7 @@ Measured on Steam PC `1.0.1.0`, `2560×1440`, in fully loaded `TT_EdgeA01_p` (pl
 | Double kick | Turn back to the wall during the kick, jump, then attack again | 6/6 pairs, 451 | 6/6 pairs, 449 | 6/6 pairs, 453 |
 | Thin wall or pole | Approach almost parallel, jump and attack | No pole kick in 72 approaches | Untested, no reference | Untested, no reference |
 | Side step or slide out of a kick | At the same moment hold sideways and jump, or crouch | Slide ends, speed 328 | Both work at +842 ms, slide ends, 328 | Both repaired at +842 ms, slide ends, 331 |
-| Weapon switch after a kick | Reach for a weapon just as the kick ends | Missed disarm then jump works | Three polls for the jump | Repaired at +842 ms, eight polls for the jump |
+| Weapon switch after a kick | Reach for a weapon just as the kick ends | Missed disarm then jump works | Same, two polls for the jump | Repaired at +842 ms, eight polls for the jump |
 | Roll off a ledge | Roll on landing at a drop, jump as the roll ends | At +9 ms, 4/4 at 333 | Repaired, 0/5 → 4/4 | Repaired, 0/3 → 4/4 |
 | Damage over a gap | Hit wire, jump as the stumble ends | Backward 368, up 630 | Repaired jump, backward 0 | Repaired jump, backward 0 |
 | Bullet | Jump when the hit animation ends | Landed before it ended | Untested, no airborne exit | Untested, no airborne exit |
@@ -99,15 +99,15 @@ Measured again for 0.9.0 in **Every frame** mode, six to twelve scripted tries p
 
 | Move | 62 Hz | 144 Hz | 500 Hz |
 |---|---:|---:|---:|
-| Alternating side jump with early strafe, last jump | 748 | 727 | 611 |
 | Forward hop, second jump | 558 | 559 | 548 |
 | Second wall boost | 936 | 926 | 921 |
 | Third wall boost, 890 ms apart | 766, 8/12 | 773, 12/12 | 746, 12/12 |
 | Third wall boost, 740 ms apart | 8/12 | 6/12 | 0/12 |
-| Barbed-wire stumble jump, backward speed | 368 | 280 | 262 |
+| Barbed-wire stumble jump, backward speed (one run-up, see below) | 368 | 280 | 262 |
 | Climb and side jump, height gained | 250 | 256 | 259 |
 | Crouch off a zip line, exit speed | 533 | 540 | 541 |
-| Jump window after a weapon switch | 16.1 ms | 20.8 ms | 16.0 ms |
+| Jump window after a weapon switch | 16.1 ms | 13.9 ms | 16.0 ms |
 
+- **Barbed wire:** the original has no fixed value here. Starts two units (2 cm) apart gave 415 or 312 at 62 Hz, faster ones 276 or nothing, slower ones nothing. At 144 to 1000 Hz most of ten run-ups gave 215 to 330.
 - **Works:** the springboard reached the same height at 62, 144 and 500 Hz, 6/6 each.
 - **Unverified:** pole kick, bullet-hit airborne exit, weapon pickup/drop over a long drop, infinite climb loop, door barge opening, stall-induced beamers, a physical scroll wheel (scripted wheel jumps work), lift rides and longer unobstructed slides.

@@ -4,6 +4,8 @@
 
 In Video, change **Unbound** to **World** and choose **Reflections**. Cancel restores the previous choice. The new size applies on initialization or the next visible capture. In `unbound.ini` set `[Graphics] Reflections=0` for the original dimensions and update rate, `1` for Sharp (default) or `2` for Full. To remove the five original mirror hooks at startup set `[Modules] Reflections=0`.
 
+The glass bend in [Window glass](GLASS.md#uneven-glass-and-distance) applies when Unbound samples the reflected view. These three original captures still use the game's own material program to display the image. The mod controls their size and capture timing. Their projection and sampling stay unchanged. The glass beside the Edge front mirror uses a separate program and does get the bend. The measured pane outlines and filtered distant light belong to the [All buildings city picture](GLASS.md#painted-windows). Sharp and Mirror only change the reflected direction.
+
 ## Cooked PC inventory
 
 Scanned the package name tables in 679 maps, 1,727 UPKs and 18 script packages. Read matching target, actor, component and material exports, including nested texture sample coordinates. Sizes below are texels. All 11 distinct 2D targets and 20 cube targets inherit `PF_A8R8G8B8` from `Engine.u`. Map copies agree with the UPKs. A full screen here is 3,686,400 pixels. Map names and material references describe what can be rendered. Actual visibility still depends on streaming, the view, material parameters and scene culling.

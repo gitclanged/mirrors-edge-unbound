@@ -15,6 +15,10 @@ using supersampling::Replacement;
 using PostFn = unsigned(__thiscall*)(void*, unsigned, unsigned);
 PostFn originalPost;
 int mode;
+int helperMethod, helperScale;
+const char* MethodName() {
+    return helperMethod==4 ? "FSR 4" : helperMethod==5 ? "DLSS" : helperMethod==6 ? "XeSS" : "FSR 3.1";
+}
 IUbFsr* api;
 UbFsrInfo info;
 bool refused, announced, accepted;
@@ -25,7 +29,7 @@ LONGLONG elapsed;
 #endif
 
 void Refuse(const char* why) {
-    if (!refused) ub::Log("FSR 3.1: %s, retaining spatial AA", why);
+    if (!refused) ub::Log("%s: %s, retaining spatial AA", MethodName(), why);
     refused = true;
 }
 
@@ -38,6 +42,17 @@ bool Available(IDirect3DDevice9* d) {
         return false;
     }
 #endif
+    if (helperMethod) {
+        IUbUpscale* pass = nullptr;
+        if (FAILED(d->QueryInterface(__uuidof(IUbUpscale), reinterpret_cast<void**>(&pass))) ||
+            !pass || FAILED(pass->Start(helperMethod,helperScale)) || FAILED(pass->GetInfo(&info))) {
+            if (pass) pass->Release();
+            Refuse("helper unavailable");
+            return false;
+        }
+        api = pass;
+        return true;
+    }
     if (FAILED(d->QueryInterface(__uuidof(IUbFsr), reinterpret_cast<void**>(&api))) ||
         !api || FAILED(api->GetInfo(&info))) {
         Refuse("renderer unavailable");
@@ -181,6 +196,11 @@ void Stats(LONGLONG ticks) {
     UbFsrInfo now;
     MEMORYSTATUSEX m{sizeof m};
     if (SUCCEEDED(api->GetInfo(&now)) && GlobalMemoryStatusEx(&m)) {
+        if (helperMethod) {
+            ub::Log("%s: %u frames, render %.2f us, VA free %u MiB",MethodName(),calls,
+                1.e6*elapsed/hz.QuadPart/calls,unsigned(m.ullAvailVirtual>>20));
+            return;
+        }
         ub::Log("FSR 3.1: %u frames, render %.2f us, CS %.2f us, GPU %.2f us (%u samples), VA free %u MiB",
             calls,1.e6*elapsed/hz.QuadPart/calls,now.frames ? double(now.recordUs)/now.frames : 0.,
             now.gpuSamples ? double(now.gpuUs)/now.gpuSamples : 0.,now.gpuSamples,unsigned(m.ullAvailVirtual>>20));
@@ -229,7 +249,10 @@ bool Resolve(const ub::TemporalInputs& t) {
     Stats(end.QuadPart-start.QuadPart);
 #endif
     if (!announced) {
-        ub::Log("FSR 3.1: %ux%u -> %ux%u, FP16 %u, SDK phases %u, %u KiB",
+        if (helperMethod)
+            ub::Log("%s: %ux%u -> %ux%u, requested upscale64.exe",MethodName(),
+                f.width,f.height,f.outputWidth,f.outputHeight);
+        else ub::Log("FSR 3.1: %ux%u -> %ux%u, FP16 %u, SDK phases %u, %u KiB",
             f.width,f.height,f.outputWidth,f.outputHeight,info.fp16,info.phases,info.memoryKiB);
         announced=true;
     }
@@ -268,7 +291,10 @@ int Scale(float percent) {
 }
 
 bool Early() {
-    bool player = ub::CfgInt("Graphics","EdgeSmoothing",1)==int(ub::Smoothing::Fsr31);
+    const int smoothing = ub::CfgInt("Graphics","EdgeSmoothing",1);
+    // FSR 4, DLSS and XeSS share this path; the renderer runs them through upscale64.exe.
+    const bool upscale = smoothing>=int(ub::Smoothing::Fsr4) && smoothing<=int(ub::Smoothing::Xess);
+    bool player = smoothing==int(ub::Smoothing::Fsr31) || upscale;
     int scale = Scale(ub::CfgFloat("Graphics","SceneScale",100));
     mode = player ? (scale==10000 ? 1 : 5) : 0;
 #ifndef UB_RELEASE
@@ -279,6 +305,10 @@ bool Early() {
     forceFailure=ub::CfgBool("Harness","FsrFail",false);
 #endif
     if (!mode) return true;
+    if (upscale) {
+        helperMethod=smoothing;
+        helperScale=scale;
+    }
     if (!ub::Registered("TemporalInputs") || !ub::Registered("GraphicsEffects") ||
         !ub::CfgBool("Modules","TemporalInputs",true) || !ub::CfgBool("Modules","GraphicsEffects",true) ||
         !ub::CfgBool("Graphics","ReadableDepth",true)) {
@@ -295,15 +325,17 @@ bool Early() {
             !supersampling::InstallViews((void*)Views)) return false;
     }
     if (!SingleSample()) return false;
-    char value[16] = {char('0'+mode),0};
-    if (mode==5) sprintf_s(value,"s%04d",scale);
-    SetEnvironmentVariableA("DXVK_UNBOUND_FSR31",value);
+    if (!upscale) {
+        char value[16] = {char('0'+mode),0};
+        if (mode==5) sprintf_s(value,"s%04d",scale);
+        SetEnvironmentVariableA("DXVK_UNBOUND_FSR31",value);
+    }
     ub::fsrActive=true;
     ub::temporalResolve=Resolve;
     ub::temporalOutputSize=OutputSize;
     ub::temporalFailure=Refuse;
     if (ub::CfgInt("Graphics","Supersampling",100)>100 || ub::CfgFloat("Graphics","KeepFps",0)>0)
-        ub::Log("FSR 3.1: Supersampling and Minimum frame rate inactive, using Scene size");
+        ub::Log("%s: Supersampling and Minimum frame rate inactive, using Scene size",MethodName());
     ub::EffectHooks hooks{};
     hooks.onReset=Reset;
     ub::RegisterEffect(hooks);

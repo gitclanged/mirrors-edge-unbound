@@ -59,7 +59,53 @@ static GradeParams MakeMirrorsEdgeDefault(float invGamma = 1.0f / 2.2f) {
     return g;
 }
 
+static void CheckTrueBlack() {
+    for (const char* name : {"auto", "off", "false", "0", "unknown", "auto-black", "OFF-BLACK"}) {
+        Mode m = ParseMode(name);
+        CheckTrue("HDR selection", m.hdr == (!strcmp(name, "auto") || !strcmp(name, "unknown") || !strcmp(name, "auto-black")));
+        CheckTrue("True black opt-in", m.trueBlack == (!strcmp(name, "auto-black") || !strcmp(name, "OFF-BLACK")));
+    }
+
+    GradeParams g = MakeMirrorsEdgeDefault();
+    Curve16 curve = Curve16::Identity();
+    Vec3 stock = EvalStockToneMap({}, g, curve);
+    printf("Zero input, default grade, identity curves: %.7f %.7f %.7f\n", stock.r, stock.g, stock.b);
+    CheckTrue("Stock grade lifts zero", stock.r > 0 && stock.g > 0 && stock.b > stock.r);
+    auto same = [](Vec3 a, Vec3 b) { return a.r == b.r && a.g == b.g && a.b == b.b; };
+    for (bool hdr : {false, true}) {
+        auto map = [&](Vec3 in) {
+            return hdr ? EvalHdrToneMap(in, g, curve, 5.f) : EvalStockToneMap(in, g, curve);
+        };
+        Vec3 last{};
+        for (int i = 0; i <= 200; ++i) {
+            float v = i * 1e-6f;
+            Vec3 in{v,v,v}, original = map(in), out = TrueBlack(original, in, g);
+            if (!i) CheckTrue("Exact zero", same(out, {}));
+            if (i == 1) CheckTrue("First dim step survives", out.r > 0 && out.g > 0 && out.b > 0);
+            CheckTrue("Monotone near black", out.r >= last.r && out.g >= last.g && out.b >= last.b);
+            if (i >= 100) CheckTrue("Unchanged above floor", same(out, original));
+            last = out;
+        }
+        for (Vec3 in : {Vec3{0, .2f, 0}, Vec3{1,1,1}, Vec3{5,2,1}})
+            CheckTrue("Unchanged colour and highlights", same(TrueBlack(map(in), in, g), map(in)));
+        g.gammaOverlayColor = {.15f,0,0};
+        CheckTrue("Preserve coloured fade", same(TrueBlack(map({}), {}, g), map({})));
+        g.gammaOverlayColor = {};
+    }
+
+    // Brightness can add a nonzero intercept even at the end of a fade.
+    curve.rm[0] = curve.gm[0] = curve.bm[0] = .1f;
+    g.gammaColorScale = {};
+    Vec3 sun{50,50,50};
+    Vec3 black = TrueBlack(EvalHdrToneMap(sun, g, curve, 5.f), sun, g);
+    CheckTrue("Fade reaches black in scRGB", same(EncodeScRgb(black, 240), {}));
+    CheckTrue("Black stays black with SDR dither", same(ApplyDitherUnorm(black, .5f, .5f, 1.f/255), {}));
+    Vec3 pq = ApplyDitherUnorm(EncodeHdr10Pq(black, 240), .5f, .5f, 1.f/1023);
+    CheckTrue("Black rounds to HDR10 code zero", std::max({pq.r,pq.g,pq.b}) < .5f/1023);
+}
+
 int main() {
+    CheckTrueBlack();
     const double kMaxBelowWhiteTol = 1.0 / 1023.0;
 
     // 1. Extended sRGB <-> Linear round-trip across [0, 125] (0..10000 nits at 80 nits ref)

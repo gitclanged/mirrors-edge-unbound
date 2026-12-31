@@ -5,6 +5,7 @@
 
 namespace ub::city {
 inline constexpr char kLogTag[] = "Unbound city preparation\r\n";
+inline constexpr uint32_t kOldestFile = 2; // 0.9.0. The head has kept its layout since. Raise it only together with a check for the old one.
 inline constexpr unsigned kFreeGiB = 2; // working space for one map, including compression
 
 // Output writes <map>.pack.<pid>-<attempt>.new, then renames it to <map>.pack.
@@ -95,12 +96,14 @@ inline bool HasLogTag(HANDLE f) {
     return ReadFile(f, tag, sizeof tag, &n, nullptr) && n == sizeof tag && !memcmp(tag, kLogTag, n);
 }
 
+// Maps of every released version are ours to remove. Newer ones stay.
 inline bool HasPackTag(HANDLE f, bool temp) {
     FileHead h{};
     DWORD n;
     LARGE_INTEGER size;
     if (!ReadFile(f, &h, sizeof h, &n, nullptr) || n < offsetof(FileHead, head) ||
-        memcmp(h.tag, kFileTag, sizeof h.tag) || h.version != kFileVersion) return false;
+        memcmp(h.tag, kFileTag, sizeof h.tag) || h.version < kOldestFile || h.version > kFileVersion) return false;
+    h.version = kFileVersion;
     if (temp) return true; // it can end anywhere
     if (n != sizeof h || !GetFileSizeEx(f, &size) || Wrong(h, uint64_t(size.QuadPart)) ||
         !h.sources || uint64_t(h.sources) * kSource > h.bytes - h.head) return false;

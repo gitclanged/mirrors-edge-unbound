@@ -4,20 +4,27 @@
 //   - Linear 16-bit float SceneColor enters TdToneMapping (0x12D64E0).
 //   - When HDR is active (DXVK + FP16 BackBuffer + Windows HDR on for the active monitor + user enabled),
 //     TdToneMapping's draw calls (0x12D7EC0 to BackBuffer, 0x12D7F95 to DefaultColorUI FP16) run
-//     tonemap_hdr.hlsl: exact stock output below white (zero error), C1-smooth monotone rational shoulder
+//     tonemap_hdr.hlsl: stock output below white by default, C1-smooth monotone rational shoulder
 //     above white in Extended sRGB up to Peak / PaperWhite.
 //   - HUD, menus, subtitles, Bink movies and post-tonemap screen effects render into the FP16 backbuffer
 //     in standard sRGB [0, 1], so they appear at exact Paper White with zero extra passes.
 //   - DXVK's existing swapchain blitter decodes Extended sRGB * (PaperWhite / 80) to linear scRGB
 //     (VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) or Rec.2020 HDR10 PQ + 10-bit triangular dither
 //     (VK_COLOR_SPACE_HDR10_ST2084_EXT), without adding swapchain frames or changing present mode.
-//   - When HDR is off (or Windows HDR is off), TdToneMapping runs the unmodified stock shader with zero
-//     extra cost on DXVK (and applies 8-bit triangular IGN dithering on native D3D9).
+//   - SDR uses the stock shader unless true black or native 8-bit dithering needs the replacement.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 
 namespace ub::hdr_math {
+
+struct Mode { bool hdr, trueBlack; };
+inline Mode ParseMode(const char* value) {
+    if (!_stricmp(value, "auto-black")) return {true, true};
+    if (!_stricmp(value, "off-black")) return {false, true};
+    return {_stricmp(value, "off") && _stricmp(value, "0") && _stricmp(value, "false"), false};
+}
 
 struct Vec3 {
     float r, g, b;
@@ -204,6 +211,19 @@ inline Vec3 EvalHdrToneMap(Vec3 exposed, const GradeParams& g, const Curve16& c,
     return { res[0], res[1], res[2] };
 }
 
+// Mirror the optional fade to zero in tonemap_hdr.hlsl before output dithering.
+inline Vec3 TrueBlack(Vec3 out, Vec3 exposed, const GradeParams& g) {
+    auto light = [](float scene, float overlay, float scale) {
+        return (std::max(scene, 0.f) + std::fabs(overlay)) * scale;
+    };
+    float r = light(exposed.r, g.gammaOverlayColor.r, g.gammaColorScale.r);
+    float b = light(exposed.b, g.gammaOverlayColor.b, g.gammaColorScale.b);
+    float green = light(exposed.g, g.gammaOverlayColor.g, g.gammaColorScale.g);
+    float t = Clamp01(std::max({r, green, b}) * 10000.f);
+    float gain = t * (2.f - t);
+    return {out.r * gain, out.g * gain, out.b * gain};
+}
+
 // Exact mirror of DXVK final present pass for Extended sRGB -> scRGB.
 inline Vec3 EncodeScRgb(Vec3 extSrgb, float paperWhiteNits) {
     Vec3 lin = SrgbToLinearExt(extSrgb);
@@ -253,7 +273,6 @@ inline float EffectivePeak(float configuredPeak, float displayPeak, float paperW
 #include "../core/core.h"
 #include <d3d9.h>
 #include <dxgi1_6.h>
-#include <cstring>
 #include <vector>
 #ifndef UB_DEVICE_TEST
 #include "shaders/tonemap_hdr.h"
@@ -262,7 +281,8 @@ inline float EffectivePeak(float configuredPeak, float displayPeak, float paperW
 namespace ub {
 
 // Settings read at startup from [Graphics] in unbound.ini (restart required).
-bool  g_hdrEnabled    = true;   // [Graphics] HDR=auto|off
+bool  g_hdrEnabled    = true;
+bool  g_trueBlack     = false;
 float g_hdrPaperWhite = 0.0f;   // [Graphics] PaperWhite (nits), 0 = the one set in Windows
 float g_hdrPeak       = 0.0f;   // [Graphics] Peak (0 = query display)
 int   g_hdrOutputMode = 0;      // [Graphics] HDROutput: 0=auto, 1=scrgb, 2=hdr10
@@ -657,7 +677,7 @@ void DrawToneMapCommon(DrawQuad_t orig, bool isBackBuffer,
     bool wantDither = !wantHdr && nativeDither > 0.0f;
 
     // Off = zero cost and 100% stock shader.
-    if ((!wantHdr && !wantDither) || !dev || ub::Global<int>(0x1FFA330) != 0) {
+    if ((!wantHdr && !wantDither && !g_trueBlack) || !dev || ub::Global<int>(0x1FFA330) != 0) {
         orig(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11);
         return;
     }
@@ -682,7 +702,7 @@ void DrawToneMapCommon(DrawQuad_t orig, bool isBackBuffer,
         wantHdr ? 1.0f : 0.0f,
         wantHdr ? g_activePeakRatio : 1.0f,
         wantDither ? nativeDither : 0.0f,
-        0.0f,
+        g_trueBlack ? 1.0f : 0.0f,
     };
     dev->SetPixelShader(g_tonemapPS);
     dev->SetPixelShaderConstantF(16, params, 1);
@@ -708,7 +728,9 @@ float PhotoWhite() { return g_hdrActive ? g_activePaperWhite : 0; }
 bool Early() {
     char mode[16];
     ub::CfgStr("Graphics", "HDR", "auto", mode, sizeof mode);
-    g_hdrEnabled    = (_stricmp(mode, "off") != 0 && _stricmp(mode, "0") != 0 && _stricmp(mode, "false") != 0);
+    auto selection = hdr_math::ParseMode(mode);
+    g_hdrEnabled    = selection.hdr;
+    g_trueBlack     = selection.trueBlack;
     g_hdrPaperWhite = std::clamp(ub::CfgFloat("Graphics", "PaperWhite", 0.0f), 0.0f, 500.0f);
     g_hdrPeak       = std::max(ub::CfgFloat("Graphics", "Peak", 0.0f), 0.0f);
 

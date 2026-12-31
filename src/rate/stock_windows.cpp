@@ -28,14 +28,18 @@ double Lead(double duration, double dt) {
     return lead > dt ? dt : lead;
 }
 
+float step;
 struct Window {
     void* pawn{};
     double age{};
     Speed launch{};
     bool fell{}, kick{};
     float vertical{};
+    bool reach{};
+    double jumpTime{};
 
     void Advance(float dt) {
+        if (reach) jumpTime += dt;
         age += dt;
         if (!(dt > 0 && age < ub::kStockDt) || dt == reference) *this = {};
     }
@@ -44,6 +48,7 @@ struct Window {
             move == Fall && physics == Fall;
     }
     bool Allows(void* who, uint8_t action, uint8_t move, uint8_t physics) const {
+        if (reach && action == PressJump && !(step > 0 && jumpTime + step <= ub::kStockDt)) return false;
         return (action == PressJump || action == PressCrouch) && Airborne(who, move, physics);
     }
 };
@@ -64,7 +69,6 @@ void Remember(void* pawn, uint8_t action) {
 using SetPhysics = void(__fastcall*)(void*, void*, int, void*, float, float, float);
 SetPhysics setPhysics;
 bool installed;
-float step;
 
 // EngineTick supplies undilated seconds. In Engine62 the outer tick is
 // still a picture, so check the world step itself on live mode changes.
@@ -340,7 +344,17 @@ void Finish(ub::ScriptCall& c, bool end) {
         // ended belongs to the window, even when step lengths vary.
         window = {pawn, InitialAge(dt, step, excess, length), At<Speed>(pawn, 0x100), false, kick,
                   At<float>(pawn, 0x108)};
-        if ((kick || reach) && pressedOn == pawn && step < reference && window.age >= 0) {
+        // For a missed reach after a kick charge whole input intervals,
+        // including this one even if nobody pressed jump. The next poll
+        // is native Walking, so reserve room for it before offering this
+        // one. The animation clock alone can admit three polls at 144 Hz.
+        bool crossing = window.age >= 0 && 2.*step <= ub::kStockDt;
+        if (reach) {
+            window.reach = true;
+            window.jumpTime = crossing ? 0 : -step;
+        }
+        if ((kick || reach) && pressedOn == pawn && step < reference && window.age >= 0 &&
+            (!reach || pressed != PressJump || crossing)) {
             auto manager = At<void*>(pawn, 0x5EC);
             pressedOn = nullptr;
             if (manager && ub::VT(manager, 0xF4) == 0x114AB80) {

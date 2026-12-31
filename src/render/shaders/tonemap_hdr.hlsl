@@ -1,5 +1,5 @@
 // Replacement for TdToneMappingPixelShader (ps_3_0).
-// Matches the stock shader identically below white (same exposure, shadows/highlights/midtones,
+// By default matches the stock shader below white (same exposure, shadows/highlights/midtones,
 // desaturation, gamma, brightness slider and 16-segment curves), continues smoothly above white up
 // to the display peak in Extended sRGB when HDR is active, and applies triangular IGN dithering
 // when writing directly to an 8-bit target on native D3D9.
@@ -15,7 +15,7 @@ float4 GammaOverlayColor           : register(c6); // .rgb = GammaOverlayColor
 //   x = hdrMode    (0.0 = SDR exact, 1.0 = HDR Extended sRGB)
 //   y = peakRatio  (PeakNits / PaperWhiteNits, >= 1.0)
 //   z = ditherStep (0.0 = off, strength / 255.0 when writing an 8-bit target directly)
-//   w = unused
+//   w = true black
 float4 UbHdrParams                 : register(c16);
 
 sampler2D SceneColorTexture        : register(s0);
@@ -85,6 +85,16 @@ float4 main(float2 SceneTexCoord : TEXCOORD0, float2 vPos : VPOS) : COLOR0 {
 
         // Channels with zero excess return sdrClamped directly (zero round-trip error below white).
         outRgb = lerp(sdrClamped, hdrEnc, step(1e-7, ex));
+    }
+
+    [branch]
+    if (UbHdrParams.w > 0.5) {
+        // Grading and gamma both floor their inputs at 1e-4. Below that much
+        // scene light, fade all three channels together to keep the hue.
+        // Count coloured overlays as light and respect the game's fade scale.
+        float3 light = (exposed + abs(GammaOverlayColor.rgb)) * GammaColorScaleAndInverse.rgb;
+        float t = saturate(max(light.r, max(light.g, light.b)) * 10000.0);
+        outRgb *= t * (2.0 - t);
     }
 
     if (UbHdrParams.z > 0.0) {

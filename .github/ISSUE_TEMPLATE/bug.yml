@@ -12,7 +12,7 @@ body:
     id: version
     attributes:
       label: Unbound version or commit
-      placeholder: "0.9.0 (first line of unbound.log)"
+      placeholder: "0.95.0 (first line of unbound.log)"
     validations:
       required: true
   - type: input

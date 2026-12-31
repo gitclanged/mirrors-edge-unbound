@@ -149,7 +149,10 @@ void __fastcall Particles(void* system, void* edx, float dt) {
     float saved = feedbackDt;
     feedbackDt = (float)item.elapsed;
     if (ub::At<int>(system, 0x68)) item.elapsed = 0;
+    // One timing per particle system, outside its loop over emitters.
+    const double start = ub::Now();
     oParticles(system, edx, dt);
+    ub::Shared().particleUs.fetch_add(unsigned((ub::Now() - start) * 1e6), std::memory_order_relaxed);
     feedbackDt = saved;
 }
 float CullLimit(float squared, bool grow, float dt) {

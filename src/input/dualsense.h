@@ -4,7 +4,7 @@
 // Own implementation from public protocol descriptions (no GPL code copied):
 // - Common 47-byte output payload & input report offsets: cross-checked between Linux kernel
 //   hid-playstation documentation (dualsense_output_report_common / dualsense_input_report) and
-//   SDL's MIT-licensed DS5EffectsState_t / GameController wiki notes. Name differences:
+//   SDL's DS5EffectsState_t / GameController wiki notes. Name differences:
 //     offset 0..1:   valid_flag0 / valid_flag1 (Linux) vs ucEnableBits1 / ucEnableBits2 (SDL)
 //     offset 7:      audio_control (Linux) vs ucAudioEnableBits (SDL)
 //     offset 8..9:   mute_button_led / power_save_control (Linux) vs ucMicLightMode / ucAudioMuteBits (SDL)
@@ -22,6 +22,7 @@
 //   dualsense-bluetooth-audio. See docs/dev/WIRELESS_PAD.md for who says what.
 #pragma once
 
+#include "pad_look.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -429,6 +430,7 @@ struct InputReport {
     uint8_t lx{ 128 }, ly{ 128 }, rx{ 128 }, ry{ 128 };
     uint8_t l2{}, r2{};
     uint8_t counter{};
+    uint8_t r2State{}; // what the pad says about its resistance: low half where the stop is, high half 0 before, 1 in and 2 past it
     uint8_t buttons[4]{};
     bool psButton{};
     bool touchpadClick{};
@@ -439,6 +441,7 @@ struct InputReport {
 #ifndef UB_RELEASE
     int16_t accel[3]{}; // lets pad_test measure when the haptics start
 #endif
+    pad::Look look{}; // accumulated by the reader for this session
 };
 
 // The game's XINPUT_GAMEPAD layout, with the right sign on both Y axes.
@@ -465,9 +468,12 @@ struct PadServices {
     void (*xbox)(int slot);
     bool (*muted)(){};
     unsigned (*arrivals)(){}; // grows whenever Windows reports an added or removed device
+    uint8_t (*trigger)(int slot, const InputReport&){}; // game thread: what the game gets for the right trigger
 #ifndef UB_RELEASE
     void (*observe)(const GamePad&, double){};
 #endif
+    void (*look)(int slot, unsigned session, const pad::Look&, bool clicked){};
+    uint32_t (*map)(uint8_t extras){}; // XInput button bits, then LT and RT
 };
 
 inline TouchPoint DecodeTouchPoint(const uint8_t p[4]) {
@@ -524,6 +530,7 @@ inline bool DecodeInput(const uint8_t* data, size_t len, bool bluetooth, InputRe
         out.battery.percent = static_cast<uint8_t>(std::min<int>(int(out.battery.level) * 10 + 5, 100));
     }
     out.headphones = (common[53] & 0x01u) != 0;
+    out.r2State = common[41];
 #ifndef UB_RELEASE
     std::memcpy(out.accel, common + 21, sizeof out.accel);
 #endif

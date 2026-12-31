@@ -12,7 +12,7 @@ Graphics and Engine
 • Multithreaded PhysX
 • Faster startup and respawns
 • HDR
-• FSR 3.1 (FSR 4, DLSS and XeSS are planned)
+• FSR 3.1 and FSR 4 (DLSS and XeSS are planned)
 • SMAA and supersampling
 • Ambient occlusion, contact shadows
 • Building, window and floor reflections
@@ -47,7 +47,7 @@ Speedrunning
 • Offline races, all courses unlocked
 • Shorter countdown
 
-> **0.9 is a test version.** It has run on one PC so far. Setup backs up what it replaces and can remove everything again. If something breaks, please [report it](docs/TROUBLESHOOTING.md#how-to-report-a-problem). What still has to happen before 1.0 is in the [roadmap](docs/ROADMAP.md#before-10).
+> **0.95 is a test version.** We have tested it on one PC so far. Setup backs up what it replaces and can remove everything again. If something breaks, please [report it](docs/TROUBLESHOOTING.md#how-to-report-a-problem). What still has to happen before 1.0 is in the [roadmap](docs/ROADMAP.md#before-10).
 
 ![Original and Unbound side by side](docs/images/overview.jpg)
 
@@ -55,19 +55,21 @@ Speedrunning
 
 You need the Steam release of Mirror's Edge (`MirrorsEdge.exe` 1.0.1.0) and 64-bit Windows 10 or 11. For the default Vulkan renderer, use a graphics card with Vulkan 1.3. Setup checks the game before changing files.
 
+On [Steam Deck or Linux with Proton](docs/LINUX.md), use the manual ZIP and set a Steam launch option. We haven't tested this yet.
+
 1. **Install.** Download `UnboundSetup.exe` and `SHA256SUMS.txt` from the project's GitHub Releases page. Setup is unsigned. [Check the download](docs/INSTALL.md), close the game, run Setup and check the folder. Choose **Install** for all six parts, or **What to install** to pick [individual parts](docs/PARTS.md).
 2. **Open Options → UNBOUND.** Start the game through Steam. You can open the page from the main menu or while paused. Move left or right on **Group**, the first row.
 3. **Choose a preset.** With Graphics installed, select **Presets and frame rate → Preset**. Choose **Unbound Frames** for higher frame rates or **Unbound Ultra** for more detail. Select **Save Settings** and restart if prompted. Leave **Custom** selected to keep the defaults on a new install.
 
 ![Group and settings on the UNBOUND page](docs/images/settings.jpg)
 
-Both [presets](docs/PRESETS.md) also appear after **Highest** on **Video → Graphics Quality** in the main menu. Game Settings stays unchanged. You can edit all [113 settings](docs/SETTINGS.md) in `Binaries\unbound.ini`.
+Both [presets](docs/PRESETS.md) also appear after **Highest** on **Video → Graphics Quality** in the main menu. Game Settings stays unchanged. You can edit all [119 settings](docs/SETTINGS.md) in `Binaries\unbound.ini`.
 
 Use [Practice](docs/PRACTICE.md) to repeat a jump in offline story play or freeze the scene with [Photo mode](docs/PHOTO.md). You can also use a [DualSense controller](docs/CONTROLLER.md) directly, by cable or wireless, adjust [controller sticks](docs/STICKS.md) and [subtitles](docs/SUBTITLES.md), assign [quick keys](docs/QUICK_KEYS.md) or [open all races offline](docs/UNLOCK_TRIALS.md).
 
 To set a cap, go to **Presets and frame rate → Frame rate limit**. You can choose your screen's refresh rate. The default is **None**.
 
-Ultra selects **World → Window glass → All buildings** when available. The first time, Unbound prepares maps from your game files in the background. Allow about 4.4 GB with compression and up to 10.6 GB during preparation. Check the Window glass description for progress.
+Ultra selects **World → Window glass → All buildings** when available. The first time, Unbound prepares maps from your game files in the background. Allow about 4.5 GB with compression and up to 11 GB during preparation. Check the Window glass description for progress.
 
 [3D sound](docs/SOUND.md) follows the output you chose in Windows: Dolby Atmos and other spatial sound, headphones or speakers. Wooting keyboards walk and run by key depth without a gamepad profile.
 

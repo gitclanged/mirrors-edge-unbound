@@ -1,13 +1,16 @@
-// Which surfaces mirror the city, and where on them. Read out of the formula and its texels, never out of a name.
+// Which surfaces mirror the city, and where on them. Cube materials use their formula. For painted panes see painted.h.
 // Glass is what is darker than its own reflection: there the picture of the city is what one sees. Paint, plastic sheets, scaffolding and railings only
 // shine a little over their own colour. Brushed metal reflects as strongly as glass, but evenly and the same from every side, and it has a colour of its own.
 #pragma once
-#include "material.h"
+#include "painted.h"
 
 namespace city {
 constexpr int paneStep = 5; // a change of the picture below 5 of 255 is not worth a ray
 
 struct Glazing {
+    const WindowMap* layout = nullptr;
+    std::vector<uint8_t> painted; // actual pane area for reviewed windows, including those with weak cubes
+    int guard = paneStep - 1; // cube scheduling threshold, before interpolation by the card
     bool city = false;   // reads a picture of a city, stands still, is lit and closed
     bool sure = true;    // false: also depends on something the mask cannot hold (a second set of coordinates, colours of the corners)
     bool even = false;   // paint, plastic, metal: the reflection is the same everywhere and from every side, or it follows the surface's own colour
@@ -25,6 +28,7 @@ struct Glazing {
     std::vector<Glazing> other;  // not sure: the same with other colours of the corners and other places on the second set of coordinates
     // flat: the largest flat piece that carries the material (cm2), cm: length of one unit of its texture coordinates there
     bool glass(float flat, float cm) {
+        if (!painted.empty() && flat >= 2e4f) return true;
         bool any = rule(flat, cm);
         for (auto& o : other) any |= o.rule(flat, cm); // what may be glass gets its rays
         return any;
@@ -118,8 +122,8 @@ inline Glazing judge(Materials::Built m, const Baked& own, float corners = 1, fl
         for (auto& r : g.rims) g.nodes[r.node].c[0] = r.base + (1 - r.base) * powf(1 - cosine, r.power);
         for (int e : g.eyes) { auto& n = g.nodes[e >= 0 ? e : -e - 1]; n.c[0] = e >= 0 ? x : -x; n.c[1] = e >= 0 ? y : -y; n.c[2] = cosine; }
     };
-    s.w = std::max(own.fineW, 4 * int(Pane::size)); // four places in each cell of the mask at least: between two texels of a small picture lies more than nothing
-    s.h = std::max(own.fineH, 4 * int(Pane::size));
+    s.w = std::max(own.fineW, int(Pane::size)); // keep the original 256 sample minimum even on a small source
+    s.h = std::max(own.fineH, int(Pane::size));
     const size_t n = size_t(s.w) * s.h;
     const float step = sqrtf(du * dv / float(n));
     const bool holes = own.out.flags & CutOut;
@@ -216,12 +220,54 @@ inline Glazing judge(Materials::Built m, const Baked& own, float corners = 1, fl
 }
 inline Glazing survey(Materials& ms, size_t number) {
     auto& own = ms[number];
-    if (!(own.out.flags & ReadsCube) || own.out.flags & (SeeThrough | Sky | Unlit)) return {};
+    const auto* paint = windowMap(own.name);
+    if ((!paint && !(own.out.flags & ReadsCube)) || own.out.flags & (SeeThrough | Sky | Unlit)) return {};
     Baked b;
     b.name = own.name;
     b.from = own.from;
     Materials::Built m;
-    try { return ms.read(b, m) && !m.g.cityCubes.empty() && !m.g.waves ? judge(m, own) : Glazing(); } catch (const std::exception&) { return {}; }
+    try {
+        if (!ms.read(b, m) || m.g.waves) return {};
+        if (!m.g.cityCubes.empty()) {
+            auto s = judge(m, own);
+            s.layout = paint;
+            if (paint && paint->cube) s.painted = paintMask(*paint, own, m.g);
+            // Stormdrain: 2 or 3 levels at the probes can mean 5 to 7
+            // between them. The material still masks the ray.
+            if (own.name == "b_r_05.m_r_05_storefront_01" || own.name == "b_r_06.m_r_06_facade_01")
+                s.guard = 2;
+            return s;
+        }
+        Glazing s;
+        s.layout = paint;
+        if (paint && !paint->cube) s.painted = paintMask(*paint, own, m.g);
+        return s;
+    } catch (const std::exception&) { return {}; }
+}
+
+// At a flat angle the sampler already selects a smaller mip. As a
+// pane shrinks below four pixels, mix in the local mean on that axis.
+// Bake it here to avoid extra samples during play. Don't feed these
+// values back into the pyramid or the blur would accumulate.
+inline float rowBlur(float pixels) {
+    const float t = sat((4 - pixels)/3);
+    return t*t*(3-2*t);
+}
+inline void filterRows(uint8_t* cells, int n, float width, float height) {
+    std::vector<uint8_t> copy;
+    auto pass = [&](float span, int step) {
+        if (span >= 4) return;
+        const float k = .25f * rowBlur(span);
+        copy.assign(cells,cells+n*n);
+        for (int y = 0; y < n; ++y) for (int x = 0; x < n; ++x) {
+            int i = y*n+x, at = step == 1 ? x : y;
+            int a = i - step + (at == 0 ? n*step : 0);
+            int b = i + step - (at == n-1 ? n*step : 0);
+            cells[i] = uint8_t(copy[i] + k*(copy[a]+copy[b]-2*copy[i]) + .5f);
+        }
+    };
+    pass(width,1);
+    pass(height,n);
 }
 
 // The greatest value of all texels a cell touches: no pane gets lost, however thin. The reader takes the four cells around its place (linear filter, anything above 0), that covers what lies just beside.
@@ -232,23 +278,62 @@ inline Pane paneOf(const Glazing& s, bool glass, uint32_t& layers, std::vector<u
     if (!glass) return p;
     size_t on = 0;
     for (uint8_t v : s.change) on += v >= paneStep;
-    if (!s.sure || on * 100 > s.change.size() * 97) { p.kind = Pane::Everywhere; return p; } // hardly anything to save
+    if (s.painted.empty() && (!s.sure || on * 100 > s.change.size() * 97)) { p.kind = Pane::Everywhere; return p; } // hardly anything to save
     constexpr int size = Pane::size;
     std::vector<uint8_t> level(size_t(size) * size);
-    for (int y = 0; y < size; ++y)
+    const bool paintOnly = !s.painted.empty() && !s.city;
+    if (!s.painted.empty()) p.flags = Pane::Window | (paintOnly ? Pane::Painted : Pane::Boost);
+    const bool fine = s.painted.size() == size_t(Pane::fine)*Pane::fine;
+    if (fine) p.flags |= Pane::Fine;
+    if (!paintOnly && (!s.sure || s.change.empty())) std::fill(level.begin(), level.end(), uint8_t(255));
+    else if (!paintOnly) for (int y = 0; y < size; ++y)
         for (int x = 0; x < size; ++x) {
             const int x0 = x * s.w / size, x1 = ((x + 1) * s.w + size - 1) / size, y0 = y * s.h / size, y1 = ((y + 1) * s.h + size - 1) / size;
             bool any = false;
-            for (int b = y0; b < y1 && !any; ++b) for (int a = x0; a < x1; ++a) if (s.change[size_t(b) * s.w + a] >= paneStep - 1) { any = true; break; }
+            for (int b = y0; b < y1 && !any; ++b) for (int a = x0; a < x1; ++a) if (s.change[size_t(b) * s.w + a] >= s.guard) { any = true; break; }
             level[size_t(y) * size + x] = any ? 255 : 0;
         }
     p.kind = Pane::Masked;
-    p.layer = layers++;
-    for (int n = size; n; n /= 2) {
-        texels.insert(texels.end(), level.begin(), level.end());
-        std::vector<uint8_t> next(size_t(n / 2) * (n / 2));
-        for (int y = 0; y < n / 2; ++y) for (int x = 0; x < n / 2; ++x) next[size_t(y) * (n / 2) + x] = std::max({level[size_t(2 * y) * n + 2 * x], level[size_t(2 * y) * n + 2 * x + 1], level[size_t(2 * y + 1) * n + 2 * x], level[size_t(2 * y + 1) * n + 2 * x + 1]});
-        level.swap(next);
+    p.layer = layers;
+    // Reviewed cubes keep their original conservative scheduling mask. The
+    // extra layer holds area, so diffuse light changes only inside the glass.
+    const int tiles = fine ? Pane::tiles : 1;
+    const int count = s.painted.empty() ? 0 : tiles*tiles;
+    // Typical cell under a random point of glass. Small auxiliary
+    // slots should not soften a whole shop front.
+    float width = 0, height = 0, total = 0;
+    if (s.layout && count) for (auto& g : s.layout->panes) {
+        float x = float(g.right-g.left)/s.layout->width, y = float(g.bottom-g.top)/s.layout->height;
+        float area = x*y*g.rows*g.columns;
+        width += x*area;
+        height += y*area;
+        total += area;
+    }
+    for (int k = paintOnly ? 0 : -1; k < count; ++k) {
+        ++layers;
+        const bool area = k >= 0;
+        if (area && !fine) level = s.painted;
+        if (area && fine) {
+            level.resize(size*size);
+            const int left = k%tiles*Pane::inner + Pane::fine - Pane::border;
+            const int top = k/tiles*Pane::inner + Pane::fine - Pane::border;
+            for (int y = 0; y < size; ++y) for (int x = 0; x < size; ++x)
+                level[y*size+x] = s.painted[((top+y)%Pane::fine)*Pane::fine + (left+x)%Pane::fine];
+        }
+        for (int n = size; n; n /= 2) {
+            texels.insert(texels.end(), level.begin(), level.end());
+            if (area && total > 0 && n < size && n > 1 && (!fine || n >= 32)) {
+                float scale = n * (fine ? float(Pane::fine)/size : 1.f) / total;
+                filterRows(texels.data()+texels.size()-n*n, n, width*scale, height*scale);
+            }
+            std::vector<uint8_t> next(size_t(n / 2) * (n / 2));
+            for (int y = 0; y < n / 2; ++y) for (int x = 0; x < n / 2; ++x) {
+                auto a = &level[size_t(2*y)*n + 2*x];
+                next[size_t(y)*(n/2)+x] = area ? uint8_t((a[0]+a[1]+a[n]+a[n+1]+2)/4)
+                                                : std::max({a[0],a[1],a[n],a[n+1]});
+            }
+            level.swap(next);
+        }
     }
     return p;
 }

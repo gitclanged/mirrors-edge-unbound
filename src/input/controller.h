@@ -21,6 +21,47 @@ inline Event ClassifyCue(char* name) {
     return Event::None;
 }
 
+enum Weapon { NoWeapon, Heavy, Light, Sniper }; // the first three are the game's EWeaponType
+inline int ClassifyWeapon(const char* className, int type) {
+    if (type != Heavy && type != Light) return NoWeapon;
+    return std::strstr(className, "Weapon_Sniper") ? Sniper : type;
+}
+
+// The pad divides the pull into ten zones. The sniper rifle resists longer, with full force and from the first zone on.
+inline TriggerEffect Resistance(int weapon) {
+    switch (weapon) {
+    case Heavy: return TriggerWeapon(2, 5, 5);
+    case Light: return TriggerWeapon(2, 5, 3);
+    case Sniper: return TriggerSection(0, 5, 8);
+    default: return TriggerOff();
+    }
+}
+// Where the resistance gives way, 0 to 255.
+inline int Click(int weapon) {
+    constexpr auto zone = [](int z) { return (z * 255 + 9) / 10; };
+    return weapon == Sniper ? zone(6) : weapon ? zone(5) : 0;
+}
+
+// The game takes more than 30 of 255 for a pressed trigger, long before the click. With a gun in the hand it hears of the pull
+// at the click. Empty hands, menus and other pads keep the light touch.
+struct TriggerGate {
+    static constexpr int kPressed = 31, kReset = 38; // the way back that ends a shot: short enough for quick taps, long enough for the kick
+    int limit{};
+    bool down{};
+    uint8_t Pass(uint8_t raw, int click) {
+        if (raw < kPressed) { limit = 0; down = false; return raw; }
+        // Laying the gun down or a pause must not turn a finger resting on the trigger into a punch.
+        if (click) limit = click;
+        if (!limit) return raw;
+        if (raw >= limit) down = true;
+        else if (raw < limit - kReset) down = false;
+        return down ? raw : uint8_t(kPressed - 1);
+    }
+};
+inline TriggerEffect Kick(int weapon) {
+    return weapon == Sniper ? TriggerVibration(0, 8, 18) : TriggerVibration(2, 6, 32);
+}
+
 struct Touch {
     bool down{}, armed{};
     uint8_t finger{};
@@ -66,6 +107,11 @@ inline Pulse Landing(double now, float height) {
              height >= 530 ? HapticKind::LandingHard : height >= 300 ? HapticKind::LandingMedium : HapticKind::LandingLight };
 }
 
+inline Pulse Recoil(double now, int weapon) {
+    if (weapon == Sniper) return { Event::Shot, now, .7f, .85f, HapticKind::LandingHard };
+    return { Event::Shot, now, .2f, .52f, HapticKind::LandingMedium };
+}
+
 inline Pulse Movement(uint8_t state, double now) {
     using enum HapticKind;
     switch (state) {
@@ -86,7 +132,7 @@ struct Frame {
     int slot{ -1 };
     int feel{};
     int health{};
-    int weapon{}; // EWeaponType 1 heavy, 2 light
+    int weapon{}; // Weapon
     enum Voice { Step, Motion, Impact, Recoil, Surround, Shatter, Count };
     Pulse voices[Count]{};
 
@@ -113,8 +159,7 @@ inline Mix Evaluate(const Frame& frame, double now, uint32_t base, bool fine) {
     s.flags1 = kFlag1LightBar;
     s.red = uint8_t(25 + std::clamp(frame.health, 0, 100) * 2);
     s.green = s.red / 24;
-    if (frame.weapon)
-        s.rightTrigger = TriggerWeapon(2, 5, frame.weapon == 1 ? 5 : 3);
+    s.rightTrigger = Resistance(frame.weapon);
     for (const auto& pulse : frame.voices) {
         const double age = pulse.Age(now);
         if (age < 0) continue;
@@ -125,8 +170,8 @@ inline Mix Evaluate(const Frame& frame, double now, uint32_t base, bool fine) {
         s.motorLeft = std::max(s.motorLeft, uint8_t(left * 255));
         s.motorRight = std::max(s.motorRight, uint8_t(right * 255));
         if (pulse.event == Event::Shot && frame.weapon) {
-            s.rightTrigger = TriggerVibration(2, 6, 32);
-            m.rightTrigger = .72f * envelope;
+            s.rightTrigger = Kick(frame.weapon);
+            m.rightTrigger = (frame.weapon == Sniper ? 1.f : .72f) * envelope;
         } else if (pulse.event != Event::Foot) {
             m.leftTrigger = std::max(m.leftTrigger, .5f * left);
             m.rightTrigger = std::max(m.rightTrigger, .5f * right);

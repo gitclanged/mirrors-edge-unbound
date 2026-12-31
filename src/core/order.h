@@ -12,6 +12,7 @@ inline constexpr Entry order[] = {
 #ifndef UB_RELEASE
     { "PlayPictures",          Harness, Harness },
 #endif
+    { "SlowFrames",            Core, Core },
     { "LoadAlso",              Core, Core },
     { "Sound",                 Sound, Sound },
     { "OfflineTrials",         Interface, Interface },
@@ -28,7 +29,8 @@ inline constexpr Entry order[] = {
     { "FrameRateCounter",      Interface, Interface },
     { "Practice",              Interface, Interface },
     { "Splits",                Interface, Interface },
-    { "CloseRequest",          Interface, Interface },
+    { "WindowMessages",        Core, Core },
+    { "CloseRequest",          Core, Interface },
     { "WorldChange",           Core, Core },
     { "RenderWaits",           Speed, Speed },
     { "FastVisibility",        Speed, Speed },
@@ -99,6 +101,7 @@ inline constexpr Entry order[] = {
     { "AnalogKeys",            Core, Rate | Interface },
     { "Controller",            Interface, Interface },
     { "XInput",                Core, Rate | Interface },
+    { "GameSir",               Interface, Interface },
     { "Input",                 Interface, Interface },
 #ifndef UB_RELEASE
     { "Watch",                 Harness, Harness },

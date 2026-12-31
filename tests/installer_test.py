@@ -41,6 +41,7 @@ import winreg
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 VERIFIED_SHA256 = "a0f653b63b299d5d3899b8b4fa6e4d47eeb390bf26b1f020710482eabfe297f0"
+PACK_VERSION = int(Path(REPO_ROOT, "tools", "city", "city_version.h").read_text().split("UB_CITY_PACK_VERSION")[1].split()[0])
 
 FILE_ATTRIBUTE_READONLY = 0x1
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -389,13 +390,14 @@ def nothing_is_lost(work: str, verified_exe: str, v1: tuple, v2: tuple, cache: s
     os.rmdir(parent)
     os.rename(real, parent)
     run(v1, "/uninstall", g, expect=6)
-    foreign, old = bytearray(pack), bytearray(pack[:40])
+    foreign, old, newer = bytearray(pack), bytearray(pack[:40]), bytearray(pack)
     foreign[200:204] = b"mine"
     old[8] = 1
-    for name, data in (("mall.pack", foreign), ("mall.pack.12-0.new", old)):
+    newer[8] = PACK_VERSION + 1
+    for name, data in (("mall.pack", foreign), ("mall.pack.12-0.new", old), ("boat.pack", newer)):
         write_bytes(os.path.join(cache, name), bytes(data))
     run(v1, "/uninstall", g, "/remove-city-cache")
-    assert sorted(os.listdir(cache)) == ["mall.pack", "mall.pack.12-0.new"]
+    assert sorted(os.listdir(cache)) == ["boat.pack", "mall.pack", "mall.pack.12-0.new"]
     shutil.rmtree(cache)
     assert "No prepared maps" in run(v1, "/uninstall", g, "/remove-city-cache")
     print("PASS 17: prepared maps can be removed later, nothing stays without a word")
@@ -419,6 +421,8 @@ def parts_tests(work: str, verified_exe: str, setup: str, update: str) -> None:
         assert r.returncode == expect, (args, r.returncode, r.stdout, r.stderr)
         return r.stdout + r.stderr
 
+    graphics = ("unbound/upscale64.exe", "unbound/amd_fidelityfx_loader_vk.dll",
+                "unbound/amd_fidelityfx_upscaler_vk.dll")
     stock = os.path.join(bins, "OpenAL32.dll")
     write_bytes(stock, b"original router")
 
@@ -436,10 +440,11 @@ def parts_tests(work: str, verified_exe: str, setup: str, update: str) -> None:
             expected.update(("unbound/OpenAL32.dll", "unbound/sound.conf"))
         if mask & 4:
             expected.add("city.exe")
+            expected.update(graphics)
         if mask & (1 | 2 | 4 | 16):
             expected.add("unbound/d3d9.dll")
         assert {f["path"] for f in m["installed_files"]} == expected
-        for name in ("city.exe", "unbound/d3d9.dll", "unbound/OpenAL32.dll", "unbound/sound.conf"):
+        for name in (*graphics, "city.exe", "unbound/d3d9.dll", "unbound/OpenAL32.dll", "unbound/sound.conf"):
             assert os.path.exists(os.path.join(bins, name)) == (name in expected)
         for f in m["installed_files"]:
             if not custom or f["path"] != "unbound.ini":
@@ -485,6 +490,31 @@ def parts_tests(work: str, verified_exe: str, setup: str, update: str) -> None:
     run("/uninstall")
     assert read_bytes(stock) == b"original router" and read_bytes(companion) == b"prior library"
     os.remove(companion)
+    # Repair, removal and interrupted writes must cover all three files.
+    original = b"pre-existing file"
+    for name in graphics:
+        write_bytes(os.path.join(bins, name), original)
+    run("/parts", "Graphics")
+    verify(4)
+    for name in graphics:
+        os.remove(os.path.join(bins, name))
+    report = run("/check")
+    assert all(os.path.basename(name) in report for name in graphics)
+    run("/repair")
+    verify(4)
+    assert "Run Repair for" not in run("/check")
+    run("/parts", "FrameRate")
+    assert os.path.exists(renderer)
+    run("/uninstall")
+    for name in graphics:
+        assert read_bytes(os.path.join(bins, name)) == original
+        os.remove(os.path.join(bins, name))
+    paused(setup, "/install", game, 120, "/parts", "Graphics").kill()
+    run("/repair")
+    verify(4)
+    run("/uninstall")
+    assert all(not os.path.exists(os.path.join(bins, name)) for name in graphics)
+    print("PASS FSR 4: Graphics files checked, repaired, recovered and originals restored")
     print("PASS 18: all 64 choices, invalid lists, update, repair without INI and clean uninstall")
 
     run()
@@ -569,6 +599,7 @@ def notice_tests(work, verified_exe, setup, update):
             raise AssertionError('missed a local path')
     files = licence_files()
     assert b"Copyright 2020 The Archivo Project Authors" in files["LICENSES/Archivo.txt"]
+    assert b"No reverse engineering, decompilation, or disassembly" in files["LICENSES/FidelityFX-FSR4.txt"]
     text = licence_text(files)
     assert files["CREDITS.md"] == sources[1].read_bytes()
     assert all(source.read_bytes() in text for source in sources)
@@ -587,6 +618,15 @@ def notice_tests(work, verified_exe, setup, update):
         except (FileNotFoundError, ValueError) as error:
             assert source.name in str(error)
         shutil.copyfile(source, copy)
+    amd = scratch / "LICENSES" / "FidelityFX-FSR4.txt"
+    full = amd.read_bytes()
+    amd.write_bytes(full[:full.rindex(b"DISCLAIMER:")])
+    try:
+        licence_files(scratch)
+        raise AssertionError("Missing AMD disclaimer accepted")
+    except ValueError as error:
+        assert amd.name in str(error)
+    amd.write_bytes(full)
     (scratch / "LICENSES" / "New.txt").write_bytes(b"New library notice")
     assert b"New library notice" in licence_text(licence_files(scratch))
     # A release with all four binary/config inputs but stale notices must stop before packaging.
@@ -854,7 +894,7 @@ def main() -> int:
         m = load_manifest(b_fresh)
         assert m["installed"] is True
         assert m["game_exe"]["sha256"] == VERIFIED_SHA256
-        assert len(m["installed_files"]) == 7
+        assert len(m["installed_files"]) == 10
         assert any(f["path"] == "city.exe" for f in m["installed_files"])
         for rec in m["installed_files"]:
             assert rec["path"] and rec["size"] > 0 and len(rec["sha256"]) == 64 and rec["date"].endswith("Z")
@@ -868,7 +908,10 @@ def main() -> int:
         struct.pack_into("<8sII8xQ", pack, 0, b"MECPACK", 2, 200, len(pack))
         struct.pack_into("<I", pack, 52, 1)
         pack[200:204] = b"tool"
-        for name, data in [("edge.pack", pack), ("tt_edgea01.pack.1234-0.new", pack[:40]),
+        # `pack` is a map of 0.9.0. The current version has to go as well.
+        now = bytearray(pack)
+        struct.pack_into("<I", now, 8, PACK_VERSION)
+        for name, data in [("edge.pack", pack), ("mall.pack", now), ("tt_edgea01.pack.1234-0.new", pack[:40]),
                            ("prepare.log", b"Unbound city preparation\r\n@ 0 of 34 edge\r\n")]:
             write_bytes(os.path.join(cache, name), data)
         sibling = os.path.join(local, "Unbound", "other", "edge.pack")

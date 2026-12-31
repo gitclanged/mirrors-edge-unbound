@@ -1,0 +1,534 @@
+diff --git a/src/d3d9/d3d9_city.cpp b/src/d3d9/d3d9_city.cpp
+index 36e5852..4be8d66 100644
+--- a/src/d3d9/d3d9_city.cpp
++++ b/src/d3d9/d3d9_city.cpp
+@@ -30,7 +30,7 @@
+     float viewProjection[16];
+     VkDeviceAddress corners;
+     VkDeviceAddress points;
+-    uint32_t samplerMask, flags;
++    uint32_t samplerMask, flags, samplerCoverage;
+   };
+ 
+   struct D3D9CityRayArgs {
+@@ -45,6 +45,7 @@
+     uint32_t samplerRepeat, samplerClamp;
+     float shift[2];
+     uint32_t nodeCount, triangleCount;
++    float pane[4];
+   };
+ 
+   struct D3D9CityCalmArgs {
+@@ -123,6 +124,9 @@
+     m_point = m_device->createSampler(info);
+ 
+     info.setFilter(VK_FILTER_LINEAR, VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST);
++    // Cube masks need the guard of the original 64x64 level. Only
++    // painted coverage uses the two new levels above it.
++    info.setLodRange(2.0f, 16.0f, 0.0f);
+     info.setAddressModes(
+       VK_SAMPLER_ADDRESS_MODE_REPEAT,
+       VK_SAMPLER_ADDRESS_MODE_REPEAT,
+@@ -431,6 +435,7 @@
+     draw.corners = state->buffers[UbCityGlassVertices]->getSliceInfo().gpuAddress;
+     draw.points = state->buffers[UbCitySolidVertices]->getSliceInfo().gpuAddress;
+     draw.samplerMask = m_mask->getDescriptor().samplerIndex;
++    draw.samplerCoverage = m_repeat->getDescriptor().samplerIndex;
+     draw.flags = view.flags;
+ 
+     DxvkDescriptorWrite masks = { };
+@@ -602,6 +607,7 @@
+     args.shift[1] = shift[1];
+     args.fadeStart = view.fadeStart;
+     args.fadeEnd = view.fadeEnd;
++    std::memcpy(args.pane, view.pane, sizeof(args.pane));
+     args.rays[0] = rays.width;
+     args.rays[1] = rays.height;
+     args.size[0] = size.width;
+diff --git a/src/d3d9/d3d9_city_api.h b/src/d3d9/d3d9_city_api.h
+index d729fe9..e42a1f4 100644
+--- a/src/d3d9/d3d9_city_api.h
++++ b/src/d3d9/d3d9_city_api.h
+@@ -39,7 +39,7 @@
+ #include <cstdint>
+ #include <d3d9.h>
+ 
+-constexpr uint32_t UbCityVersion = 3u;
++constexpr uint32_t UbCityVersion = 6u;
+ 
+ enum UbCityFormat : uint32_t {
+   UbCityBC1      = 1u, // sRGB, one bit of alpha
+@@ -108,7 +108,12 @@
+ 
+ // Which places of a facade reflect is read from a mask that repeats like the colour
+ // texture: 0 no ray. mask: layer of the texture size with the format UbCityR8, UbCityNoMask: all of it.
+-constexpr uint32_t UbCityNoMask = 0xffffffffu;
++constexpr uint32_t UbCityNoMask = 0xffffu; // low half of mask
++constexpr uint32_t UbCityWindow = 1u << 31; // upright window, uneven glass
++constexpr uint32_t UbCityPaint = 1u << 30;  // use fractional coverage, no cube
++constexpr uint32_t UbCityBoost = 1u << 29;  // cube mask plus coverage at the next layer
++constexpr uint32_t UbCityFine = 1u << 28;   // area occupies 8x8 layers, 224 texels plus a 16 texel border
++constexpr uint32_t UbCityPlaneLimit = 0x00ffffffu; // upper byte reserved on screen
+ 
+ struct UbCityGlassVertex {
+   float p[3]; uint32_t plane;
+@@ -164,7 +169,7 @@
+   uint32_t raysWidth, raysHeight; // 1280 x 720 as a rule, never more than the target
+   uint32_t flags;        // 0
+   float fadeStart, fadeEnd; // width of a pixel at the reflected thing, world units: 40 and 80
+-  float reserved[4];     // 0
++  float pane[4];         // tilt, bow, wave (slopes), repeats per cm
+ };
+ 
+ struct UbCityTimes {
+diff --git a/src/d3d9/shaders/d3d9_city_calm.comp b/src/d3d9/shaders/d3d9_city_calm.comp
+index ba8d7e6..bf72871 100644
+--- a/src/d3d9/shaders/d3d9_city_calm.comp
++++ b/src/d3d9/shaders/d3d9_city_calm.comp
+@@ -46,10 +46,12 @@
+ 
+ ivec2 tile() { return ivec2(gl_WorkGroupID.xy) * 8; }
+ 
+-uint glassAt(ivec2 p) { // at most three pixels outside the group
++uint surfaceAt(ivec2 p) { // at most three pixels outside the group
+   p += 3 - tile();
+   return g_glass[p.y * 14 + p.x];
+ }
++
++uint glassAt(ivec2 p) { return surfaceAt(p) & PlaneId; }
+ 
+ // So many pixels in this direction belong to the same piece of glass, 3: or more
+ int run(ivec2 x, ivec2 step, uint plane) {
+@@ -169,6 +171,26 @@
+   return vec4(texelFetch(t_before, ivec2(at), 0).rgb, share);
+ }
+ 
++// Quadratic B-spline on the surviving (even, even) rays. Their spacing
++// doubles, so a 3x3 neighbourhood at the original spacing is too small.
++// Filter light on this wall only. The pane outline stays at screen resolution.
++vec4 distant(vec2 u, uint key) {
++  vec2 centre = floor(0.5f * u + 0.5f);
++  vec2 f = 0.5f * u - centre;
++  vec2 weights[3] = vec2[3](0.5f * (0.5f-f) * (0.5f-f), 0.75f - f*f, 0.5f * (0.5f+f) * (0.5f+f));
++  vec4 sum = vec4(0.0f);
++  for (int k = 0; k < 9; ++k) {
++    ivec2 i = ivec2(k % 3, k / 3);
++    ivec2 p = (ivec2(centre) + i - 1) * 2;
++    if (any(greaterThanEqual(uvec2(p), rays)))
++      continue;
++    uvec2 sampleRay = texelFetch(t_rays, p, 0).xy;
++    if (rayPlane(sampleRay) == key)
++      sum += vec4(rayColour(sampleRay), 1.0f) * weights[i.x].x * weights[i.y].y;
++  }
++  return sum;
++}
++
+ void main() {
+   uvec2 q = gl_GlobalInvocationID.xy;
+   ivec2 x = ivec2(q);
+@@ -207,7 +229,9 @@
+   }
+   barrier();
+ 
+-  uint plane = glassAt(x);
++  uint surface = surfaceAt(x);
++  uint plane = surface & PlaneId;
++  bool painted = (surface & Painted) != 0u;
+ 
+   // the glass at the four pixels around
+   const ivec2 steps[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+@@ -221,7 +245,7 @@
+     // One pixel more all around: edges smoothed by the game touch pixels whose middle is not glass.
+     int side = around.x != 0u ? 0 : around.y != 0u ? 1 : around.z != 0u ? 2 : 3;
+     plane = around[side];
+-    if (plane == 0u) {
++    if (plane == 0u || (surfaceAt(x + steps[side]) & Painted) != 0u) {
+       leave(x);
+       return;
+     }
+@@ -250,17 +274,36 @@
+   vec3 d = normalize(forward + right * s.x - up * s.y);
+   Plane g = planes.p[plane - 1u];
+   float t0 = (g.d - dot(g.n, eye)) / dot(g.n, d);
+-  float alpha = (flags & ViewNoFade) != 0u ? 1.0f : 1.0f - smoothstep(fade_start, fade_end, t0 * cone);
++  float alpha = (flags & ViewNoFade) != 0u ? 1.0f : 1.0f - smoothstep(fade_start, fade_end, t0 * cone / fadeScale(surface));
+ 
+   if (alpha <= 0.0f) {
+     leave(x);
+     return;
+   }
++
++  bool window = (surface & Window) != 0u;
++  float softening = softness(t0, dot(g.n, d), window);
++  float spacing = raySpacing(t0, dot(g.n, d), window, softening);
++  alpha *= windowAlpha(surface, dot(g.n, d));
+ 
+   // the rays around this pixel
+   uint key = planeKey(plane);
+   vec2 u = (vec2(q) + 0.5f) / ratio - 0.5f - shift;
+   ivec2 near = ivec2(floor(u + 0.5f));
++  float blend = window ? smoothstep(0.72f, 1.0f, softening) : 0.0f;
++  vec3 filtered = vec3(0.0f);
++  if (blend > 0.0f) {
++    vec4 light = distant(u + shift * blend, key);
++    // Isolated panes may only have an odd ray. Keep the ordinary path.
++    blend *= smoothstep(0.02f, 0.2f, light.a);
++    filtered = light.rgb / max(light.a, 1e-6f);
++    if (blend == 1.0f) {
++      imageStore(i_marks, x, uvec4(key));
++      imageStore(i_after, x, vec4(filtered, 0.0f));
++      imageStore(i_target, x, vec4(filtered, alpha));
++      return;
++    }
++  }
+ 
+   vec3 sum = vec3(0.0f), mean = vec3(0.0f), square = vec3(0.0f);
+   vec3 lo = vec3(1e9f), hi = vec3(-1e9f);
+@@ -272,16 +315,29 @@
+   float countAll = 0.0f;
+   uint markAll = 0u;
+ 
++  // The interpolation interval must end on the next surviving ray.
++  // Even-odd-even contains the fine and the coarse neighbours together.
++  bool coarse = window && spacing > 0.0f;
++  ivec2 centre = coarse ? ivec2(floor(0.5f * u)) * 2 + 1 : near;
+   for (int i = 0; i < 9; i++) {
+-    ivec2 p = near + ivec2(i % 3, i / 3) - 1;
++    ivec2 p = centre + ivec2(i % 3, i / 3) - 1;
+     ways[i] = -1e9f;
+     ivec2 o = p - first;
+-    uvec2 v = g_rays[o.y * 10 + o.x];
++    uvec2 v;
++    if (all(lessThan(uvec2(o), uvec2(10u))))
++      v = g_rays[o.y * 10 + o.x];
++    else if (all(lessThan(uvec2(p), rays)))
++      v = texelFetch(t_rays, p, 0).xy;
++    else
++      continue;
+     if (rayPlane(v) == 0u)
+       continue;
+     vec3 c = rayColour(v);
+-    sumAll += c;
+-    countAll += 1.0f;
++    // Fade the soft fallback as well. An isolated ray still counts
++    // when the other samples are on a different piece of glass.
++    float share = max(0.001f, rayWeight(p, spacing, window));
++    sumAll += c * share;
++    countAll += share;
+     loAll = min(loAll, c);
+     hiAll = max(hiAll, c);
+     if (markAll == 0u || i == 4)
+@@ -289,7 +345,16 @@
+     if (rayPlane(v) != key)
+       continue;
+     vec2 l = abs(vec2(p) - u);
+-    float w = max(0.0f, 1.0f - l.x) * max(0.0f, 1.0f - l.y);
++    // Widen the tent before a sample drops. At 1.5 the outer
++    // taps still reach zero when the 3x3 neighbourhood changes.
++    vec2 tent = max(vec2(0.0f), vec2(1.0f + 0.5f * spacing) - l);
++    float w = tent.x * tent.y * share;
++
++    if (coarse) {
++      vec2 wide = max(vec2(1.0f) - 0.5f*l, vec2(0.0f)) * vec2(ivec2(1) - (p & 1));
++      tent = mix(max(vec2(0.0f), vec2(1.0f) - l), wide, clamp(vec2(2.0f*spacing) - vec2(0.0f,1.0f), 0.0f, 1.0f));
++      w = tent.x * tent.y;
++    }
+     sum += c * w;
+     weight += w;
+     float r = dot(l, l);
+@@ -300,9 +365,9 @@
+       mark = v.y; // glass and way in one
+     }
+     // for judging the old picture
+-    mean += c;
+-    square += c * c;
+-    count += 1.0f;
++    mean += c * share;
++    square += c * c * share;
++    count += share;
+     lo = min(lo, c);
+     hi = max(hi, c);
+   }
+@@ -312,7 +377,13 @@
+   vec3 soft = countAll > 0.0f ? sumAll / countAll : vec3(0.0f);
+   bool any_soft = countAll > 0.0f;
+ 
+-  if (history > 0.0f && (own < 1.0f || count == 0.0f)) {
++  if (painted) {
++    if (count == 0.0f) {
++      leave(x);
++      return;
++    }
++    soft = mean / count;
++  } else if (history > 0.0f && (own < 1.0f || count == 0.0f)) {
+     vec4 b = readAny(placeBefore(d * t0 + (eye - eye_before)));
+     if (b.a > 0.0f) {
+       soft = any_soft ? mix(clamp(b.rgb, loAll, hiAll), soft, 0.125f) : b.rgb;
+@@ -337,6 +408,7 @@
+   // how much this picture knows about this very pixel
+   vec2 off = (vec2(near) - u) * ratio;
+   float known = max(exp(-2.0f * dot(off, off)) * min(1.0f, weight * 4.0f), 0.02f);
++  known = mix(known, 0.25f, softening);
+   float pictures = known;
+ 
+   if (history > 0.0f) {
+@@ -379,10 +451,10 @@
+   imageStore(i_marks, x, uvec4(mark));
+   imageStore(i_after, x, vec4(colour, pictures));
+ 
+-  if (history > 0.0f && other != 0u) {
++  if (!painted && history > 0.0f && other != 0u) {
+     vec4 more = beyondCorner(x, step, g, other);
+     colour = mix(colour, more.rgb, more.a * own);
+   }
+ 
+-  imageStore(i_target, x, vec4(colour, alpha));
+-}
++  imageStore(i_target, x, vec4(mix(colour, filtered, blend), alpha));
++}
+diff --git a/src/d3d9/shaders/d3d9_city_common.glsl b/src/d3d9/shaders/d3d9_city_common.glsl
+index aadd61f..00c6134 100644
+--- a/src/d3d9/shaders/d3d9_city_common.glsl
++++ b/src/d3d9/shaders/d3d9_city_common.glsl
+@@ -14,6 +14,48 @@
+ const uint ViewShowWork      = 16u;
+ const uint ViewWholeGlass    = 32u;
+ const uint ViewDirect        = 1u << 31u; // set by the renderer: one ray for each pixel of the target
++
++// The top byte belongs to the screen, never to a plane address.
++const uint Window = 1u << 31;
++const uint Painted = 1u << 30;
++const uint PlaneId = 0x00ffffffu;
++
++// Keep the filtered skyline through the distant vista meshes.
++float fadeScale(uint surface) { return (surface & Window) != 0u ? 8.0f : 1.0f; }
++
++// Alpha 0..1 still replaces the ordinary cube. Only known base passes
++// read negative alpha (paint) or the part above one (a weak cube).
++float windowAlpha(uint surface, float facing) {
++  float grazing = 1.0f - min(abs(facing), 1.0f);
++  float coverage = float((surface >> 24) & 63u) / 63.0f;
++  float gain = coverage * (0.30f + 0.48f * grazing * grazing);
++  return (surface & Painted) != 0u ? -gain : 1.0f + gain;
++}
++
++// Leave the near view alone. At grazing angles the footprint grows sooner.
++float softness(float distance_cm, float facing, bool window) {
++  float angle = abs(facing);
++  float glide = window ? clamp((0.55f-angle)*4.0f, 0.0f, 1.0f) : 0.0f;
++  float end = window ? 10200.0f + 3000.0f * angle - 4400.0f * glide : 12000.0f + 6000.0f * angle;
++  return smoothstep(6000.0f - 2400.0f*glide, end, distance_cm);
++}
++
++// Broad windows share rays beyond arm's reach. Keep the original
++// texture footprint and use the coverage at every display pixel.
++float raySpacing(float distance_cm, float facing, bool window, float soft) {
++  if (!window)
++    return soft;
++  return max(soft, 0.5f * smoothstep(0.5f, 0.7f, abs(facing)) * smoothstep(200.0f, 400.0f, distance_cm));
++}
++
++// Windows drop odd columns first, then odd rows. Other surfaces
++// keep the checkerboard. One sample in
++// every two by two stays. No rotation of the pattern between frames.
++float rayWeight(ivec2 p, float soft, bool window) {
++  if (((p.x | p.y) & 1) == 0)
++    return 1.0f;
++  return clamp((((window ? p.x : p.x ^ p.y) & 1) != 0 ? 1.0f : 2.0f) - 2.0f * soft, 0.0f, 1.0f);
++}
+ 
+ // One ray in 64 bits: colour 11 11 10 bits, nearly even steps for the eye; low half the
+ // number of the flat piece of glass, high half the way of the light from the eye to
+diff --git a/src/d3d9/shaders/d3d9_city_plane.frag b/src/d3d9/shaders/d3d9_city_plane.frag
+index eca44c3..c0d5138 100644
+--- a/src/d3d9/shaders/d3d9_city_plane.frag
++++ b/src/d3d9/shaders/d3d9_city_plane.frag
+@@ -3,8 +3,8 @@
+ #include "d3d9_city_vertex.glsl"
+ 
+ // The number of the flat piece of glass, 0 where the material lets nothing of its surroundings
+-// through (walls and frames painted on the same texture). Every smaller size of a mask holds
+-// the greatest value of what it stands for, so no pane gets lost far away.
++// through. Cube masks use maxima. The material itself keeps the frames clear.
++// Painted masks carry actual area, filtered between sizes.
+ 
+ layout(set = 0, binding = 0) uniform sampler s_samplers[];
+ layout(set = 1, binding = 0) uniform texture2DArray t_masks;
+@@ -15,7 +15,28 @@
+ layout(location = 0) out uint o_plane;
+ 
+ void main() {
+-  // linear, nearest size: four texels are read, a pixel is never wider than one and a half of them
+-  float open = texture(sampler2DArray(t_masks, s_samplers[sampler_mask]), vec3(i_uv, float(i_mask & 0xffffu))).x;
+-  o_plane = open > 0.0f || i_mask == 0xffffffffu || (flags & ViewWholeGlass) != 0u ? i_plane + 1u : 0u;
++  bool painted = (i_mask & Painted) != 0u;
++  vec3 uv = vec3(i_uv, float(i_mask & 0xffffu));
++  vec2 dx = dFdx(i_uv), dy = dFdy(i_uv);
++  bool boost = (i_mask & (1u << 29)) != 0u;
++  bool visible = !painted && ((i_mask & 0xffffu) == 0xffffu ||
++    textureGrad(sampler2DArray(t_masks, s_samplers[sampler_mask]), uv, dx, dy).x > 0.0f);
++  uint coverage = 0u;
++  if (painted || boost) {
++    uv.z += boost ? 1.0f : 0.0f;
++    if ((i_mask & (1u << 28)) != 0u) {
++      // Panorama tiles include 16 texels of their neighbours. Keep the
++      // footprint within that border even at the far end of the level.
++      vec2 tile = fract(i_uv) * 8.0f;
++      uv.z += dot(mod(floor(tile), 8.0f), vec2(1.0f, 8.0f));
++      uv.xy = (fract(tile) * 224.0f + 16.0f) / 256.0f;
++      dx = clamp(dx * 7.0f, vec2(-0.085f), vec2(0.085f));
++      dy = clamp(dy * 7.0f, vec2(-0.085f), vec2(0.085f));
++    }
++    float area = textureGrad(sampler2DArray(t_masks, s_samplers[sampler_coverage]), uv, dx, dy).x;
++    coverage = uint(round(63.0f * area));
++    visible = visible || coverage != 0u;
++  }
++  uint pane = (i_plane + 1u) | (i_mask & (Painted | Window)) | (coverage << 24);
++  o_plane = i_plane < PlaneId && (visible || (flags & ViewWholeGlass) != 0u) ? pane : 0u;
+ }
+diff --git a/src/d3d9/shaders/d3d9_city_rays.comp b/src/d3d9/shaders/d3d9_city_rays.comp
+index 28e7e2c..ac46c22 100644
+--- a/src/d3d9/shaders/d3d9_city_rays.comp
++++ b/src/d3d9/shaders/d3d9_city_rays.comp
+@@ -24,6 +24,7 @@
+   uint sampler_repeat, sampler_clamp;
+   vec2 shift; // of all rays, parts of the way from one to the next
+   uint node_count, triangle_count; // that the buffers hold
++  vec4 pane;
+ };
+ 
+ uint g_stack[48];
+@@ -266,7 +267,7 @@
+ }
+ 
+ // Colour along a ray. before: way to its start, for the width of the ray. way: to what is seen, -1 sky
+-vec3 look(vec3 o, vec3 d, float before, out float way) {
++vec3 look(vec3 o, vec3 d, float before, float width, bool window, out float way) {
+   float from = 0.01f;
+   for (uint i = 0u; i < 4u; i++) {
+     Hit hit;
+@@ -275,11 +276,19 @@
+     way = before + hit.t;
+     bool holes = (triangles.t[hit.triangle].flags & 1u) != 0u;
+     vec3 c;
+-    if (shade(hit, d, way * cone, holes && i < 3u, c))
+-      return fog(c, hit.t) + haze(o, d, hit.t);
++    if (shade(hit, d, way * width, holes && i < 3u, c))
++      return window ? c * vec3(0.40f, 0.56f, 0.75f) + 0.08f * haze(o, d, hit.t)
++                    : fog(c, hit.t) + haze(o, d, hit.t);
+     from = hit.t + 0.5f;
+   }
+   way = -1.0f;
++  if (window) {
++    // Keep the panorama's chromaticity. Clipping the three channels
++    // separately changes cloud colours when we pack the ray.
++    vec3 c = sky(d);
++    vec3 peak = c * tables.cubeScale;
++    return c / max(1.0f, max(peak.x, max(peak.y, peak.z)));
++  }
+   return sky(d) + haze(o, d, 65535.0f);
+ }
+ 
+@@ -303,12 +312,12 @@
+   float way;
+ 
+   if ((flags & ViewRawPrimary) != 0u) {
+-    vec3 c = look(eye, camera(place), 0.0f, way);
++    vec3 c = look(eye, camera(place), 0.0f, cone, false, way);
+     if ((flags & ViewShowWork) != 0u) {
+       imageStore(i_direct, ivec2(p), vec4(0.0f, 0.0f, 0.0f, max(way, 0.0f) * cone * 0.001f));
+       return;
+     }
+-    store(p, c * tables.cubeScale, way, plane);
++    store(p, c * tables.cubeScale, way, plane & PlaneId);
+     return;
+   }
+ 
+@@ -331,6 +340,9 @@
+     return;
+   }
+ 
++  uint surface = plane;
++  bool window = (plane & Window) != 0u;
++  plane &= PlaneId;
+   Plane g = planes.p[plane - 1u];
+   vec3 d = camera(place);
+   float facing = dot(g.n, d);
+@@ -338,12 +350,49 @@
+   float t0 = (g.d - dot(g.n, eye)) / facing;
+ 
+   // too far away for a calm picture, the glass keeps its still one
+-  if ((flags & ViewNoFade) == 0u && t0 * cone >= fade_end) {
+-    imageStore(i_rays, ivec2(p), uvec4(0u));
+-    return;
+-  }
+-
+-  vec3 c = look(eye + d * t0 + n * 0.5f, reflect(d, n), t0, way);
++  if ((flags & ViewNoFade) == 0u && t0 * cone >= fade_end * fadeScale(surface)) {
++    if ((flags & ViewDirect) == 0u)
++      imageStore(i_rays, ivec2(p), uvec4(0u));
++    return;
++  }
++
++  float soft = (flags & ViewDirect) == 0u ? softness(t0, facing, window) : 0.0f;
++  float spacing = raySpacing(t0, facing, window && (flags & ViewDirect) == 0u, soft);
++  if (spacing >= 0.5f && rayWeight(ivec2(p), spacing, window) == 0.0f) {
++    // Keep isolated panes. The even neighbour must really see this wall.
++    ivec2 anchor = ivec2((vec2(p & ~1u) + 0.5f + shift) * ratio);
++    if ((texelFetch(t_planes, clamp(anchor, ivec2(0), ivec2(size) - 1), 0).x & PlaneId) == plane) {
++      imageStore(i_rays, ivec2(p), uvec4(0u));
++      return;
++    }
++  }
++
++  // Once the far filter takes over, history no longer cancels the
++  // subpixel shift. Centre the surviving rays to steady the skyline.
++  if (window && soft > 0.72f) {
++    vec3 fixedRay = camera(place - shift * ratio * smoothstep(0.72f, 1.0f, soft));
++    float fixedFacing = dot(g.n, fixedRay);
++    if (fixedFacing * facing > 1e-6f) {
++      d = fixedRay;
++      t0 = (g.d - dot(g.n, eye)) / fixedFacing;
++    }
++  }
++  vec3 wall = eye + d * t0;
++  vec3 normal = n;
++  if (window) {
++    // Fixed coordinates even on a two-sided wall. Keep the real plane
++    // for the intersection, depth bias and reprojection.
++    vec3 side = vec3(g.n.y, -g.n.x, 0.0f);
++    vec2 uv = vec2(dot(wall, side), wall.z) * pane.w;
++    vec2 q = 2.0f * fract(uv) - 1.0f;
++    vec2 cell = floor(uv);
++    vec2 tilt = 2.0f * fract(cell * 0.38197f + cell.yx * 0.75488f) - 1.0f;
++    vec2 wave = 2.0f * fract(uv * 0.2f + uv.yx * 0.125f) - 1.0f;
++    vec2 slope = (pane.x * tilt + pane.y * q) * (1.0f - q.x*q.x) * (1.0f - q.y*q.y)
++               + pane.z * (2.5f * wave * (1.0f - wave*wave));
++    normal = normalize(g.n + side * slope.x + vec3(0.0f, 0.0f, slope.y));
++  }
++  vec3 c = look(wall + n * 0.5f, reflect(d, normal), t0, cone * (1.0f + 2.0f * soft), window && (surface & 0x3f000000u) != 0u, way);
+ 
+   if (g_lost) {
+     if ((flags & ViewDirect) == 0u)
+@@ -357,5 +406,8 @@
+     return;
+   }
+ 
+-  store(p, c * tables.cubeScale, way, plane);
+-}
++  if (window && (flags & ViewDirect) != 0u)
++    imageStore(i_direct, ivec2(p), vec4(c * tables.cubeScale, windowAlpha(surface, facing)));
++  else
++    store(p, c * tables.cubeScale, way, plane);
++}
+diff --git a/src/d3d9/shaders/d3d9_city_vertex.glsl b/src/d3d9/shaders/d3d9_city_vertex.glsl
+index 1aacad8..57f6015 100644
+--- a/src/d3d9/shaders/d3d9_city_vertex.glsl
++++ b/src/d3d9/shaders/d3d9_city_vertex.glsl
+@@ -4,5 +4,5 @@
+   mat4 view_projection;
+   Corners corners;
+   Points points;
+-  uint sampler_mask, flags;
++  uint sampler_mask, flags, sampler_coverage;
+ };

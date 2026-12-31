@@ -545,7 +545,7 @@ struct DebrisSetState {
 
     double stepAt;         // glide clock when the newest step arrived
     float stepLength;
-    int movingCount;
+    int movingCount, restingCount;
 
     // Pieces taken out of the simulation. `laidFull` is their full-size transform, `laidDrawn` the one to draw (smaller while they fade).
     std::vector<Laid> laid; std::vector<float> laidFull, laidDrawn; Box laidBox;
@@ -1064,7 +1064,7 @@ void __fastcall MeshSetUpdate(void* set, void* edx, float dt, uint32_t rotMethod
 
     const float shown = glide::Share(ub::Shared().glideClock - st->stepAt, st->stepLength);   // how far the last glide got
     if (dt > 0.0f) { st->stepAt = ub::Shared().glideClock; st->stepLength = dt; }
-    int moving = 0;
+    int moving = 0, resting = 0;
 
     for (int i = 0; i < count; ++i) {
         MeshSlotState& slot = st->slots[i];
@@ -1072,6 +1072,7 @@ void __fastcall MeshSetUpdate(void* set, void* edx, float dt, uint32_t rotMethod
         float* cached = st->flatTransforms + (size_t)i * 12u;
         const bool known = slot.hasCached != 0;
         if (dt == 0.0f && known) {                                           // a piece was added or removed: the others keep gliding
+            resting += slot.resting;
             if (slot.moving) { glide::Move<12>(slot.from, cached, shown, dst); ++moving; }
             else std::memcpy(dst, cached, 12 * sizeof(float));
             continue;
@@ -1084,6 +1085,7 @@ void __fastcall MeshSetUpdate(void* set, void* edx, float dt, uint32_t rotMethod
         auto Show = [&] {
             slot.moving = g_smooth && known && std::memcmp(slot.from, cached, 12 * sizeof(float)) != 0;
             moving += slot.moving;
+            resting += slot.resting;
             std::memcpy(dst, slot.moving ? slot.from : cached, 12 * sizeof(float));
         };
 
@@ -1289,6 +1291,7 @@ void __fastcall MeshSetUpdate(void* set, void* edx, float dt, uint32_t rotMethod
     }
 
     st->movingCount = moving;
+    st->restingCount = resting;
     st->cacheValid = true;
     st->cachedCount = count;
     st->dirty = false;
@@ -1297,6 +1300,23 @@ void __fastcall MeshSetUpdate(void* set, void* edx, float dt, uint32_t rotMethod
 // ---- Hook 2b: FPhysXParticleSetSprite::Update (0x10D6410): glitter, sparks and dust glide the same way
 using SpriteUpdateFn = void(__fastcall*)(void*, void*, float);
 SpriteUpdateFn oSpriteUpdate;
+// The manager's dt ages every sprite, even between results from the fog
+// compartment. Start a new glide only when a position has actually changed.
+// Measure the interval so this also works on the original compartment.
+float SpriteStep(const DebrisSetState& st, void* em, int count, float dt, double now) {
+    void* td = ub::At<void*>(em, 0x138);
+    void* ps = td ? ub::At<void*>(td, 0x54) : nullptr;
+    if (!ps || ub::At<uint8_t>(ps, 0x6C) == 1 || (ub::At<unsigned>(ps, 0x54) & 0xE) != 6 ||
+        ub::At<float>(ps, 0x4C) != 0 || ub::At<float>(ps, 0x68) >= 0) return dt;
+    auto indices = ub::At<uint16_t*>(em, 0x34);
+    auto data = ub::At<char*>(em, 0x30);
+    const size_t stride = ub::At<int>(em, 0xC0);
+    for (int i = 0; i < count; ++i) {
+        if (st.slots[i].hasCached && std::memcmp(st.flatTransforms + i * 12, data + indices[i] * stride + 0x10, 12))
+            return std::max(dt, std::min(kRefDt, float(now - st.stepAt)));
+    }
+    return 0;
+}
 void __fastcall SpriteSetUpdate(void* set, void* edx, float dt) {
     oSpriteUpdate(set, edx, dt); g_stepped = std::max(g_stepped, dt);
     DebrisSetState* st = g_smooth ? GetOrCreateSetState(set) : nullptr;
@@ -1307,6 +1327,7 @@ void __fastcall SpriteSetUpdate(void* set, void* edx, float dt) {
     uint8_t* data = ub::At<uint8_t*>(em, 0x30);
     int stride = ub::At<int>(em, 0xC0);
     if (!indices || !data) return;
+    dt = SpriteStep(*st, em, count, dt, ub::Shared().glideClock);
     const float shown = glide::Share(ub::Shared().glideClock - st->stepAt, st->stepLength);
     if (dt > 0.0f) { st->stepAt = ub::Shared().glideClock; st->stepLength = dt; }
     for (int i = 0; i < count; ++i) {
@@ -2091,6 +2112,20 @@ using ReloadFn = void(__fastcall*)(void*, void*);
 ReloadFn oReload;
 void __fastcall HookReload(void* ecx, void* edx) { g_clear = 1; oReload(ecx, edx); }
 
+// Slow frames only. Count sprites separately, including simulated fog.
+// The counter service includes pieces already taken out to lie on the floor.
+void FlyingPieces(int& flying, int& sprites) {
+    flying = g_fracCount;
+    sprites = 0;
+    for (int i = 0; i < g_setTop; ++i) {
+        auto& st = g_sets[i];
+        if (!st.set) continue;
+        const int n = ub::At<int>(st.set, 0x10);
+        if (!st.isMesh) sprites += n;
+        if (st.isDebris) flying += n - (st.isMesh ? std::clamp(st.restingCount, 0, n) : 0);
+    }
+}
+
 bool Early() {
     g_lifetimeFactor = std::max(0.1f, ub::CfgFloat("Physics", "DebrisLifetime", 4.0f));
     g_fadeSeconds = std::max(0.0f, ub::CfgFloat("Physics", "DebrisFade", 3.0f));
@@ -2132,7 +2167,10 @@ bool Early() {
     }
     ub::Log("debris: lifetime=%.2fx fade=%.2fs max=%d (%s)",
             g_lifetimeFactor, g_fadeSeconds, g_debrisMax, ok ? "ok" : "partial");
-    if (ok) ub::Offer("DebrisPieces", (void*)ub::DebrisPieces);
+    if (ok) {
+        ub::Offer("DebrisPieces", (void*)ub::DebrisPieces);
+        ub::Offer("FlyingPieces", (void*)FlyingPieces);
+    }
     return ok;
 }
 

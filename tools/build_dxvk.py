@@ -30,8 +30,8 @@ def main():
     if len(modules) != 6 or any(line[0] != ' ' for line in modules):
         parser.error('initialize all submodules recursively at their pinned revisions')
     series = sorted(PATCHES.glob('*.patch'))
-    if [p.name[:5] for p in series] != [f'{n:04}-' for n in range(1, 13)]:
-        parser.error('expected patches 0001 through 0012')
+    if [p.name[:5] for p in series] != [f'{n:04}-' for n in range(1, 15)]:
+        parser.error('expected patches 0001 through 0014')
     for patch in series:
         print('Applying', patch.name, flush=True)
         git('apply', '--index', '--whitespace=nowarn', patch)
@@ -39,6 +39,9 @@ def main():
     shutil.copytree(PATCHES.parent / 'fsr3', fsr)
     subprocess.run([sys.executable, Path(__file__).with_name('fsr3_shaders.py'),
                     fsr / 'fsr3_shaders.h'], check=True)
+    # The bridge to upscale64.exe shares one protocol header with the helper.
+    shutil.copyfile(Path(__file__).with_name('upscale') / 'protocol.h', src / 'src/d3d9/upscale_protocol.h')
+    shutil.copyfile(Path(__file__).with_name('upscale') / 'upscale_api.h', src / 'src/d3d9/d3d9_upscale_api.h')
     build(src)
 
 

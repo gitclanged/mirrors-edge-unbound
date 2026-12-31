@@ -363,7 +363,44 @@ static void Restart() {
     g_cleared -= 1; EnforceDebrisCap(); Check("effects physics off: over after half a second", 0, g_clear, 0, 0);
     FreeSetState(a); FreeSetState(b);
 }
+static void FogGlide() {
+    alignas(4) char set[0x48]{}, em[0x140]{}, td[0x58]{}, ps[0x94]{}, data[2][0x40]{};
+    uint16_t indices[] = {1, 0};
+    ub::At<uintptr_t>(set, 0) = kVtblSetSprite;
+    ub::At<int>(set, 0x10) = 2;
+    ub::At<void*>(set, 0x44) = em;
+    ub::At<void*>(em, 0x138) = td;
+    ub::At<void*>(td, 0x54) = ps;
+    ub::At<unsigned>(ps, 0x54) = 0x47;
+    ub::At<float>(ps, 0x68) = -10;
+    ub::At<uint8_t>(ps, 0x6C) = 2;
+    ub::At<void*>(em, 0x30) = data;
+    ub::At<uint16_t*>(em, 0x34) = indices;
+    ub::At<int>(em, 0xC0) = sizeof data[0];
+    oSpriteUpdate = [](void*, void*, float) {};
+    float& pos = ub::At<float>(data, 0x10);
+    for (int hz : {144, 500, 1000, 2000}) {
+        // The second sprite moves once. Positive manager dt keeps coming
+        // while the solver still reports the very same destination.
+        auto update = [&](double t, float x) {
+            ub::Shared().glideClock = t;
+            pos = x;
+            SpriteSetUpdate(set, nullptr, 1.f / hz);
+        };
+        update(0, 0);
+        update(1, 10);
+        for (int i = 1; i < hz / 62; ++i) {
+            update(1 + double(i) / hz, 10);
+            Check("fog still between results", hz, pos, 10 * glide::Share(double(i) / hz, kRefDt), .0001);
+        }
+        update(2, 10);
+        Check("fog reaches the resting point", hz, pos, 10, .0001);
+        FreeSetState(*FindSetState(set));
+    }
+    ub::Shared().glideClock = g_stepped = 0;
+}
 int main() {
+    FogGlide();
     // A failed growth leaves an uncached tail. Swapping it into a cached slot
     // must discard the old occupant, including its drawn pose and sleep state.
     for (int i : {0, 1}) {
@@ -721,6 +758,11 @@ int main() {
         debris_module.on = true;
         g_fracCount = 2;
         Check("solid + flat + lying + rigid", 0, ub::DebrisPieces(), 16, 0);
+        solid->restingCount = 5;
+        int flying, sprites;
+        FlyingPieces(flying, sprites);
+        Check("flying excludes resting, laid and environmental effects", 0, flying, 7, 0);
+        Check("sprites include non-debris", 0, sprites, 102, 0);
         FreeSetState(*solid);
         Check("expired set gone", 0, ub::DebrisPieces(), 5, 0);
         FreeSetState(g_sets[1]); FreeSetState(g_sets[2]);

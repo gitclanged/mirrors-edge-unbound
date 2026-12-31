@@ -9,6 +9,7 @@ namespace ub {
 void* FindObject(const char*,const char*) { return nullptr; }
 int FieldOffset(void*,const char*) { return -1; }
 bool HookScript(const char*, ScriptHandler) { return true; }
+bool Offer(const char*, void*) { return true; }
 void ScriptCall::original() {
     assert(!done);
     done = true;
@@ -57,4 +58,30 @@ int main() {
     ub::MouseWorldMode(false);
     assert(run(true,false)==.75f);
     assert(run(true,false)==1.5f);
+
+    // Touchpad and gyro in the fixed world: the game's smoothing stays out of their steps, no fraction is lost, the counts of
+    // the skipped smoothing are cleared, and the next step without them is the original's again.
+    ub::MouseWorldMode(true);
+    assert(!ExactLook());                                       // without the hook nobody would end the exception
+    hooked = true;
+    int turned = 0;
+    for (int i=0;i<8;++i) {
+        assert(ExactLook() && ExactLook() && !ub::OriginalMouseSmoothing(true));
+        ub::PreviewTurn(.75f,-.75f,1,x,y);
+        ub::ScriptCall c{input,frame,nullptr,false};
+        c.field<unsigned>(0xE4) = smoothMask;
+        c.field<uint8_t>(0x155) = 8;
+        c.field<uint8_t>(0x156) = 3;
+        AfterInput(c);
+        assert(!observed && c.field<unsigned>(0xE4) == (smoothMask | 1));
+        assert(!c.field<uint8_t>(0x155) && !c.field<uint8_t>(0x156));
+        assert(int(c.field<float>(oTurn)) == x && int(c.field<float>(oLook)) == y);   // shown between steps = turned at the step
+        turned += x;
+    }
+    assert(turned == 6);
+    assert(ub::OriginalMouseSmoothing(true));
+    assert(run(true,true)==.75f);
+    assert(ExactLook());
+    ub::MouseWorldMode(false);
+    assert(!exact);
 }

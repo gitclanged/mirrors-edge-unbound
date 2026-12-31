@@ -1,4 +1,9 @@
 // Standalone tests of the same time gate and transition hooks as the DLL.
+#include "../src/core/script.h"
+namespace ub {
+char* testEngine;
+template<> char*& Global<char*>(uintptr_t) { return testEngine; }
+}
 #include "../src/rate/stock_windows.cpp"
 #include <algorithm>
 #include <cassert>
@@ -105,6 +110,66 @@ static void ClipTimes() {
     window = {};
     Post(.002f);
     assert(!pressedOn);
+}
+static void SwitchExit() {
+    alignas(8) char engine[0x300]{}, local[0x50]{}, pc[0x200]{}, world[0xD00]{}, node[0x130]{}, clip[0x60]{};
+    void* people[] = {local};
+    ub::testEngine = engine;
+    At<int>(engine, 0x2C0) = 1;
+    At<void**>(engine, 0x2BC) = people;
+    At<void*>(local, 0x40) = pc;
+    At<void*>(pc, 0x1C0) = player;
+    At<void*>(player, 0x9C) = world;
+    At<void*>(node, 0x118) = clip;
+    At<float>(node, 0xC4) = At<float>(clip, 0x58) = 1;
+    At<float>(clip, 0x50) = .8f;
+    installed = true;
+    ub::simulate = [](ub::ScriptCall& c) { c.field<uint8_t>(0x68) = c.field<uint8_t>(0x4FE) = Walk; };
+    for (int hz : {62,144,500,1000}) {
+        float dt = 1.f/hz;
+        for (bool reach : {false, true}) {
+            window = {};
+            Pre(dt);
+            reaching = reach ? player : nullptr;
+            At<float>(world, 0xC40) = dt;
+            At<uint8_t>(player, 0x4FE) = Disarm;
+            At<uint8_t>(player, 0x68) = Flying;
+            uint8_t args[12]{};
+            At<void*>(args, 0) = node;
+            // Measured excess of the 800 ms missed disarm animation.
+            At<float>(args, 8) = hz == 144 ? .0055546f : dt - .0000032f;
+            ub::Frame frame{};
+            frame.locals = args;
+            ub::ScriptCall c{player, frame, nullptr, false};
+            Remember(player, PressJump);
+            AnimEnd(c);
+            assert(c.done);
+            // Finish consumes the rejected press before looking up the
+            // move manager. The next Walking poll always belongs to UE.
+            int count = 1 + int(!pressedOn);
+            Post(dt);
+            window.fell = true;
+            for (int i = 0; i < 25; ++i) {
+                Pre(dt);
+                Post(dt);
+                Pre(dt);
+                bool jump = window.Allows(player, PressJump, Fall, Fall);
+                bool crouch = window.Allows(player, PressCrouch, Fall, Fall);
+                if (!reach) assert(jump == crouch);
+                if (reach && hz == 144 && !i) assert(crouch && !jump);
+                count += jump;
+            }
+            if (reach) {
+                assert(count == hz/62);
+                std::printf("switch %d Hz, %d polls, %.5f ms\n", hz, count, count*1000./hz);
+            }
+        }
+    }
+    ub::testEngine = nullptr;
+    reaching = nullptr;
+    installed = false;
+    At<void*>(player, 0x9C) = nullptr;
+    ub::simulate = nullptr;
 }
 static void ReactionTime() {
     for (float scale : {1.f,.8f,.5f,.4f,.2f,.1f}) {
@@ -359,6 +424,7 @@ static void RollInTheLandingTick() {                          // brushed, then p
     tick(true); for (int i = 0; i < 9; ++i) tick(true); tick(false); assert(r.Fresh(t));      // and it stays a whole press
 }
 int main() {
+    SwitchExit();
     RollPresses();
     RollInTheLandingTick();
     RepeatedUse();

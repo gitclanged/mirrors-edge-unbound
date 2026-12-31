@@ -662,6 +662,7 @@ void Prime() {
 }
 int (__thiscall* start)(void*, void*);
 int __fastcall Start(void* self, void*, void* wave) {
+    ub::slow::Scope step(ub::Shared().watch.game, "sound start");
     if (!soft) return start(self, wave);
     const unsigned reused = self ? At<unsigned>(self, 0x2C) : 0;
     if (quietSource && reused == quietSource) Unmute(); // before any other sound starts on it

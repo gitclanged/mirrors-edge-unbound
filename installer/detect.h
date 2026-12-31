@@ -12,6 +12,13 @@ struct DetectedGame {
     std::wstring source;  // "Steam", "GOG", "EA", "Common"
 };
 
+// Setup checks only its own recorded files, including on older installs.
+inline constexpr const char* Fsr4Files[] = {
+    "unbound/amd_fidelityfx_loader_vk.dll",
+    "unbound/amd_fidelityfx_upscaler_vk.dll",
+    "unbound/upscale64.exe",
+};
+
 struct GameInspection {
     unsigned     parts = ub::parts::Players;
     std::wstring gameRoot;
@@ -28,6 +35,7 @@ struct GameInspection {
     bool         interruptedInstall = false;
     std::wstring installedVersion;
 
+    std::vector<std::wstring> repairFiles;
     std::vector<std::wstring> modNotes;
     bool         physxLocalPresent = false;
 

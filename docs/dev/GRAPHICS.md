@@ -35,6 +35,46 @@ the railing. The bright transition at the office door also occurred in native D3
 three settings. In three instrumented HDR flights at 2560×1440 (seconds 8–59), average FPS was
 782 / 769 / 751 and the 1% low was 510 / 469 / 457 for settings 0 / 1 / 2.
 
+### Distant walls and thin lines
+
+Two different problems can look alike in motion. The following numbers describe the projection.
+They do not establish which draw flickered in a particular scene.
+
+* `CalcSceneView` at `0xB404C9` calls `0x583880` with near distance `n` from `0x1F723DC` (initially 10).
+  The coefficients at `0x1B06308` and `0x1B0630C` give device depth `0.999 × (1 − n/z)`
+  for forward view distance `z`. There is no finite far plane to pull in. Zoom can change the near
+  distance. `fov::Nearest` also moves it closer on wider views to keep shoulders and walls visible.
+* One D24 step spans about `z² / (0.999 × n × (2²⁴ − 1))` game units. With `n = 10` this is
+  0.60 at 10,000, 2.39 at 20,000 and 9.55 at 40,000. As a numerical example, round the depth
+  of two parallel faces one unit apart to D24 at `z = 20000 + i/10` for `i = 0…1000`.
+  Their codes tie at 586 of the 1,001 positions. The draw order and depth test decide who wins a tie.
+* At 90° horizontal and 2,560 pixels wide, one pixel spans 15.6 units at 20,000.
+  A thin stripe of geometry can vanish between samples even if there is only one surface.
+  Anisotropy and mipmaps filter texture samples. They cannot recover missing geometry coverage.
+* `0xC04DC0` passes the texture's requested mip count to the renderer. For the normal linear
+  texture filter, `0x18B519E` selects anisotropic minification when `MaxAnisotropy > 1`
+  and `0x18B51B1` selects linear mip filtering when `Trilinear` is on. Highest requests
+  16× and trilinear filtering. Neither setting can supply a missing mip chain.
+* `temporal_reactive.hlsl` compares current colour with the reprojected previous sample.
+  A thin static line sampled differently on successive frames can also trigger this mask.
+  If flicker appears only under FSR, compare the raw scene, mask and resolved colour.
+
+Reversing fixed-point D24 keeps the same spacing. Forward D32F has spacing `2⁻²⁴` between
+0.5 and 1, almost identical at distance. Moving the near plane out clips nearby geometry.
+Reversed float would need a different projection, clears, comparisons and bias, with stencil intact.
+The FSR input in `temporal_vectors.hlsl` and corner shading in `ao_downsample.hlsl` use forward
+hardware depth. Planar captures have oblique clipping. Floor reflections, fog and depth of field
+depend on linear view depth in scene alpha. A format swap alone cannot cover those paths.
+
+For a repeatable pan, compare **Scenery distance → Original** with the longer distance first.
+Keep the same lighting and **Texture bias → Original**. Compare single sampling, 4× MSAA,
+200% supersampling and native FSR separately. FSR replaces MSAA and supersampling.
+Track the same world point across consecutive frames. Inspect pixel history in the prepass
+and base pass for competing surfaces with equal depth. For one stable draw, inspect coverage,
+bound mip levels and sampler states, then the baked lightmap and the result before and after
+post effects. The dynamic shadow atlas does not control baked wall detail. With defaults,
+corner shading stops at 6,000 units and contact shadows stop at 4,500.
+
 ## Office windows
 
 As Faith enters Pope's office in Flight, the original game can wash out a building through one pane
@@ -221,6 +261,28 @@ Static world shadows are baked into Beast directional lightmaps; dynamic shadow 
 #### `OnlyStreamInTextures` (`0x01FFA874`) & `EnableLightMapStreaming` (`0x01F978C8`)
 - `OnlyStreamInTextures = 1`: In `FStreamingManagerTexture::UpdateResourceStreaming` (`0x00B2E670:10871`), any streamable `UTexture2D` or `ULightMapTexture2D` rendered within the last **300 seconds** is forced to `MaxAllowedMips` (full resolution), preventing mip-drop pop-in while still allowing unloaded streaming zones to be garbage-collected and idle textures > 300 s old to drop mips.
 - `EnableLightMapStreaming = 0` (`DAT_01F978C8`): Read once in `appInit` (`0x00406970`). At runtime it is checked in `StaticMeshComponent::GetStreamingTextureInfo` (`0x00BEA010`), `ModelComponent::GetStreamingTextureInfo` (`0x00ED8320`), and `ULevel::BuildStreamingData` (`0x00E8F240`). Setting it to `0` skips distance-based lightmap mip-dropping so cooked `ULightMapTexture2D`s stay at full resolution (via `OnlyStreamInTextures` for 300 s, or the `0x00B2DD50` 45 s last-render fallback if `OnlyStreamInTextures=0`).
+
+#### Texture pool on PC
+
+The PC configuration lists `[TextureStreaming] PoolSize=250`. Both presets choose Highest
+texture quality and leave this key alone. There is no corresponding 250 MiB residency limit
+in the PC streamer. The 1.0.1.0 executable has no ASCII or UTF-16 `PoolSize` key.
+
+* The streaming manager constructor at `0xB2E340` reads the four free-space thresholds
+  (hysteresis, drop mips, stop increasing, stop streaming) in MiB. At `0xB2E670` the manager
+  first asks the renderer for memory statistics. Every pressure check depends on success.
+  The prestream path at `0xB2EBB0` has the same guard.
+* For native D3D9 and DXVK, slot `+0x40` of the game's D3D9 vtable at `0x1DBEC20` points
+  to `0x18B74F0`. It always returns false without writing either count. Crossing 250 MiB
+  therefore triggers no special eviction or stop. Real memory pressure can still cause a
+  driver eviction or an allocation failure.
+* The 3 MiB comparison at `0xB2EA8F` limits new requests per update. `src/core/smooth.cpp`
+  scales that work with elapsed time. It does not cap total resident bytes.
+
+The estimates below are not upper bounds. Managed textures, temporary copies during mip
+changes and unrelated allocations share a fragmented address space. Free video memory
+cannot guarantee a free range in a 32-bit process. No pool or extra texture allocation
+is introduced here.
 
 #### 32-Bit Virtual Address Space Calculation (Target: < 3.0 GB)
 - `MirrorsEdge.exe` PE characteristics = `0x0122` (**`IMAGE_FILE_LARGE_ADDRESS_AWARE = True`** -> **4.0 GB** user VA on 64-bit Windows).

@@ -5,11 +5,30 @@ ModuleReg::ModuleReg(Module*) {}
 bool PatchBytes(uintptr_t, const void*, const void*, size_t, const char*) { return true; }
 void Log(const char*, ...) {}
 bool CfgBool(const char*, const char*, bool def) { return def; }
-double Now() { return 0; }
+double testClock;
+double Now() { return testClock; }
 }
 int fails; void Check(const char* what, bool ok) { if (!ok) { ++fails; printf("FAIL %s\n", what); } }
-int waited;
-int __fastcall Late(void*, void*, void*, uint32_t*, int wait) { waited += wait; return 0; }
+int waited, polls;
+bool ready;
+int __fastcall Late(void*, void*, void*, uint32_t* pixels, int wait) {
+    ++polls;
+    waited += wait;
+    if (ready) *pixels = 17;
+    return ready;
+}
+void __fastcall EventWait(void*,void*) {
+    Check("recorder sees original wait", !strcmp(ub::Shared().watch.render.load(),"D3D9 frame event"));
+    ub::testClock += .125;
+}
+void Event() {
+    eventOriginal = EventWait;
+    auto& watch = ub::Shared().watch;
+    watch.pictures.id = GetCurrentThreadId();
+    auto prior = watch.render.load();
+    FrameEvent(nullptr,nullptr);
+    Check("event time and caller restored", watch.eventUs==125000 && watch.render.load()==prior);
+}
 void MenuVisibility() {
     uintptr_t table[0x94 / 4 + 1]{};
     table[0x94 / 4] = (uintptr_t) &Late;
@@ -24,10 +43,13 @@ void MenuVisibility() {
     ++ub::Shared().presents;
     Check("ordinary history restored", query() && result.pixels == 0);
     ++ub::Shared().presents;
-    Check("outside the skyline the next late query waits", !query() && waited == 1);
+    Check("outside the skyline the next late query waits", !query() && waited == 1 && g_waited.n == 1);
+    ready = true;
+    Check("a real answer needs one poll", query() && result.pixels == 17 && waited == 1);
 }
 int main() {
     MenuVisibility();
+    Event();
     Reuse r; Check("first late frame", r.Allowed(1.0f, 0)); r.Used(); Check("same frame, next object", r.Allowed(1.0f, 0)); Check("not twice in a row", !r.Allowed(1.1f, 0)); Check("still not", !r.Allowed(1.1f, 0));
     Check("again after a real one", r.Allowed(1.2f, 0)); Check("nothing was reused before", r.Allowed(1.3f, 0)); r.Used(); Check("after that", !r.Allowed(1.4f, 0)); Check("later", r.Allowed(2.0f, 0));
     Reuse p; Check("pause: first picture", p.Allowed(7.0f, 1)); p.Used(); Check("pause: the time stands still, the next picture is a new frame", !p.Allowed(7.0f, 2)); Check("pause: and the one after", p.Allowed(7.0f, 3));

@@ -1,4 +1,5 @@
 #define UB_MENU_TEST
+#undef NDEBUG
 #include "../src/ui/menu.cpp"
 #include <cassert>
 #include <string_view>
@@ -20,9 +21,10 @@ static void Subsets() {
         assert(Changes{}.Allows(Ultra) == graphics);
         for (auto& listener : listeners) listener = [](const char*) {};
         for (bool file : {false,true}) {
-            for (bool spk : {false,true}) {
+            for (bool spk : {false,true}) for (bool extra : {false,true}) {
                 menu_test::vulkan = file;
                 hasSpeaker = spk ? +[] { return true; } : nullptr;
+                hasExtras = extra ? +[] { return true; } : nullptr;
                 Tabs tabs;
                 tabs.Build(graphics, Present);
                 assert(bool(tabs.num) == bool(mask));
@@ -35,12 +37,14 @@ static void Subsets() {
                     if (!strcmp(row.key, "Backend")) expected &= file;
                     if (!strcmp(row.key, "AntiLag")) expected &= (mask & ub::parts::Rate) != 0;
                     if (!strcmp(row.key, "ControllerSpeaker") || !strcmp(row.key, "ControllerVolume")) expected &= spk;
+                    if (row.choices == padButtons) expected &= extra;
                     assert(Present(i) == expected);
                     assert(tabs.available[i] == expected);
                 }
             }
         }
         hasSpeaker = nullptr;
+        hasExtras = nullptr;
         FILE* f = fopen(path, "wb");
         assert(f);
         fputs("[Menu]\r\n; retain this comment\r\nPreset=ultra\r\nPresetVersion=0\r\nKeep=  7\r\n[Rate]\r\nLimit=0\r\n", f);
@@ -73,9 +77,9 @@ void Layouts() {
     all.Build(true, [](int){ return true; });
     assert(all.largest >= 0);
     const int maximum = all.list[all.largest].num;
-    static_assert(Input + 1 == Controller && Controller + 1 == Interface && Practice + 1 == Speedrun && tabCount == 13 && count == 113);
-    assert(all.list[Practice].num == 5 && all.list[Input].num == 8 && all.list[Controller].num == 9 && all.list[Interface].num == 14);
-    assert(maximum <= 14); // Group and at most 13 rows
+    static_assert(Input + 1 == Controller && Controller + 1 == Interface && Practice + 1 == Speedrun && tabCount == 13 && count == 119);
+    assert(all.list[Practice].num == 5 && all.list[Input].num == 8 && all.list[Controller].num == 15 && all.list[Interface].num == 14);
+    assert(maximum <= 15); // Group and at most 14 rows
     struct View { int w, h; };
     for (auto v : {View{1280,720},{1920,1080},{2560,1440},{3840,2160},{1024,768},{3440,1440}}) {
         float scale = std::min(v.w / 1280.f, v.h / 720.f);
@@ -232,6 +236,12 @@ void FeatureRows() {
         {"ExactClock", Speedrun, Live, "1", "0", 2},
         {"ControllerFeel", Controller, Live, "2", "1", 3},
         {"Touchpad", Controller, Live, "1", "0", 2},
+        {"TouchLook", Controller, Live, "100", "0", 7},
+        {"GyroLook", Controller, Live, "0", "1.5", 7},
+        {"ButtonL4", Controller, Live, "x", "lt", 17},
+        {"ButtonR4", Controller, Live, "y", "rt", 17},
+        {"ButtonL5", Controller, Live, "b", "back", 17},
+        {"ButtonR5", Controller, Live, "a", "0", 17},
         {"ControllerSpeaker", Controller, Live, "1", "2", 3},
         {"ControllerVolume", Controller, Live, "100", "150", 7},
         {"StickDeadZone", Controller, Live, "-1", "10", 10},
@@ -266,9 +276,41 @@ void FeatureRows() {
     }
     static_assert(Index("Supersampling") == Index("SceneScale") + 1);
     static_assert(Index("Touchpad") == Index("ControllerFeel") + 1);
-    static_assert(Index("ControllerSpeaker") == Index("Touchpad") + 1);
+    static_assert(Index("TouchLook") == Index("Touchpad") + 1 && Index("GyroLook") == Index("TouchLook") + 1);
+    static_assert(Index("ButtonL4") == Index("GyroLook") + 1 && Index("ButtonR4") == Index("ButtonL4") + 1);
+    static_assert(Index("ButtonL5") == Index("ButtonR4") + 1 && Index("ButtonR5") == Index("ButtonL5") + 1);
+    static_assert(Index("ControllerSpeaker") == Index("ButtonR5") + 1 && Index("ButtonShare") == -1);
     static_assert(Index("ControllerVolume") == Index("ControllerSpeaker") + 1);
     static_assert(Index("StickDeadZone") == Index("ControllerVolume") + 1);
+    {
+        const auto& swipe = settings[Index("TouchLook")];
+        const auto& gyro = settings[Index("GyroLook")];
+        assert(!wcscmp(swipe.title,L"Touchpad look") && !wcscmp(gyro.title,L"Gyro look"));
+        const char* touchValues[] = {"0","50","75","100","125","150","200"};
+        const char* gyroValues[] = {"0","1","1.5","2","3","4","5"};
+        for (int i = 0; i < 7; ++i) {
+            assert(!strcmp(swipe.choices[i].value,touchValues[i]));
+            assert(!strcmp(gyro.choices[i].value,gyroValues[i]));
+        }
+        for (auto s : {&swipe,&gyro}) {
+            const char* custom = s == &swipe ? "137.5" : "2.25";
+            Edit edit{};
+            edit.Begin(*s,custom,0);
+            edit.Step(1);
+            edit.Cancel();
+            assert(!edit.Dirty() && !strcmp(edit.Current(*s).value,custom));
+        }
+        for (int i = Index("ButtonL4"); i <= Index("ButtonR5"); ++i) {
+            auto prior = listeners[i];
+            listeners[i] = [](const char*) {};
+            hasExtras = [] { return false; };
+            assert(settings[i].choices == padButtons && !Present(i));
+            hasExtras = [] { return true; };
+            assert(Present(i));
+            hasExtras = nullptr;
+            listeners[i] = prior;
+        }
+    }
     {
         const int spk = Index("ControllerSpeaker"), vol = Index("ControllerVolume");
         auto prior = listeners[spk], priorVolume = listeners[vol];
@@ -289,9 +331,9 @@ void FeatureRows() {
         assert(!strcmp(mode.choices[1].value, "1") && !wcscmp(mode.choices[1].caption, L"Both"));
         assert(!strcmp(mode.choices[2].value, "2") && !wcscmp(mode.choices[2].caption, L"Controller only"));
         const auto& volume = settings[vol];
-        const char* percents[] = {"25", "50", "75", "100", "125", "150", "200"};
+        const char* volumes[] = {"25", "50", "75", "100", "125", "150", "200"};
         assert(volume.count == 7 && !wcscmp(volume.title, L"Radio volume") && !strcmp(volume.fallback, "100"));
-        for (int i = 0; i < 7; ++i) assert(!strcmp(volume.choices[i].value, percents[i]));
+        for (int i = 0; i < 7; ++i) assert(!strcmp(volume.choices[i].value, volumes[i]));
         // The volume row stops while the mode shows Off, also when Off comes from the file, and moves again after.
         Changes c{};
         c.used[spk] = c.used[vol] = true;
@@ -338,7 +380,7 @@ void FeatureRows() {
 void ReviewCases() {
     constexpr int edge = Index("EdgeSmoothing");
     const auto& method = settings[edge];
-    assert(method.mode==Restart && method.count==3 && method.choices==smoothingMethods);
+    assert(method.mode==Restart && method.count==6 && method.choices==smoothingMethods);
     Edit choice{};
     for (bool available : {false,true}) {
         choice.Begin(method,"3",0,false,false,true,available);
@@ -353,6 +395,25 @@ void ReviewCases() {
         assert(!strcmp(choice.initial,reserved) && !choice.Dirty());
         assert(!strcmp(choice.Current(method).value,"1"));
     }
+    for (unsigned bits = 0; bits < 8; ++bits) {
+        choice.Begin(method,"6",0,false,false,true,true);
+        choice.Offer(method,bits<<4);
+        int n = 3;
+        for (int k=3; k<6; ++k) {
+            bool offered = bits & (1u << (k-3));
+            assert(choice.Find(method,smoothingMethods[k].value)==(offered ? n++ : choice.options));
+        }
+        assert(choice.options==n && choice.Size()==n && !choice.Dirty());
+        assert(!strcmp(choice.Current(method).value,(bits & 4) ? "6" : "1"));
+        choice.Begin(method,"6",0,false,false,true,false,bits<<4);
+        assert(choice.options==2 && !strcmp(choice.Current(method).value,"1"));
+    }
+    choice.Begin(method,"4",0,false,false,true,true);
+    choice.Step(1);
+    choice.Offer(method,1u<<4);
+    assert(choice.Dirty() && !strcmp(choice.Current(method).value,"3"));
+    choice.Cancel();
+    assert(!strcmp(choice.Current(method).value,"4"));
     assert(!strcmp(Value("EdgeSmoothing",Frames),"0"));
     assert(!strcmp(Value("AntiAliasing",Frames),"0"));
     assert(!strcmp(Value("EdgeSmoothing",Ultra),"1"));
@@ -420,7 +481,33 @@ void ReviewCases() {
     assert(DeleteFileA(path));
 }
 
+static void CustomMaps() {
+    for (auto path : {L"Edge_p.me1",L"TT_EscapeA01_p.me1",L"Subway_FanP-Lobby.me1",L"TdMainMenu.me1",
+                      L"Entry.me1",L"../A.upk",L"X.me1.bak",L".me1",L"-flag.me1",L"two words.me1",
+                      L"X?game=foo.me1",L"X|quit.me1",L"X\nquit.me1",L"X:7777.me1",L"<markup>.me1",
+                      L"127.0.0.1.me1",L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ123456789012.me1"})
+        assert(CustomMap(path).empty());
+    assert(CustomMap(L"..\\TdGame\\CookedPC\\Maps\\New\\Rooftops-2_p.ME1") == L"Rooftops-2_p");
+    assert(CustomMap(L"Mods/TT_Custom_p.me1") == L"TT_Custom_p");
+    assert(CustomMap(L"Edgeway.me1") == L"Edgeway");
+    MapList list{{L"Zoo",L"alpha",L"ZOO"}};
+    list.Sort();
+    assert(!list.selected && list.names.size() == 2);
+    list.Step(-1);
+    assert(!_wcsicmp(list.Current(),L"Zoo"));
+    list.Step(1);
+    assert(!list.selected);
+    list.Step(1);
+    assert(!wcscmp(list.Current(),L"alpha"));
+    Tabs tabs;
+    tabs.Build(true,[](int){return true;},true);
+    assert(tabs.list[Interface].num == 15 && tabs.list[Interface].items[14] == mapRow);
+    tabs.Build(true,[](int){return true;},false);
+    assert(tabs.list[Interface].num == 14);
+}
+
 int main() {
+    CustomMaps();
     Subsets();
     Layouts();
     Sections();
@@ -499,7 +586,7 @@ int main() {
         for (auto& other : settings)
             assert(&s == &other || strcmp(s.section, other.section) || strcmp(s.key, other.key));
         for (int i = 0; i < s.count; ++i) {
-            e.Begin(s, s.choices[i].value, 175, false, true,true,true);
+            e.Begin(s, s.choices[i].value, 175, false, true,true,true,0x70);
             assert(e.selected == i && !e.Dirty() && *e.Current(s).caption);
             e.Step(-1);
             assert(e.Dirty());
@@ -509,12 +596,12 @@ int main() {
             assert(!strcmp(e.Current(s).value, s.fallback));
             e.Cancel();
             assert(!e.Dirty() && e.selected == i);
-            e.Begin(s, s.choices[i].value, 175, true, true,true,true);
+            e.Begin(s, s.choices[i].value, 175, true, true,true,true,0x70);
             e.Step(1);
             e.Reset(s);
             assert(!e.Dirty() && e.selected == i);
         }
-        e.Begin(s, "unknown", 0, false, true,true,true);
+        e.Begin(s, "unknown", 0, false, true,true,true,0x70);
         assert(!e.Dirty() && e.Size() == s.count + 1);
         e.Step(1);
         assert(e.Dirty() && e.selected == 0);

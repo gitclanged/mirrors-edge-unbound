@@ -23,6 +23,8 @@ src/core/script.cpp                         Core
 src/core/script.h                           Core
 src/core/services.h                         Core
 src/core/shared.h                           Core
+src/core/slow_frames.cpp                    Core
+src/core/slow_frames.h                      Core
 src/core/smooth.cpp                         Speed
 src/core/spare_time.cpp                     Speed
 src/core/step_hooks.cpp                     Core
@@ -60,7 +62,12 @@ src/input/controller.cpp                    Interface
 src/input/controller.h                      Interface
 src/input/controller_probe.h                Interface
 src/input/controller_audio.h                Interface
+src/input/gamesir.cpp                       Interface
+src/input/gamesir.h                         Interface
 src/input/input_power.h                     Core
+src/input/pad_look.h                        Core
+src/input/pad_motion.h                      Core
+src/input/pad_buttons.h                     Core
 src/input/pad_opus.cpp                      Interface
 src/input/pad_opus.h                        Interface
 src/input/pad_sound.h                       Interface
@@ -205,7 +212,7 @@ src/render/world_change.cpp                 Core
 src/sound/radio.h                           Sound
 src/sound/big_waves.h                       Sound
 src/sound/sound.cpp                         Sound
-src/ui/close.cpp                            Interface
+src/ui/close.cpp                            Core
 src/ui/countdown.cpp                        Interface
 src/ui/counter.cpp                          Interface
 src/ui/counter_panel.h                      Interface

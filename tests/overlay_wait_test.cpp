@@ -5,6 +5,11 @@ static int fails; static bool open; static bool __cdecl IsOpen() { return open; 
 static void Check(const char* what, DWORD got, DWORD want, double ms, double from, double to) {
     const bool ok = got == want && ms >= from && ms <= to; fails += !ok; printf("%-4s %-50s result %lX, %.2f ms\n", ok ? "ok" : "FAIL", what, got, ms);
 }
+static DWORD WINAPI LongWait(HANDLE h, DWORD ms) {
+    auto& watch = ub::Shared().watch;
+    if (h != g_ours || ms != 500 || strcmp(watch.game.load(), "Steam overlay 500 ms wait")) ++fails;
+    return WAIT_TIMEOUT;
+}
 int main() {
     char name[80]; sprintf_s(name, "GameOverlay_VGUIPaintingCompleted_%lu", GetCurrentProcessId());
     HANDLE theirs = CreateEventA(nullptr, FALSE, FALSE, name), other = CreateEventA(nullptr, FALSE, FALSE, nullptr);
@@ -29,5 +34,9 @@ int main() {
     m.file = &a; OnModule(2, &m, nullptr); if (g_come) { ++fails; puts("FAIL unloading taken for loading"); }
     OnModule(1, &m, nullptr); if (!g_come) { ++fails; puts("FAIL the overlay not noticed"); } else puts("ok   the overlay is noticed when it is loaded");
     g_come = false; Early(); if (g_come) { ++fails; puts("FAIL noticed too early"); }
+    auto& watch = ub::Shared().watch;
+    watch.ticks.id = GetCurrentThreadId();
+    oWait = LongWait;
+    if (Wait(g_ours, 500) != WAIT_TIMEOUT || strcmp(watch.game.load(), "game loop")) ++fails;
     return fails;
 }

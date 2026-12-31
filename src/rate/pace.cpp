@@ -92,6 +92,15 @@ void ub::PicturePace(double limit, double late, double before, double fence) {
     p.limit = float(limit * 1000); p.late = float(late * 1000); p.before = float(before * 1000); p.fence = float(fence * 1000);
     Read(p); if (!g_lastAt) p.ms = 0;
     g_lastAt = p.at;
+    auto& cost = Shared().frameCosts;
+    cost.limit = p.limit; cost.late = p.late; cost.input = p.before; cost.renderWait = p.fence;
+    if (g_toMs && Shared().paceTimes) {
+        cost.gpuWait = p.part[Latency]; cost.gpuQueue = p.part[Card]; cost.driverPresent = p.part[Present];
+        cost.flush = p.part[Flush]; cost.acquireFront = p.part[AcquireFront]; cost.antiLag = p.part[Input];
+        cost.marker = p.part[Marker]; cost.release = p.part[Release]; cost.acquire = p.part[Acquire]; cost.submit = p.part[Submit];
+        // These are completed waits for work, not hardware utilisation.
+        cost.submitIdle = p.part[SubmitIdle]; cost.queueIdle = p.part[CardIdle]; cost.presents = int(p.part[Pictures]);
+    }
     if (const int what = g_watch.Next(p, ub::Shared().vsync)) Say(g_watch, what);
     if (g_way && !ub::Shared().vsync || g_until) WayOut(p);
     if (ub::Shared().onPicture) ub::Shared().onPicture(p);

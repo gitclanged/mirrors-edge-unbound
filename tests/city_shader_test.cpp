@@ -232,6 +232,7 @@ void AllPrograms() {
     // Programs that character_light.cpp and character_best.cpp know by their hash are never replaced. The one of glass_reflections.cpp is: Original().
     const unsigned known[] = { 0x4F75AC58, 0xF439BF92, 0x985316AA, 0x2B6A8D35, 0x8C838ABD, 0xF966A26E, 0x777695CC, 0xAF39A468, 0xCFA2FA54, 0xFAB03E4C };
     auto hash = [](const Code& c) { unsigned h = 2166136261u; for (size_t i = 0; i < c.size() * 4; ++i) h = (h ^ ((const uint8_t*)c.data())[i]) * 16777619u; return h; };
+    unsigned painted = 0, noTexcoord = 0, boosted = 0, boostVertex = 0;
     unsigned bevel = 0, cube = 0, ours = 0, full = 0, odd = 0, wrong = 0, missed = 0, unreadable = 0;
     size_t before = 0, after = 0;
     Code out;
@@ -239,8 +240,38 @@ void AllPrograms() {
     for (auto& p : all) {
         Facts f;
         if (!Look(p.code.data(), (UINT)p.code.size(), f)) { ++unreadable; continue; }
+        if (!f.cubes && PaintedProgram(p.code.data(), (UINT)p.code.size())) {
+            CHECK(f.plain && !(f.samplers >> kSampler & 1) && p.baked && !p.moving);
+            noTexcoord += !f.baked;
+            Rewrite(p.code.data(), (UINT)p.code.size(), f, out);
+            CHECK(Instructions(out, D3DSIO_MAD) == Instructions(p.code, D3DSIO_MAD) + 2);
+            CHECK(Instructions(out, D3DSIO_TEX) == Instructions(p.code, D3DSIO_TEX) + 1);
+            CHECK(out[out.size()-8] == 0x80270800 && !memcmp(&out[out.size()-4], &p.code[p.code.size()-4], 16));
+            Code checked = out;
+            checked.insert(checked.begin()+1, p.code.begin()+1, p.code.begin()+1+Length(p.code[1]));
+            Facts edited;
+            CHECK(Look(checked.data(), (UINT)checked.size(), edited) && edited.samplers == (f.samplers | 1u << kSampler));
+            CHECK(!edited.cubes && edited.temps == f.temps + 2 && edited.temps <= 32);
+            Code changed = p.code;
+            changed[changed.size()-7] ^= 1;
+            CHECK(!PaintedProgram(changed.data(), (UINT)changed.size()));
+            ++painted;
+        }
         if (!f.cubes) continue;
         ++cube;
+        if (PaintedProgram(p.code.data(), (UINT)p.code.size(), true)) {
+            CHECK(f.plain && !(f.samplers >> kSampler & 1) && p.baked && !p.moving);
+            boostVertex += !f.baked;
+            Rewrite(p.code.data(), (UINT)p.code.size(), f, out);
+            CHECK(Instructions(out, D3DSIO_MAD) >= Instructions(p.code, D3DSIO_MAD) + 3);
+            CHECK(Instructions(out, D3DSIO_TEX) == Instructions(p.code, D3DSIO_TEX) + 1);
+            CHECK(out[out.size()-8] == 0x80270800 && !memcmp(&out[out.size()-4], &p.code[p.code.size()-4], 16));
+            Code changed = p.code;
+            changed[changed.size()-7] ^= 1;
+            CHECK(!PaintedProgram(changed.data(), (UINT)changed.size(), true));
+            CHECK(!PaintedProgram(p.code.data(), (UINT)p.code.size()));
+            ++boosted;
+        }
         missed += !f.baked && p.baked && !p.moving;
         if (!f.baked) continue;
         wrong += p.moving && !p.baked;
@@ -260,6 +291,9 @@ void AllPrograms() {
     printf("%zu programs of the game in %.0f ms: %u read a cube of a material, %u of them get the picture (%.0f -> %.0f bytes), %u have no sampler left, %u do not fit the rule, "
            "%u unreadable. Baked light: %u wrongly seen, %u not seen\n", all.size(), (ub::Now() - start) * 1000, cube, ours, double(before) / ours, double(after) / ours,
            full, odd, unreadable, wrong, missed);
+    printf("%u painted base passes verified, %u outside the cube rule\n", painted, noTexcoord);
+    printf("%u stronger cube base passes verified, %u outside the cube rule\n", boosted, boostVertex);
+    CHECK(painted == 60 && boosted == 691);
     CHECK(bevel == 1 && ours > 10000 && (full + odd) * 100 < ours && wrong * 100 < cube && missed * 50 < cube && !unreadable);
 }
 
@@ -410,6 +444,19 @@ void Drawing(const char* dll) {
     static Bench b;
     if (!b.Open(dll)) { puts("no graphics card for a hidden device: nothing was drawn"); return; }
     IDirect3DDevice9* d = b.d;
+    // The offline test checks tokens. On a machine with D3D also ask the
+    // device to accept every painted variant before the binding tests.
+    for (auto& p : Installed()) {
+        const UINT n = UINT(p.code.size());
+        if (!PaintedProgram(p.code.data(), n) && !PaintedProgram(p.code.data(), n, true)) continue;
+        Facts f;
+        CHECK(Look(p.code.data(), n, f));
+        Code modified;
+        Rewrite(p.code.data(), n, f, modified);
+        IDirect3DPixelShader9* made = nullptr;
+        OK(d->CreatePixelShader(modified.data(), &made));
+        made->Release();
+    }
     b.States();
     IDirect3DCubeTexture9* cube = b.Cube(nullptr);
     auto program = [&](std::vector<std::string> names) { IDirect3DPixelShader9* p = nullptr; OK(d->CreatePixelShader(Compile(kFacade, "ps_3_0", names).data(), &p)); return p; };
@@ -766,6 +813,13 @@ int Cost(const char* dll, unsigned count) {
 } // namespace
 
 int main(int n, char** a) {
+    // Offline cache and token checks without opening a window or a device.
+    if (getenv("UNBOUND_SHADER_OFFLINE")) {
+        Rules();
+        Memory();
+        AllPrograms();
+        return 0;
+    }
     game::Load(false);
     const char* dll = n > 2 && strcmp(a[2], "-") ? a[2] : "d3d9.dll";
     whole_game = n > 3;

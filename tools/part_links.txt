@@ -150,6 +150,7 @@ link Sound Core ?Offer@ub@@YA_NPBDPAX@Z # advertise Sound.Radio service during E
 link Sound Core ?PatchCall@ub@@YA_NIIPAXPBD@Z # checked call and stock-mode tracking
 link Sound Core ?Self@ub@@YAPAUHINSTANCE__@@XZ # proxy handle for companion files
 link Sound Core ?Want@ub@@YAPAXPBD@Z # resolve optional Controller.Radio sink at engine ready
+link Sound Core ?g_shared@ub@@3USharedState@1@A # publish sound starts to the core slow frame recorder
 link Graphics Core ?fsrActive@ub@@3_NA # temporal selection is fixed before scale hooks
 link Speed Core ?fsrActive@ub@@3_NA # leave scene size to the temporal pass
 link Graphics Core ?InstallViews@supersampling@@YA_NPAX@Z # one checked view dispatch for FSR or SceneScale

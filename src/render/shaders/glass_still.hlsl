@@ -1,5 +1,6 @@
 // A replacement for the detail in one environment sample. 'artist' is
 // already linear. The owning material still applies its masks and tint.
+#include "../city_shader.h"
 float4 eye    : register(c32); // relative to glass centre, distance to plane
 float4 plane  : register(c33); // outward unit normal, half width
 float4 deltaX : register(c34);
@@ -53,7 +54,13 @@ float4 main(float4 artist : TEXCOORD0, float2 pixel : VPOS) : COLOR0 {
     float weight = saturate((plane.w - abs(along)) * 0.25) * saturate(cosine * 16);
     // Intersect the outgoing ray with the walls of the surrounding block.
     // The capture sits just outside the glazing, between the mullions.
-    float3 outgoing = reflect(ray, plane.xyz);
+    float3 pointOnWall = hit + float3(deltaX.w, deltaY.w, origin.w);
+    // Use the same sign convention as the city pack, even on the Edge bevel.
+    float3 base = (abs(plane.x) > abs(plane.y) ? plane.x : plane.y) < 0 ? -plane.xyz : plane.xyz;
+    float3 side = float3(base.y, -base.x, 0);
+    float2 slope = paneSlope(float2(dot(pointOnWall,side),pointOnWall.z) / UB_PANE_CM);
+    float3 normal = base + side * slope.x + float3(0,0,slope.y);
+    float3 outgoing = reflect(ray, normal);
     float3 wall = lerp(boxMin.xyz, boxMax.xyz, step(0, outgoing));
     float3 distances = abs(wall - hit) / max(abs(outgoing), 0.0001);
     float3 uv = hit + outgoing * min(distances.x, min(distances.y, distances.z)) - plane.xyz * 64;
@@ -61,7 +68,10 @@ float4 main(float4 artist : TEXCOORD0, float2 pixel : VPOS) : COLOR0 {
 #ifdef LIVE_GLASS
     // The still may be unavailable if allocation or capture failed.
     detail = lerp(0.5,detail,scale.z);
-    [branch] if (weight > 0) detail = composite(detail,pixel);
+    // Project the change in direction onto the main view before cropping.
+    float3 bend = reflect(outgoing,plane.xyz) - ray;
+    float2 offset = float2(dot(bend,deltaX.xyz) * boxMin.w, dot(bend,deltaY.xyz) * boxMax.w);
+    [branch] if (weight > 0) detail = composite(detail,pixel + offset);
 #endif
     return float4(artist.rgb * (1 + weight * (detail * 1.8 - 0.9)), artist.a);
 }

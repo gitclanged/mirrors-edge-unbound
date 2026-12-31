@@ -131,7 +131,7 @@ void Arrange(bool front) {
     if (last) CloseHandle(last);
     if (frame == saidFrame && physx == saidPhysx && cores == saidCores && where == saidWhere) return;
     saidFrame = frame; saidPhysx = physx; saidCores = cores; saidWhere = where;
-    if (g_avoid) ub::Log("smooth: the frame's threads run on cores %zX of %zX, device work keeps %zX busy", (size_t)where, (size_t)cores, (size_t)g_interrupted);
+    if (g_avoid) ub::Log("smooth: requested cores %zX of %zX for the frame, avoiding %zX", (size_t)where, (size_t)cores, (size_t)g_interrupted);
     ub::Log("smooth: %d threads of the frame at priority %+d, %d PhysX threads at %+d on %d of %d cores, process class %lX", frame, first, physx, g_workers,
         g_workerCores > 0 ? std::min(g_workerCores, CountCores(cores)) : CountCores(cores), CountCores(cores), GetPriorityClass(GetCurrentProcess()));
 }
@@ -144,6 +144,14 @@ void CALLBACK FrontChanged(HWINEVENTHOOK, DWORD, HWND w, LONG, LONG, DWORD, DWOR
     g_inFront = front; SetEvent(ub::Shared().threadStarted);
 }
 std::atomic<bool> g_level{ false };                          // a level has been running for a moment: measure now
+bool WaitForChange() {
+    for (;;) {
+        const DWORD wake = MsgWaitForMultipleObjects(1, &ub::Shared().threadStarted, FALSE, INFINITE, QS_ALLINPUT);
+        if (wake == WAIT_OBJECT_0) return true;
+        if (wake == WAIT_FAILED) { ub::Log("smooth: thread watcher stopped, error %lu", GetLastError()); return false; }
+        MSG m; while (PeekMessageA(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageA(&m);
+    }
+}
 DWORD WINAPI Watch(void*) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     g_inFront = InFront(); SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, FrontChanged, 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -156,7 +164,7 @@ DWORD WINAPI Watch(void*) {
             const DWORD_PTR found = WorstCores(before, after, n, cores), use = level ? found : g_interrupted | found;      // the level decides, elsewhere only more are added
             if (use != g_interrupted) { g_interrupted = use; Arrange(InFront()); }
         }
-        while (MsgWaitForMultipleObjects(1, &ub::Shared().threadStarted, FALSE, INFINITE, QS_ALLINPUT) != WAIT_OBJECT_0) { MSG m; while (PeekMessageA(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageA(&m); }
+        if (!WaitForChange()) return 0;
         Sleep(200);
     }
 }
@@ -264,11 +272,13 @@ void TakeBack(float dt) {                                    // the game did not
     g_before = -1;
 }
 void __fastcall Search(void* world, void*) {
+    ub::slow::Scope step(ub::Shared().watch.game, "object search");
     double t = ub::Now(); ((void(__fastcall*)(void*, void*))0xB54D80)(world, nullptr); g_waited = 0;
     if (const double ms = (ub::Now() - t) * 1e3; ms >= .05) ub::Log("smooth: search for unused objects took %.1f ms%s", ms, g_before >= 0 ? ", while the picture stood still" : "");
 }
 using Remove_t = void(__fastcall*)(void*, void*, void*); Remove_t oRemove;
 void __fastcall Remove(void* world, void* edx, void* streaming) {
+    ub::slow::Scope step(ub::Shared().watch.game, "level removal");
     double t = ub::Now(); oRemove(world, edx, streaming); t = ub::Now() - t;
     if (t > .001) ub::Log("smooth: taking a part of the level away took %.1f ms", t * 1e3);
 }
@@ -311,7 +321,7 @@ void Ready() {
     g_next = (Next_t)GetProcAddress(nt, "NtGetNextThread"); g_info = (Info_t)GetProcAddress(nt, "NtQueryInformationThread");
     g_name = (Name_t)GetProcAddress(k, "GetThreadDescription"); g_system = (Sys_t)GetProcAddress(nt, "NtQuerySystemInformation");
     g_setSets = (Sets_t)GetProcAddress(k, "SetThreadSelectedCpuSets"); ListCores((SetInfo_t)GetProcAddress(k, "GetSystemCpuSetInformation"));
-    HANDLE t = g_next && g_info ? CreateThread(nullptr, 0, Watch, nullptr, 0, nullptr) : nullptr;
+    HANDLE t = g_next && g_info && ub::Shared().threadStarted ? CreateThread(nullptr, 0, Watch, nullptr, 0, nullptr) : nullptr;
     if (t) CloseHandle(t); else ub::Log("smooth: thread priorities not available on this Windows");
 }
 void LevelRuns() {

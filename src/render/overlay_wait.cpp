@@ -19,10 +19,21 @@ HANDLE g_ours;                                               // the event under 
 double g_since; unsigned g_pictures;                         // since when Steam's program has been late, only the thread that shows pictures uses these
 
 DWORD WINAPI Wait(HANDLE h, DWORD ms) {
+    // Other overlay waits retain their original handles and timeouts.
+    if (ms > 100) {
+        if (auto* step = ub::Shared().watch.Here()) {
+            ub::slow::Scope in(*step, ms == 500 ? "Steam overlay 500 ms wait" : "Steam overlay wait");
+            return oWait(h, ms);
+        }
+        return oWait(h, ms);
+    }
     // Asked anew every time, 0.1 us: the overlay may close its handle, and Windows gives the same number to the next object, which must really be waited for.
-    if (!ms || ms > 100 || !g_same(h, g_ours)) return oWait(h, ms);
+    if (!ms || !g_same(h, g_ours)) return oWait(h, ms);
     static bool said; if (!said) { said = true; ub::Log("overlay: pictures do not wait for Steam's overlay any more, the wait was up to %lu ms", ms); }
-    if (g_open()) { g_pictures = 0; return oWait(h, ms); }
+    if (g_open()) {
+        ub::slow::Scope in(ub::Shared().watch.render, "Steam overlay paint");
+        g_pictures = 0; return oWait(h, ms);
+    }
     const DWORD r = oWait(h, 0);
     if (r == WAIT_TIMEOUT) { if (!g_pictures++) g_since = ub::Now(); }
     else if (g_pictures) {

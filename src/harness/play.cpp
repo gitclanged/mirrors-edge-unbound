@@ -7,6 +7,7 @@
 // Starts when every wanted part of the level is visible and the player may move (a time trial counts down first).
 // Script lines (time in game seconds after the start):  "1.0 down W" | "2.0 up W" | "1.5 look <yaw counts per second> <seconds>" |
 //   "1.0 pad <stick x> <stick y> <L2> <R2> [buttons]" (controller_probe.h; needs Harness.ControllerProbe=3) |
+//   "1.0 swipe <x> <y> <to x> <to y> <seconds> [click]" | "1.0 turn <x> <y> <z deg/s> <seconds> [tilt]" (the same pad's touchpad and gyro) |
 //   "1.5 mouse <counts right> <counts up>" (only with PlayPictures; what lies in one picture goes out as one movement, like from Windows) | "2.0 shot <name>" | "0 cmd setres 2560x1080w" | "5 end"
 #include "../core/paths.h"
 #include "../core/script.h"
@@ -130,7 +131,7 @@ bool Early() {
             while (fgets(l, sizeof l, f)) {
                 Event e{}; char a[24] = "", b[24] = "";
                 if (sscanf(l, "%lf %7s %23s %23s", &e.t, e.what, a, b) >= 2) { strcpy_s(e.key, a); e.a = atof(a); e.b = atof(b);
-                    const bool rest = !strcmp(e.what, "cmd") || !strcmp(e.what, "pad") || !strcmp(e.what, "place") || !strcmp(e.what, "slopes") || !strcmp(e.what, "speed") || !strcmp(e.what, "heights") || !strcmp(e.what, "lift");
+                    const bool rest = !strcmp(e.what, "cmd") || !strcmp(e.what, "pad") || !strcmp(e.what, "swipe") || !strcmp(e.what, "turn") || !strcmp(e.what, "place") || !strcmp(e.what, "slopes") || !strcmp(e.what, "speed") || !strcmp(e.what, "heights") || !strcmp(e.what, "lift") || !strcmp(e.what, "gun");
                     if (const char* c = rest ? strstr(l, e.what) : nullptr) { c += strlen(e.what); while (*c == ' ') ++c; e.command.assign(c, c + strlen(c)); while (!e.command.empty() && e.command.back() <= ' ') e.command.pop_back(); }
                     g_script.push_back(e);
                 }
@@ -177,6 +178,27 @@ void Lift(char* pawn, float up) {
     const int ok = ((int(__thiscall*)(void*, Point))0xEEDBF0)(pawn, p);
     if (ok) ub::At<float>(pawn, 0x72C) += up;
     else ub::Log("ERROR play: no room to lift the player");
+}
+// "gun <class path>": the game's own hand-out of a starting weapon, for one weapon. The log then tells every change of its magazine.
+void* g_gun; int g_rounds; bool g_guns;
+void Gun(char* pawn, const std::wstring& text) {
+    struct Item { int name, number; const wchar_t* cls; int num, max, ammo, clips; BYTE slot, pad[3]; };
+    struct Items { Item* data; int num, max; };
+    char* info = ub::At<char*>(ub::At<char*>(ub::At<void*>(ub::Global<void*>(0x1FFBCA4), 0x50), 0x3C), 0);
+    void* game = info ? ub::At<void*>(info, 0xCC4) : nullptr;
+    void* cls = ub::FindObject("Class", "TdGame.TdGameInfo"); void* give = ub::FindObject("Function", "TdGame.TdGameInfo.AddDefaultInventory");
+    const int at = cls ? ub::FieldOffset(cls, "DefaultInventory") : -1;
+    if (!game || !give || at < 0 || !ub::IsA(game, cls)) { ub::Log("ERROR play: no way to give a gun"); return; }
+    Item item{ NameIndex("TdPlayerPawn"), 0, text.c_str(), (int)text.size() + 1, (int)text.size() + 1, -2, -2, 0, {} };
+    Items& list = ub::At<Items>(game, at); const Items own = list; list = { &item, 1, 1 };
+    void* args[1]{ pawn }; ((void(__thiscall*)(void*, void*, void*, void*))ub::VT(game, 0xF4))(game, give, args, nullptr);
+    list = own; ub::Log("play: gun %ls", text.c_str());
+}
+void Rounds(char* pawn) {
+    static void* const cls = ub::FindObject("Class", "TdGame.TdWeapon"); static const int ammo = cls ? ub::FieldOffset(cls, "AmmoCount") : -1;
+    void* gun = ub::At<void*>(pawn, 0x398); if (!gun || ammo < 0 || !ub::IsA(gun, cls)) { if (g_gun) ub::Log("play: no gun in hand at %.3f s", g_time); g_gun = nullptr; return; }
+    const int now = ub::At<int>(gun, ammo); if (gun != g_gun || now != g_rounds) ub::Log("play: magazine %d at %.3f s%s", now, g_time, gun != g_gun ? ", new gun" : "");
+    g_gun = gun; g_rounds = now;
 }
 // "slopes x y half step top bottom": which roofs around there are steep enough to slide down?
 // "heights x y half step top bottom": the first thing below top, one line per y
@@ -267,11 +289,12 @@ void Pre(float dt) {
         else if (!strcmp(e.what, "place")) Place(pawn, pc, e.command);
         else if (!strcmp(e.what, "slopes")) Slopes(pawn, e.command);
         else if (!strcmp(e.what, "heights")) Slopes(pawn, e.command, true);
+        else if (!strcmp(e.what, "gun")) { Gun(pawn, e.command); g_guns = true; }
         else if (!strcmp(e.what, "lift")) Lift(pawn, (float)_wtof(e.command.c_str()));
         else if (!strcmp(e.what, "speed")) swscanf_s(e.command.c_str(), L"%f %f %f", &ub::At<float>(pawn, oVel), &ub::At<float>(pawn, oVel + 4), &ub::At<float>(pawn, oVel + 8));
-        else if (!strcmp(e.what, "pad")) {                    // the controller of Harness.ControllerProbe
+        else if (!strcmp(e.what, "pad") || !strcmp(e.what, "swipe") || !strcmp(e.what, "turn")) {                    // the controller of Harness.ControllerProbe
             static auto pad = (void(*)(const char*))ub::Want("Harness.Pad");
-            if (pad) { ub::Shared().padPlays = true; ub::Log("play: pad %ls (drives the player: slot %ld, last used %ld)", e.command.c_str(), ub::Shared().active, ub::Shared().padLast); pad(std::string(e.command.begin(), e.command.end()).c_str()); } else ub::Log("ERROR play: no controller module");
+            if (pad) { ub::Shared().padPlays = true; ub::Log("play: %s %ls (drives the player: slot %ld, last used %ld)", e.what, e.command.c_str(), ub::Shared().active, ub::Shared().padLast); pad(((*e.what == 'p' ? "" : e.what + std::string(" ")) + std::string(e.command.begin(), e.command.end())).c_str()); } else ub::Log("ERROR play: no controller module");
         }
         else if (!strcmp(e.what, "cmd")) Console(pc, e.command);
         else if (!strcmp(e.what, "end")) {
@@ -291,6 +314,7 @@ void Pre(float dt) {
 void Post(float dt) {
     if (g_time < 0 || g_done) return;
     char* pc = Controller(); char* pawn = pc ? ub::At<char*>(pc, oPawn) : nullptr; g_time += Interval(dt);
+    if (g_guns && pawn) Rounds(pawn);
     if (g_pictures) EndStep();
     if (!pawn) return;
     float* l = &ub::At<float>(pawn, oLoc);

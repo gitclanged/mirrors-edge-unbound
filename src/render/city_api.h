@@ -39,7 +39,7 @@
 #include <cstdint>
 #include <d3d9.h>
 
-constexpr uint32_t UbCityVersion = 3u;
+constexpr uint32_t UbCityVersion = 6u;
 
 enum UbCityFormat : uint32_t {
   UbCityBC1      = 1u, // sRGB, one bit of alpha
@@ -108,7 +108,12 @@ struct UbCityPlane {
 
 // Which places of a facade reflect is read from a mask that repeats like the colour
 // texture: 0 no ray. mask: layer of the texture size with the format UbCityR8, UbCityNoMask: all of it.
-constexpr uint32_t UbCityNoMask = 0xffffffffu;
+constexpr uint32_t UbCityNoMask = 0xffffu; // low half of mask
+constexpr uint32_t UbCityWindow = 1u << 31; // upright window, uneven glass
+constexpr uint32_t UbCityPaint = 1u << 30;  // use fractional coverage, no cube
+constexpr uint32_t UbCityBoost = 1u << 29;  // cube mask plus coverage at the next layer
+constexpr uint32_t UbCityFine = 1u << 28;   // area occupies 8x8 layers, 224 texels plus a 16 texel border
+constexpr uint32_t UbCityPlaneLimit = 0x00ffffffu; // upper byte reserved on screen
 
 struct UbCityGlassVertex {
   float p[3]; uint32_t plane;
@@ -164,7 +169,7 @@ struct UbCityView {
   uint32_t raysWidth, raysHeight; // 1280 x 720 as a rule, never more than the target
   uint32_t flags;        // 0
   float fadeStart, fadeEnd; // width of a pixel at the reflected thing, world units: 40 and 80
-  float reserved[4];     // 0
+  float pane[4];         // tilt, bow, wave (slopes), repeats per cm
 };
 
 struct UbCityTimes {

@@ -345,7 +345,8 @@ inline PackedPart packPart(const Scene& s, const PackedTextures& tex, uint32_t p
             if (mat.flags & (SeeThrough | Sky)) continue;
             Pane pane{uint32_t(mat.flags & Glass ? Pane::Everywhere : Pane::Nothing)};
             if (!s.panes.empty()) pane = s.panes[mi];
-            const bool mirror = pane.kind != Pane::Nothing; // walls that never show anything of the city are drawn like all other things
+            const bool painted = (pane.flags & Pane::Painted) != 0;
+            const bool mirror = pane.kind != Pane::Nothing && (!painted || in.lightTexture != none || in.firstLight != none); // walls that never show anything of the city are drawn like all other things
             const std::vector<bool> narrow = mirror ? narrowPieces(world, &s.indices[c.firstIndex], c.triangles) : std::vector<bool>();
             UbCityChunk chunks[2]{};
             Box boxes[2];
@@ -357,13 +358,12 @@ inline PackedPart packPart(const Scene& s, const PackedTextures& tex, uint32_t p
                 lightDensity = c.lightDensity - size + 0.5f * std::log2(std::max(1e-9f, std::fabs(in.lightUV[0] * in.lightUV[1]))) + std::log2(float(s.textures[in.lightTexture].w));
             }
             const uint32_t dens = packHalf2(c.density + mat.uvDensity - size, lightDensity);
-            if (solidBase == none && (!mirror || std::find(narrow.begin(), narrow.end(), true) != narrow.end())) {
+            if (solidBase == none && (!mirror || painted || std::find(narrow.begin(), narrow.end(), true) != narrow.end())) {
                 solidBase = uint32_t(r.solidVertices.size() / 3);
                 for (auto& w : world) r.solidVertices.insert(r.solidVertices.end(), w.begin(), w.end());
             }
             for (uint32_t t = 0; t < c.triangles; ++t) {
                 const uint32_t* ix = &s.indices[c.firstIndex + 3 * size_t(t)];
-                const bool glass = mirror && !narrow[t];
                 const float* v[3] = {world[ix[0]].data(), world[ix[1]].data(), world[ix[2]].data()};
                 UbCityTriangle q{};
                 TreeInput b{};
@@ -378,6 +378,8 @@ inline PackedPart packPart(const Scene& s, const PackedTextures& tex, uint32_t p
                 float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
                 if (!(len > 0)) continue; // no surface, never hit
                 all.add(b.lo, b.hi);
+                const bool upright = std::fabs(n[2]) < .2f * len;
+                const bool glass = mirror && !narrow[t] && (!painted || upright);
                 boxes[glass].add(b.lo, b.hi);
                 q.flags = mat.flags & CutOut ? 1u : 0u;
                 UbCityShade h{};
@@ -434,6 +436,12 @@ inline PackedPart packPart(const Scene& s, const PackedTextures& tex, uint32_t p
                     if (pane.kind == Pane::Masked) {
                         auto& vx = s.vertices[size_t(m.firstVertex) + ix[j]];
                         ck.uv[0] = vx.u * mat.uv[0] + mat.uvAdd[0], ck.uv[1] = vx.v * mat.uv[1] + mat.uvAdd[1], ck.mask = pane.layer;
+                    }
+                    if ((pane.flags & Pane::Window) && upright) {
+                        ck.mask |= UbCityWindow;
+                        if (pane.flags & Pane::Painted) ck.mask |= UbCityPaint;
+                        if ((pane.flags & Pane::Boost) && (in.lightTexture != none || in.firstLight != none)) ck.mask |= UbCityBoost;
+                        if ((ck.mask & (UbCityPaint | UbCityBoost)) && (pane.flags & Pane::Fine)) ck.mask |= UbCityFine;
                     }
                     auto f = cornerOf.try_emplace(ck, uint32_t(r.glassVertices.size())).first;
                     if (f->second == r.glassVertices.size()) r.glassVertices.push_back({{v[j][0], v[j][1], v[j][2]}, plane, {ck.uv[0], ck.uv[1]}, ck.mask});

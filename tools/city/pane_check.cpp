@@ -34,7 +34,7 @@ int wmain(int argc, wchar_t** argv) try {
             } catch (const std::exception&) {}
         }
     std::vector<uint32_t> todo;
-    for (uint32_t i = 0; i < s.panes.size(); ++i) if (s.panes[i].kind == Pane::Masked) todo.push_back(i);
+    for (uint32_t i = 0; i < s.panes.size(); ++i) if (s.panes[i].kind == Pane::Masked && !(s.panes[i].flags & Pane::Painted)) todo.push_back(i);
     struct Sum { size_t tried = 0, open = 0, worth = 0, lost = 0; int most = 0; std::string name; };
     std::vector<Sum> sum(todo.size());
     parallel(todo.size(), [&](size_t t) {
@@ -78,7 +78,7 @@ int wmain(int argc, wchar_t** argv) try {
             for (int k = 0; k < Materials::block; ++k) {
                 if (hole[k]) continue;
                 const float width = powf(2.f, real(-9, 0)); // of a ray in the coordinates of the mask, up to the whole texture
-                const int lod = std::clamp(int(ceilf(log2f(width * Pane::size))), 0, int(Pane::mips) - 1), n = int(Pane::size) >> lod;
+                const int lod = std::clamp(int(ceilf(log2f(width * Pane::size))), Pane::cubeLod, int(Pane::mips) - 1), n = int(Pane::size) >> lod;
                 size_t at = start;
                 for (int q = 0; q < lod; ++q) at += (size_t(Pane::size) >> q) * (Pane::size >> q);
                 // the ray stands for every place of its pixel: the pane may lie anywhere within half a width of its middle

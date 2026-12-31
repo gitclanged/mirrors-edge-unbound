@@ -13,7 +13,7 @@ Open **Options → UNBOUND** from the main menu or while paused. Use **Group** o
 - [CLEANUP.md](CLEANUP.md) · Why the game searched for unused objects once a minute and when that waits now.
 - [SPLITS.md](SPLITS.md) · Split times, files and LiveSplit.
 - [OVERLAYS.md](OVERLAYS.md) · The look of the frame counter and panels.
-- [SETTINGS.md](SETTINGS.md) · All 113 settings in menu order, their defaults and how to edit `unbound.ini`.
+- [SETTINGS.md](SETTINGS.md) · All 119 settings in menu order, their defaults and how to edit `unbound.ini`.
 - [PRESETS.md](PRESETS.md) · What the **Unbound Frames** and **Unbound Ultra** presets change and leave alone.
 - [GRAPHICS.md](GRAPHICS.md) · What each graphics setting shows visually, what it requires and what it costs.
 - [SPEEDRUN.md](SPEEDRUN.md) · Original 62 steps per second mode and speedrun trick behaviour at higher frame rates.
@@ -66,6 +66,8 @@ Short commit names in these notes mean development builds from before 0.9.0. The
 - [dev/PARALLEL.md](dev/PARALLEL.md) · Render-thread profile, SIMD cloth skinning, 32-way visibility culling, 16×16 light-probe filtering and why no render job pool is used.
 - [dev/EXACT_CLOCK.md](dev/EXACT_CLOCK.md) · Chapter race timing, distance and rounding measurements.
 - [dev/WIRELESS_PAD.md](dev/WIRELESS_PAD.md) · Bluetooth reports for the DualSense speaker and haptics, sources and hand test.
+- [dev/GAMESIR.md](dev/GAMESIR.md) · Gyro and extra buttons of the GameSir G7 Pro: what it sends, how the switch works and the first hardware check.
+- [dev/PAD_LOOK_TESTS.md](dev/PAD_LOOK_TESTS.md) · What still has to be tried for touchpad look, gyro and extra buttons.
 - [dev/MOUSE_SPEED.md](dev/MOUSE_SPEED.md) · Mouse sensitivity, steep turns and the distance estimate.
 - [dev/CAMERA_MOTION.md](dev/CAMERA_MOTION.md) · Camera rotation and the exceptions for scripted turns and uncontrolled falls.
 - [dev/BLOOM.md](dev/BLOOM.md) · Bright surface glow and depth of field.

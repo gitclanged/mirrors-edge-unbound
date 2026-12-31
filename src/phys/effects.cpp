@@ -124,7 +124,10 @@ bool Pausing(void* emitter, int waiting, float dt) {
     char* manager = g_skipped && waiting > 0 ? Particles() : nullptr;
     if (!manager) return false;
     ((void(__fastcall*)(void*, void*, float))0xF8F260)(manager, nullptr, dt);   // still once per picture: moves and builds the shards of all emitters
-    if (g_pauses.Add(emitter, ub::At<float>(manager, 0x48), g_handed)) g_kept += waiting;
+    if (g_pauses.Add(emitter, ub::At<float>(manager, 0x48), g_handed)) {
+        g_kept += waiting;
+        ub::Shared().frameCosts.kept += waiting;
+    }
     return true;
 }
 // Both updates ask first whether their particle system is ready, and leave when it is not.
@@ -182,17 +185,27 @@ void __fastcall SetDetail(char* component, void* edx, int level) {
 }
 
 void __fastcall Start(void* world, void* edx, float dt) {
+    ub::slow::Scope in(ub::Shared().watch.game, "physics start");
     if (!g_buffered) return oStart(world, edx, dt);
-    struct Spent { double t = ub::Now(); ~Spent() { ub::Shared().physicsStart += (float)((ub::Now() - t)*1e6); } } spent;
+    struct Spent {
+        double t = ub::Now();
+        ~Spent() {
+            const float us = float((ub::Now() - t)*1e6);
+            ub::Shared().physicsStart += us;
+            ub::Shared().frameCosts.physics += us * .001f;
+        }
+    } spent;
     char* s = ub::At<char*>(world, 0x160);
     g_open = false; g_called = true; char* info = WorldInfo();
+    if (info) ub::Shared().frameCosts.dilation = ub::At<float>(info, 0xC2C);
     static char* last; if (info != last) { last = info; g_owed = g_due = 0; }  // time from another level is not owed here
     float limit = 0.1f; if (info) { auto& t = ub::At<Timing>(info, kTimings); if (t.step > 0 && t.maxSteps > 0) limit = t.step * t.maxSteps; }
     if (g_async && s && ub::At<int>(s, 0x78) && ub::At<int>(s, 0x7C)) {       // buffered, and effects still marked as running
         if (void* scene = ((Scene_t)0xF8E0E0)(s, nullptr)) {
             auto check = (bool(__fastcall*)(void*, void*, int, bool))ub::VT(scene, 0x234);   // NxScene::checkResults(all, do not wait)
             if (!Done([&] { return check(scene, nullptr, 1, false); }, ub::Now, ub::Shared().inStep)) {
-                g_owed = Owe(g_owed, dt, limit); g_apartFrom += dt; g_longest = std::max(g_longest, g_apartFrom); ++g_skips; g_skipped = true; return;
+                g_owed = Owe(g_owed, dt, limit); g_apartFrom += dt; g_longest = std::max(g_longest, g_apartFrom);
+                ++g_skips; ++ub::Shared().frameCosts.skipped; g_skipped = true; return;
             }
         }
     }
@@ -204,11 +217,15 @@ void __fastcall Start(void* world, void* edx, float dt) {
     oStart(world, edx, dt); g_started = ub::Now(); g_open = true;
 }
 void __fastcall Wait(void* world, void* edx) {
+    ub::slow::Scope in(ub::Shared().watch.game, "physics wait");
     if (!g_buffered) return oWait(world, edx);
     if (!g_open) return;                                                     // no step in this frame, or Finish has waited already
     g_open = false;
     double t = ub::Now(); oWait(world, edx);
-    g_apart += t - g_started; g_waited += ub::Now() - t; ub::Shared().physicsWait += (float)((ub::Now() - t)*1e6);
+    const double wait = ub::Now() - t;
+    g_apart += t - g_started; g_waited += wait; ub::Shared().physicsWait += float(wait * 1e6);
+    ub::Shared().frameCosts.mainWait += float(wait * 1000);
+    ub::Shared().frameCosts.physics += float(wait * 1000);
 }
 
 // The game talks to PhysX through a layer of its own (NxdScene, 0x145xxxx to 0x147xxxx). Changes to ordinary bodies made while a step runs wait in a list
@@ -221,14 +238,64 @@ void Finish() {
     char* world = ub::Global<char*>(0x1FFBCA4); char* s = world ? ub::At<char*>(world, 0x160) : nullptr;
     static bool inside; if (inside || !s || !ub::At<int>(s, 0x7C)) return;
     inside = true; const double t = ub::Now(); if (g_open) Wait(world, nullptr);                // the main scene first, as always
+    ub::slow::Scope in(ub::Shared().watch.game, "effects fetch");
+    const double fetch = ub::Now();
     if (void* scene = ((Scene_t)0xF8E0E0)(s, nullptr)) ((bool(__fastcall*)(void*, void*, int, int, uint32_t*))ub::VT(scene, 0x238))(scene, nullptr, 1, 1, nullptr);    // NxScene::fetchResults
+    ub::Shared().frameCosts.finishEffects += float((ub::Now() - fetch) * 1000);
     ub::At<int>(s, 0x7C) = 0; ++g_finished; g_finishing += ub::Now() - t; inside = false;
 }
 DWORD g_thread; int g_changes[10];
 void __fastcall BeforeChange(int kind) { if (g_buffered && GetCurrentThreadId() == g_thread) { ++g_changes[kind]; Finish(); } }
+
+// PhysXCore 2.8.0.7 (+184B40) clamps even zero floor friction to .001 per contact.
+// The long-lived ground fog slides much less at short steps. Give it a fluid
+// compartment of its own, with the same CPU descriptor as 0xAC51AB. The scene
+// owns it and accumulates time across submissions, including late ones. This
+// leaves the timing of the original compartment (glass and sparks) alone.
+struct CompartmentDesc {
+    unsigned type = 1, device = 0xffff0000;
+    float grid = 20;
+    unsigned x = 8, y = 8, flags = 0;
+    float scale = 1;
+};
+struct FogClock {
+    void *scene, *part;
+    void* For(void* owner) {
+        if (scene == owner) return part;
+        scene = owner;
+        CompartmentDesc desc;
+        part = ((void*(__thiscall*)(void*, const CompartmentDesc*))ub::VT(owner, 0x98))(owner, &desc);
+        if (part) ((void(__thiscall*)(void*, float, unsigned, int))ub::VT(part, 0x18))(part, (float)ub::kStockDt, 4, 0);
+        ub::Log("physics: ground fog %s", part ? "at 62 Hz" : "using the original compartment, creation failed");
+        return part;
+    }
+} g_fog;
+bool GroundFog(const void* desc) {
+    // NxFluidDesc built at 0xE86690. SPH or mixed, one-way CPU, gravity off,
+    // static contact, zero floor friction and an explicit downward acceleration.
+    const unsigned method = ub::At<unsigned>(desc, 0xB4);
+    return (method == 1 || method == 4) && (ub::At<unsigned>(desc, 0x13C) & 0x16) == 2
+        && (ub::At<unsigned>(desc, 0xB8) & 1) && ub::At<float>(desc, 0x94) == 0 && ub::At<float>(desc, 0x7C) < 0;
+}
+void* oCreateGlass;
+void* __fastcall CreateGlass(void* scene, void* edx, void* desc) {
+    BeforeChange(0);
+    auto create = (void*(__fastcall*)(void*, void*, void*))oCreateGlass;
+    if (!g_async || GetCurrentThreadId() != g_thread || !GroundFog(desc)) return create(scene, edx, desc);
+    void*& original = ub::At<void*>(desc, 0x148);
+    if (original) if (void* part = g_fog.For(scene)) {
+        void* saved = original;
+        original = part;
+        void* fluid = create(scene, edx, desc);
+        original = saved;
+        if (fluid) return fluid;
+        ub::Log("physics: ground fog creation failed, retrying in the original compartment");
+    }
+    return create(scene, edx, desc);
+}
 // In front of a function of the layer. Its arguments and ECX stay as they are.
 #define CHANGE(name, kind) void* o##name; __declspec(naked) void name() { __asm { push ecx } __asm { mov ecx, kind } __asm { call BeforeChange } __asm { pop ecx } __asm { jmp dword ptr [o##name] } }
-CHANGE(CreateGlass, 0) CHANGE(ReleaseGlass, 1) CHANGE(ChangeGlass, 2) CHANGE(CreateCloth, 3) CHANGE(ReleaseCloth, 4)
+CHANGE(ReleaseGlass, 1) CHANGE(ChangeGlass, 2) CHANGE(CreateCloth, 3) CHANGE(ReleaseCloth, 4)
 CHANGE(ChangeCloth, 5) CHANGE(CreateSoftBody, 6) CHANGE(ReleaseSoftBody, 7) CHANGE(ChangeSoftBody, 8) CHANGE(ChangeScene, 9)
 #undef CHANGE
 bool HookChanges(bool install) {
@@ -293,6 +360,7 @@ void __fastcall Sync(char* actor, void* edx) {
 }
 
 void __cdecl BeforeInitScene() {
+    g_fog = {};                                                             // a new scene can reuse the old address
     char* i = WorldInfo();
     if (!i) return;
     if (g_buffered) ub::At<uint32_t>(i, 0x1D0) |= 0x400000;                  // bSupportDoubleBufferedPhysics

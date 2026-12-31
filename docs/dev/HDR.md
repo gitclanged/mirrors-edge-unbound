@@ -45,13 +45,34 @@ Disassembly of `MirrorsEdge.exe` (1.0.1.0) and `RefShaderCache-PC-D3D-SM3.upk` s
   $$\text{hdrLin} = \text{baseLin} + \frac{(\text{peakRatio} - \text{baseLin}) \cdot \text{ex}}{(\text{peakRatio} - \text{baseLin}) + \text{ex}}$$
   where $\text{peakRatio} = \text{PeakNits} / \text{PaperWhiteNits}$. This satisfies $S(0)=0$, $S'(0)=1$, strict monotonicity for all $\text{ex} \ge 0$, and asymptotic bound $\text{hdrLin} \to \text{peakRatio}$ without hard clipping.
 
+### Optional true black
+
+The shadow colour and gamma step can both lift a black scene. The `TdToneMappingPostProcess`
+defaults include a blue shadow of −0.003 and highlights of 0.8. The stock calculation in
+`EvalStockSdr` floors both power inputs at 0.0001. Even zero entering the gamma step gives
+`0.0001^(1/2.2) ≈ 0.0152`. The game builds the curve textures at `0x12D64E0` using an offset
+of brightness minus one. The final black level depends on those curves and the scene grade.
+With identity curves and the default grade, the CPU model gives RGB (0.01520, 0.01520, 0.03024)
+for zero input in both SDR and extended sRGB. This is about (4, 4, 8) on an 8-bit scale.
+The HDR highlight extension leaves those values alone.
+
+`auto-black` and `off-black` select the same outputs as `auto` and `off` respectively.
+They enable the replacement shader even in SDR without native dithering. After the curves and
+HDR shoulder, before dither, `c16.w` enables a short fade based on exposed light before grading.
+Include the coloured overlay and fade scale so a deliberate wash of colour survives and a
+complete fade reaches zero. Divide the strongest channel by 0.0001 and clamp to get `t`.
+Multiply RGB together by `t(2 − t)`. The gain starts at zero and joins the original output
+at one with zero slope. This needs no new pass, texture sample or time history.
+It cannot remove light already present in the scene from fog or bloom. Later blur can still
+mix a bright neighbour into a dark pixel.
+
 ### Activation & Monitor Detection
 - HDR activates **only** when all conditions hold:
-  1. `[Graphics] HDR` is not `off` (`ub::g_hdrEnabled == true`).
+  1. `[Graphics] HDR` is `auto` or `auto-black` (`ub::g_hdrEnabled == true`).
   2. Renderer is DXVK with `DxvkOutputSetConfig` present and BackBuffer is `D3DFMT_A16B16G16R16F`.
   3. Windows HDR is currently ON for the monitor hosting the game window (`IDXGIOutput6::GetDesc1().ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
   4. `ID3D9VkExtSwapchain::CheckColorSpaceSupport` confirms scRGB or HDR10 support.
-- Otherwise the swapchain stays in `VK_COLOR_SPACE_SRGB_NONLINEAR_KHR`, DXVK `encodeMode = 0`, and `TdToneMapping` runs the unmodified stock shader (exact SDR picture).
+- Otherwise DXVK uses `VK_COLOR_SPACE_SRGB_NONLINEAR_KHR` and `encodeMode = 0`. The SDR path uses the original shader unless true black or native 8-bit dithering is enabled.
 - All `[Graphics]` keys here are read at startup and need a restart. Windows is asked for HDR, peak and white level at the start, and again only when it reports a display change (Win+Alt+B, another monitor) or the game comes back to the front; display changes apply at the next picture. Nothing is polled.
 
 ## 3. Input Latency, Flip Model, Tearing, and Performance Budget
@@ -70,14 +91,14 @@ Disassembly of `MirrorsEdge.exe` (1.0.1.0) and `RefShaderCache-PC-D3D-SM3.upk` s
 
 ## 4. Configuration (`unbound.ini` under `[Graphics]`)
 
-All seven keys are read at startup and need a restart (`HighPrecision` is also set by the menu presets; the others are in `unbound.ini` only).
+All seven keys are read at startup and need a restart. Both menu presets set `HighPrecision` and leave the HDR row alone.
 
 ```ini
 [Graphics]
 HighPrecision = 1       ; FP16 FilterColor bloom + FP16/10-bit DXVK backbuffer
 Dither = 1              ; Triangular IGN dithering at real output bit depth
 DitherStrength = 1.0    ; Dither amplitude in LSB steps, 0.0..2.0
-HDR = auto              ; auto (enable when Windows HDR is on) | off
+HDR = auto              ; auto | off | auto-black | off-black
 PaperWhite = 0          ; Paper white luminance in nits, 80..500, 0 = "SDR content brightness" set in Windows
 Peak = 0                ; Peak luminance in nits, 0 = query display
 HDROutput = auto        ; auto (prefer scRGB, fallback HDR10) | scrgb | hdr10
@@ -108,6 +129,8 @@ Copy `build-x86\src\d3d9\d3d9.dll` to `<game>\Binaries\unbound\d3d9.dll`.
    - Compare SDR (`HDR=off`) vs HDR (`HDR=auto` with Windows HDR ON): midtones, shadows, concrete, red runner-vision pipes, and the in-game Brightness slider must match SDR identically, while the sun disc, specular glass glints, and bright bloom halos extend cleanly above paper white without clipping or hue shift.
 3. **Scenes without a sun (interiors)** — *Chapter 2 (Jacknife) storm drain tunnels* / *Chapter 4 (Ropeburn) subway / vents*:
    - Verify fluorescent ceiling lights and red/amber beacons glow above paper white while dark tunnels retain stock black levels and contrast.
+   - Restart between `off` and `off-black`, then between `auto` and `auto-black` with HDR active. Sample a black scene pixel at the tone-map output and a complete fade. Check that zero input reaches zero without losing dim steps. Compare coloured fades, lit surfaces, HUD and highlights. Test native SDR, Vulkan SDR, scRGB and HDR10.
+   - Done on 30 December with Vulkan at 2560×1440, Windows HDR on, storm drain at `Canals`, in the picture the game rendered (linear, 1 = SDR white): the darkest pixel went from 0.0085 to 0 with `off-black` and with `auto-black`, the brightness above the darkest 5 % differed by at most 0.4 % in two repeats of `auto` and `auto-black` (in the very first pair by 4 %, the eye adaptation was still moving), highlights still reached 1.29 with `auto` and 1.30 with `auto-black`. Native Direct3D 9, coloured fades and HDR10 are still open.
 4. **Paper-white UI, menus, subtitles, movies, and screen effects**:
    - *Main menu & Pause menu*: blurred background (`TdUIBlurGather`) must show zero black/colored NaN blocks over transparent areas; menu text and white cards must sit at comfortable paper white (`PaperWhite=200`), not blinding peak luminance.
    - *Intro / chapter Bink cutscenes*: animated 2D cutscenes must play at paper white with normal contrast and no blown-out whites.

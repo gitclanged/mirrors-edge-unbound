@@ -9,6 +9,15 @@ namespace ub::dualsense {
 // Returns false when there was nothing to play.
 using FillPadSound = bool (*)(float* mono, int8_t* haptics, double time);
 
+inline bool WaitForSlot(HANDLE stop, HANDLE timer, double wait) {
+    LARGE_INTEGER due{};
+    due.QuadPart = -LONGLONG(std::max(wait, 0.) * 1e7);
+    // A failed arm leaves a one-shot timer silent. Let playback stop and retry on the next sound.
+    if (!SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) return false;
+    const HANDLE waits[] = { stop, timer };
+    return WaitForMultipleObjects(2, waits, FALSE, INFINITE) == WAIT_OBJECT_0 + 1;
+}
+
 class PadSound {
     io::ControllerIo* pad{};
     FillPadSound fill{};
@@ -41,11 +50,7 @@ class PadSound {
             double wait = next - io::SteadyNowSec();
             if (wait < -period / 2) ++late;
             if (wait < -3 * period) next -= wait, wait = 0; // long stall: go on from now instead of catching up
-            LARGE_INTEGER due{};
-            due.QuadPart = -LONGLONG(std::max(wait, 0.) * 1e7);
-            SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
-            const HANDLE waits[] = { stop, timer };
-            if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0 + 1) break;
+            if (!WaitForSlot(stop, timer, wait)) break;
         }
         pad->Hurry(false);
         if (timer) CloseHandle(timer);

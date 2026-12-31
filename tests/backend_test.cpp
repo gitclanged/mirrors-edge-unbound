@@ -8,6 +8,7 @@ static HMODULE proxy = (HMODULE)1, dxvk = (HMODULE)2, chosenDll;
 static int nativeCalls, privateCalls, importChecks;
 static IDirect3D9* WINAPI Native(UINT) { ++nativeCalls; return nullptr; }
 static uintptr_t methods[17];
+static UINT WINAPI AdapterCount(IDirect3D9*) { return 1; }
 static uintptr_t* privateVtable = methods;
 static IDirect3D9* WINAPI Private(UINT) { ++privateCalls; return (IDirect3D9*)&privateVtable; }
 static FARPROC WINAPI Export(HMODULE m, LPCSTR name) {
@@ -65,6 +66,7 @@ int main() {
     game::Load(); CHECK(Early() && (uintptr_t)oRhiTick == 0x18B99B0); game::Call(0x18B99B6, (void*)Update);
     CHECK(importChecks == 1 && !oCreate9);
     oCreate9 = Native;
+    methods[4] = (uintptr_t)AdapterCount;
     methods[16] = 1;
     chosenDll = proxy;
     CHECK(!Create9(32) && nativeCalls == 1 && !privateCalls && !g_dxvk);

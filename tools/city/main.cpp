@@ -289,6 +289,8 @@ static int make(const fs::path& cooked, const fs::path& target, const std::vecto
         const bool glass = glazing[i].glass(largest[i][0], largest[i][1]);
         if (glass) b.out.flags |= Glass;
         s.panes.push_back(paneOf(glazing[i], glass, layers, s.paneTexels));
+        if (glass && windowGlass(b.name)) s.panes.back().flags |= Pane::Window;
+        if (talk && windowMap(b.name)) printf("PAINT %u %s\n", s.panes.back().flags, b.name.c_str());
         ++kinds[s.panes.back().kind];
         if (talk && glazing[i].city) printf("CITY %d kind %u share %.4f body %.3f even %d same %d times %.2f sure %d strong %.3f power %.0f flat %.1f m2 unit %.0f cm flags %u w %d h %d %s\n", glass, s.panes.back().kind, glazing[i].share, glazing[i].body, glazing[i].even, glazing[i].same, glazing[i].times, glazing[i].sure, glazing[i].strong, glazing[i].power, largest[i][0] / 1e4f, largest[i][1], b.out.flags, b.w, b.h, b.name.c_str());
         Material o = b.out;
@@ -367,13 +369,18 @@ static void squeeze(const fs::path& file) {
 int wmain(int argc, wchar_t** argv) try {
     std::set_new_handler([] { starved = true; throw std::bad_alloc(); });
     if (argc < 4) return printf("city <CookedPC> <out.city> <map>_p | <level parts...>\ncity <CookedPC> <folder> all [<map>_p to do first]\n"), 1;
-    if (_wcsicmp(argv[3], L"all")) {
+    const bool all = !_wcsicmp(argv[3], L"all");
+    const bool pack = !all && low(bake::pathText(argv[2])).ends_with(".pack");
+    if (all || pack) {
+        if (!CreateMutexW(nullptr, FALSE, L"Local\\MirrorsEdgeCityFiles")) return printf("cannot lock city files\n"), 1;
+        if (GetLastError() == ERROR_ALREADY_EXISTS) return printf("already running\n"), 4;
+    }
+    if (!all) {
+        if (pack && !mayWritePack(argv[2])) return printf("pack is newer or cannot be checked, keeping it\n"), 3;
         std::vector<std::string> want;
         for (int i = 3; i < argc; ++i) want.push_back(bake::pathText(argv[i]));
-        return make(argv[1], argv[2], want, low(bake::pathText(argv[2])).ends_with(".pack"));
+        return make(argv[1], argv[2], want, pack);
     }
-    if (!CreateMutexW(nullptr, FALSE, L"Local\\MirrorsEdgeCityFiles")) return printf("cannot lock city files\n"), 1;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return printf("already running\n"), 4;
     SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS); // behind the game; the caller chooses the cores
     std::vector<std::string> maps;
     std::unique_ptr<Library> lib;
@@ -408,8 +415,8 @@ int wmain(int argc, wchar_t** argv) try {
         const bool same = !retry && present.fresh(end);
         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
         if (same) continue;
-        if (ub::city::Foreign(end.c_str())) {
-            printf("%s is not from this tool and stays. Move it, or choose another CityFolder\n", bake::pathText(end).c_str());
+        if (!mayWritePack(end)) {
+            printf("%s is newer, unreadable or belongs to another program. Keeping it\n", bake::pathText(end).c_str());
             ++failed;
             continue;
         }

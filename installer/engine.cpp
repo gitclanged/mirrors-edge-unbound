@@ -140,7 +140,8 @@ void CleanupTempFilesInDir(const std::wstring& dir, std::initializer_list<std::w
 
 void CleanupTempFiles(const std::wstring& bins) {
     CleanupTempFilesInDir(bins, {L"dinput8.dll", L"unbound.ini", L"city.exe", L"framerate-mod.ini"});
-    CleanupTempFilesInDir(JoinPath(bins, L"unbound"), {L"d3d9.dll", L"OpenAL32.dll", L"sound.conf", L"LICENSES.txt"});
+    CleanupTempFilesInDir(JoinPath(bins, L"unbound"), {L"d3d9.dll", L"OpenAL32.dll", L"sound.conf", L"LICENSES.txt",
+        L"upscale64.exe", L"amd_fidelityfx_loader_vk.dll", L"amd_fidelityfx_upscaler_vk.dll"});
     CleanupTempFilesInDir(JoinPath(bins, L"unbound_backup"), {L"manifest.json", L"pending.json", L"UnboundSetup.exe"});
 }
 
@@ -582,9 +583,25 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
         std::string_view(reinterpret_cast<const char*>(existing.data()), existing.size());
     const auto saved = haveIni ? IniParts(oldIni) : manifest.installed ? manifest.parts.value_or(ub::parts::Players) : ub::parts::Players;
     const unsigned parts = opt.parts.value_or(prevPending.parts.value_or(saved));
+    res.installedParts = parts;
     const bool renderer = (parts & ub::parts::RendererHosts) != 0;
     const bool sound = (parts & ub::parts::Sound) != 0;
-    const bool city = (parts & ub::parts::Graphics) != 0;
+    const bool graphics = (parts & ub::parts::Graphics) != 0;
+    constexpr int ids[] = {IDR_FSR4_LOADER, IDR_FSR4_UPSCALER, IDR_FSR4_HELPER};
+    static_assert(std::size(ids) == std::size(Fsr4Files));
+    std::span<const uint8_t> fsrBytes[std::size(ids)];
+    std::string fsrSha[std::size(ids)];
+    if (graphics) {
+        std::span<const uint8_t> hashes;
+        if (!LoadEmbeddedResource(IDR_FSR4_HASHES, hashes) || hashes.size() != 64 * std::size(ids))
+            return Fail(res, cb, kExitIntegrityError, L"Missing FSR 4 checksums. Download Setup again.");
+        for (size_t i = 0; i < std::size(ids); ++i) {
+            if (!LoadEmbeddedResource(ids[i], fsrBytes[i]) || fsrBytes[i].empty() ||
+                !Sha256Bytes(fsrBytes[i], fsrSha[i]) ||
+                fsrSha[i].compare(0, 64, reinterpret_cast<const char*>(hashes.data() + 64*i), 64) != 0)
+                return Fail(res, cb, kExitIntegrityError, L"Damaged FSR 4 file in Setup. Download Setup again.");
+        }
+    }
     Emit(res, cb, 22, L"Parts: " + PartsList(parts));
 
     // Prepare new write-ahead journal for this operation.
@@ -663,6 +680,11 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
         return SavePendingJournal(pendingPath, journal, errMsg);
     };
 
+    if (graphics) {
+        for (size_t i = 0; i < std::size(ids); ++i)
+            if (!maybeBackup(Fsr4Files[i], fsrSha[i], "replaced_existing_file", false))
+                return Fail(res, cb, kExitError, errMsg);
+    }
     const bool hasFrModIni = FileExists(frModPath);
     if (!maybeBackup("dinput8.dll", dinputPayloadSha, hasFrModIni ? "replaced_framerate_mod" : "replaced_other_dinput8", false) ||
         !maybeBackup("framerate-mod.ini", "", "replaced_framerate_mod", true) ||
@@ -712,7 +734,8 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
         DWORD err = 0;
         if (!WriteFileAtomic(path, bytes, &err)) {
             if (err == ERROR_ACCESS_DENIED) errCode = kExitAccessDenied;
-            errMsg = L"Failed to write " + name + L": " + FormatWin32Error(err);
+            errMsg = L"Failed to write " + name + L": " + FormatWin32Error(err) +
+                     L" Check folder permissions and antivirus history, then retry Setup.";
             return false;
         }
         MaybePauseForTest(step * 10, res, cb);
@@ -720,7 +743,7 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
         for (int i = 0; !Sha256File(path, now) && i < 20; ++i) Sleep(100); // a scanner may hold a new file for a moment
         if (now != sha) {
             errCode = kExitIntegrityError;
-            errMsg = L"Checksum verification failed after writing " + name + L".";
+            errMsg = L"Could not verify " + name + L" after writing it. Check antivirus history and verify the download before retrying Setup.";
             return false;
         }
         written.push_back(fr);
@@ -728,17 +751,25 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
         MaybePauseForTest(step, res, cb);
         return true;
     };
+    // Write the helper last so an interrupted fresh install cannot start it
+    // with only one of its libraries present.
+    auto installGraphics = [&]() {
+        for (int i = 0; i < int(std::size(ids)); ++i)
+            if (!installFile(11+i, 71+i, Fsr4Files[i], fsrBytes[i], fsrSha[i], fsrSha[i])) return false;
+        return true;
+    };
     if (!installFile(2, 45, "unbound/LICENSES.txt", licenceBytes, licenceSha, licenceSha) ||
         !installFile(3, 55, "dinput8.dll", dinputBytes, dinputPayloadSha, dinputPayloadSha) ||
         (renderer && !installFile(4, 70, "unbound/d3d9.dll", dxvkBytes, dxvkPayloadSha, dxvkPayloadSha)) ||
-        (sound && (!installFile(9, 73, "unbound/sound.conf", configBytes, configSha, configSha) ||
+        (graphics && !installGraphics()) ||
+        (sound && (!installFile(9, 74, "unbound/sound.conf", configBytes, configSha, configSha) ||
                    !installFile(10, 76, "unbound/OpenAL32.dll", soundBytes, soundSha, soundSha))) ||
         !installFile(5, 80, "unbound.ini", finalIniSpan, finalIniSha, iniSha)) {
         return Fail(res, cb, errCode, errMsg);
     }
     if (mergedUserIni) Emit(res, cb, 82, L"Your settings in unbound.ini were kept.");
     // Only one choice of Window glass needs the tool, and virus protection may take it away. The mod does not depend on it.
-    if (city && (!maybeBackup("city.exe", cityPayloadSha, "replaced_existing_file", false) ||
+    if (graphics && (!maybeBackup("city.exe", cityPayloadSha, "replaced_existing_file", false) ||
         !installFile(6, 88, "city.exe", cityBytes, cityPayloadSha, cityPayloadSha))) {
         Emit(res, cb, 88, L"WARNING: city.exe could not be installed. " + errMsg + L" Everything else works, only Window glass: All buildings cannot be "
              L"prepared. Virus protection may have blocked it. Repair tries again.", true);
@@ -768,7 +799,11 @@ ActionResult RunInstallOrRepair(const ActionOptions& opt, const ProgressFn& cb) 
     if (!renderer && FindFile(manifest.installedFiles, "unbound/d3d9.dll")) retired.insert("unbound/d3d9.dll");
     if (!sound) for (auto path : {"unbound/OpenAL32.dll", "unbound/sound.conf"})
         if (FindFile(manifest.installedFiles, path)) retired.insert(ToLowerA(path));
-    if (!city && FindFile(manifest.installedFiles, "city.exe")) retired.insert("city.exe");
+    if (!graphics) {
+        if (FindFile(manifest.installedFiles, "city.exe")) retired.insert("city.exe");
+        for (const auto* path : Fsr4Files)
+            if (FindFile(manifest.installedFiles, path)) retired.insert(path);
+    }
     if (!retired.empty()) {
         std::set<std::string> kept, restored;
         std::vector<FileRecord> left;

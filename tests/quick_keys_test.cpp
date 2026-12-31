@@ -10,9 +10,49 @@ bool HookScript(const char*,ScriptHandler) { return false; }
 static unsigned during;
 void ScriptCall::original() { assert(!done); done = true; during = field<unsigned>(0x1E4); }
 }
+static void ConsoleChecks() {
+    assert(!strcmp(names[Console],"Console"));
+    assert(!keys[Console]);
+    for (auto mode : {Other,TimeTrial,Speedrun}) {
+        Play p;
+        p.mode = mode;
+        assert(!developer.Offline(p));
+    }
+    auto allowed = [](const wchar_t* line) {
+        int size = int(wcslen(line))+1;
+        return StoryCommand({line,size,size});
+    };
+    for (auto line : {L"SwitchMesh",L"freeflightcamera",L"Stat FPS",L"Camera 1st",L"FOV 30",L"fov 120"})
+        assert(allowed(line));
+    for (auto line : {L"",L"FOV 29",L"FOV 121",L"FOV 1e2",L"FOV -90",L"FOV 90|quit",
+                      L"SwitchMesh\nquit",L"Stat FPS;quit",L"Stat FPS|exec file",L"setbind K suicide",
+                      L"open 127.0.0.1",L"start Edge_p?Game=TdGame.TdSPLevelRace",L"exec file"})
+        assert(!allowed(line));
+    assert(!StoryCommand({nullptr,2,2}));
+    assert(!StoryCommand({L"Suicide\0|quit",14,14}));
+    assert(!StoryCommand({L"Suicide",8,7}));
+
+    // A menu's StartGame call also uses ConsoleCommand. Only interactive
+    // submissions should get blocked outside an active offline session.
+    alignas(8) unsigned char console[0x200]{};
+    ub::Frame sender{};
+    struct { ub::Frame f; ub::Frame* caller; } frame{{},&sender};
+    sender.object = console;
+    ub::ScriptCall call{console,frame.f,nullptr,false};
+    Command(call);
+    assert(!call.done);
+    sender.object = &frame;
+    Command(call);
+    assert(call.done);
+    keys[Console] = 7;
+    Name down[] = {{7,0}};
+    assert(Pressed({down,1,1}) == Console);
+    keys[Console] = 0;
+}
 int main() {
     Ready();
     assert(!quickKeys_module.postTick);
+    ConsoleChecks();
     ub::Shortcuts taken;
     taken.Read();
     for (auto name : {"F5","f6","F7","F8","F9"}) assert(taken.Reserved(name));

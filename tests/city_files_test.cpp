@@ -105,7 +105,7 @@ void Use(const Tables& t, const std::vector<std::vector<char>>& textures, const 
         }
         CHECK(n(UbCityShades) == n(UbCityTriangles));
         for (size_t i = 0; i < n(UbCityShades); ++i) { UbCityShade q; memcpy(&q, &s[UbCityShades][i * sizeof q], sizeof q); CHECK((q.material & 0xffff) < t.h->materials); there(q.material >> 16); }
-        for (size_t i = 0; i < n(UbCityGlassVertices); ++i) { UbCityGlassVertex q; memcpy(&q, &s[UbCityGlassVertices][i * sizeof q], sizeof q); CHECK(q.plane < n(UbCityPlanes) && (q.mask == ~0u || q.mask < masks)); }
+        for (size_t i = 0; i < n(UbCityGlassVertices); ++i) { UbCityGlassVertex q; memcpy(&q, &s[UbCityGlassVertices][i * sizeof q], sizeof q); CHECK(q.plane < n(UbCityPlanes) && ((q.mask & UbCityNoMask) == UbCityNoMask || (q.mask & UbCityNoMask) < masks)); }
         for (int k : { UbCityGlassIndices, UbCitySolidIndices }) for (size_t i = 0; i < n(k); ++i) { uint32_t q; memcpy(&q, &s[k][i * 4], 4); CHECK(q < n(k == UbCityGlassIndices ? UbCityGlassVertices : UbCitySolidVertices)); }
     }
     for (uint32_t i = 0; i < t.h->parts; ++i) for (uint32_t k = 0; k < t.parts[i].chunks; ++k) { auto& c = t.chunks[t.parts[i].firstChunk + k]; CHECK(uint64_t(c.firstIndex) + c.indexCount <= streams[i][c.glass ? UbCityGlassIndices : UbCitySolidIndices].size() / 4); }
@@ -165,6 +165,27 @@ void Packed(const std::vector<char>& file) {
     std::vector<char> counts(file.size());
     auto mark = [&](uint64_t at, uint64_t n) { for (; n; --n) counts[size_t(at++)] = 1; };
     Tables t; CHECK(t.Look(file.data())); mark(0, h.head);
+    auto valid = [&](uint32_t mask) {
+        UbCityGlassVertex v{};
+        v.mask = mask;
+        return t.Inside(t.parts[0], UbCityGlassVertices, 0, 1, &v);
+    };
+    CHECK(valid(UbCityWindow | UbCityNoMask) && valid(UbCityWindow | UbCityPaint));
+    CHECK(!valid(UbCityWindow | UbCityPaint | UbCityNoMask) && !valid(UbCityPaint));
+    CHECK(!valid(UbCityWindow | t.masks) && !valid(1u << 24));
+    CHECK(t.masks && !valid(UbCityWindow | UbCityBoost | (t.masks - 1)));
+    ++t.masks;
+    CHECK(valid(UbCityWindow | UbCityBoost) && !valid(UbCityBoost));
+    CHECK(!valid(UbCityWindow | UbCityBoost | UbCityPaint));
+    --t.masks;
+    CHECK(!valid(UbCityWindow | UbCityFine) && !valid(UbCityWindow | UbCityPaint | UbCityFine));
+    const auto original = t.masks;
+    t.masks = 64;
+    CHECK(valid(UbCityWindow | UbCityPaint | UbCityFine) && !valid(UbCityWindow | UbCityPaint | UbCityFine | 1));
+    CHECK(!valid(UbCityWindow | UbCityBoost | UbCityFine));
+    ++t.masks;
+    CHECK(valid(UbCityWindow | UbCityBoost | UbCityFine));
+    t.masks = original;
     for (uint32_t i = 0; i < h.textures; ++i) mark(t.textures[i].at, t.textures[i].bytes);
     for (uint32_t i = 0; i < h.parts; ++i) for (uint32_t k = 0; k < UbCityStreamCount; ++k) mark(t.parts[i].at[k], uint64_t(t.parts[i].counts[k]) * kStride[k]);
     size_t tried = 0, through = 0;

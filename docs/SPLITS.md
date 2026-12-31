@@ -1,9 +1,15 @@
 # Splits and LiveSplit
 
-Turn on **Splits** for the panel or **LiveSplit** for the local pipe before starting a run.
-Both switches are off by default. Either enables local history. The settings are
-`Panel=1` and `LiveSplit=1` under `[Splits]`. Turning both off ends the current attempt.
-Changing engine rate during a run also ends it. Start again to use the new mode.
+Use **Options → UNBOUND → Speedrun → Splits** to show or hide the panel, even during a run.
+It uses the original start, including checkpoints and loading breaks before you turned it on.
+You can hide it and bring it back without starting a second attempt.
+
+**Splits** and **LiveSplit** are off by default. Either enables local history. The settings are
+`Panel=1` and `LiveSplit=1` under `[Splits]`. Leaving both off keeps only the current attempt
+in memory. If you turn both off and finish with them off, a previously recorded attempt
+can remain in history as unfinished. Changing engine rate ends the attempt. Start again to use the new mode.
+Opening the [developer console](QUICK_KEYS.md#developer-console) discards the current story chapter
+and full-game attempts and resets LiveSplit. Restart the chapter for a fresh time.
 
 The speedrun splits timer tracks checkpoints and finishes in story chapters and time trials.
 If a route has not been completed before, it learns checkpoint names in order across attempts
@@ -109,6 +115,12 @@ is used. Unbound can connect on reset or start. Each new attempt sends `reset` b
 commands without waiting for LiveSplit and stays quiet when LiveSplit is closed.
 
 ## Limits
+
+Joining a run requires a known start. Loading a later story save or changing engine rate
+won't start the clock halfway through a chapter. While both switches stay off, Unbound keeps
+the start and up to 127 checkpoint and loading events for the current trial or chapter.
+If that fills up, the panel waits for the next start. To time a full game, enable history
+before finishing the prologue and keep it on across chapters.
 
 Enable LiveSplit before the start. If it is switched on during a run, commands begin
 on the next attempt. If history is locked on load, the timer works in memory for that

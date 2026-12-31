@@ -7,7 +7,7 @@ The side jump speeds are at 0.2, 0.5 and 1 s. “Repaired” applies to the name
 | Trick | How to do it | 62 Hz | 144 Hz | 500 Hz |
 |---|---|---|---|---|
 | Side jump | From rest press strafe and jump together, turn 90° with the jump and run forward | 600 → 632 → 654 | Repaired, 600 → 630 → 653 | Repaired, 600 → 632 → 654 |
-| Alternating side jumps | Do a side jump, a forward jump, then another side jump along a wall | 12/12 | Same sequence, 12/12 | 12/12, early strafe variant −18% |
+| Alternating side jumps | Do a side jump, a forward jump, then another side jump along a wall | 12/12, early strafe 748 | Repaired, 12/12, 749 | Repaired, 12/12, 749 |
 | Wall boost | Jump into a wall and tap jump again 80 ms later | 895 | Same, 899 | Same, 901 |
 | Instant wall boost | Burst jump near wall contact | 930 | Repaired, 929 | Repaired, 929 |
 | Multiple boosts | Keep running along the same wall and jump on touchdown | Two, second 936 | Two, second −1.0% | Two, second −1.5% |
@@ -17,7 +17,7 @@ The side jump speeds are at 0.2, 0.5 and 1 s. “Repaired” applies to the name
 | Double kick | Turn back to the wall during the kick, jump, then attack again | 6/6 pairs, 451 | 6/6 pairs, 449 | 6/6 pairs, 453 |
 | Thin wall or pole | Approach almost parallel, jump and attack | No pole kick in 72 approaches | Untested, no reference | Untested, no reference |
 | Side step or slide out of a kick | At the same moment hold sideways and jump, or crouch | Slide ends, speed 328 | Both work at +842 ms, slide ends, 328 | Both repaired at +842 ms, slide ends, 331 |
-| Weapon switch after a kick | Reach for a weapon just as the kick ends | Missed disarm then jump works | Three polls for the jump | Repaired at +842 ms, eight polls for the jump |
+| Weapon switch after a kick | Reach for a weapon just as the kick ends | Missed disarm then jump works | Same, two polls for the jump | Repaired at +842 ms, eight polls for the jump |
 | Roll off a ledge | Roll on landing at a drop, jump as the roll ends | At +9 ms, 4/4 at 333 | Repaired, 0/5 → 4/4 | Repaired, 0/3 → 4/4 |
 | Damage over a gap | Hit wire, jump as the stumble ends | Backward 368, up 630 | Backward 280, up 630 | Backward 262, up 630 |
 | Bullet | Jump when the hit animation ends | Landed before it ended | Untested, no airborne exit | Untested, no airborne exit |
@@ -177,9 +177,12 @@ worked at +842 ms, and missed on the animation-ending poll at +832 ms.
 The added polls after the original one use the same game checks for
 weapons and targets. Without a gun, switching on the original poll
 produced a missed disarm, then a second walking opportunity. After the
-switch, jump worked on poll 50 at 62 Hz, 116 → 115–117 at 144 Hz and
-401 → 400–407 at 500 Hz. All launched vertically at 630 with zero
-horizontal speed. The 144 Hz width is 20.83 ms, 4.70 ms longer than at 62 Hz.
+switch, jump worked on poll 50 at 62 Hz, 115–116 at 144 Hz, 400–407 at
+500 Hz and 800–815 at 1000 Hz, six of six each, never on the poll before
+or after. That is 16.1 / 13.9 / 16.0 / 16.0 ms. All launched vertically at 630
+with zero horizontal speed. Until 30 December 144 Hz had a third poll,
+20.8 ms, because the rule counted from the end of the animation instead of
+in whole input intervals.
 
 ### Damage and falls
 
@@ -203,6 +206,12 @@ With StockWindows and MoveTiming on, 0.9.0 leaves it at 368 / 280 / 262
 backward, 6/6 jumps each. The gap exists before the stumble ends.
 The split persisted at seven starting heights from 8030 to 8100 and
 at X −22415 with five jump taps 9 ms apart. At 8050 the fall origin moved down by 927 / 943 / 948 units.
+
+A correction for this one run-up brought it to 368 / 368 / 369 / 370 at 62 / 144 / 500 / 1000 Hz. It was left out on 30 December
+after ten run-ups with two starts each, 1.6 to 2.4 units apart. Backward speed at 62 Hz: 415 and 312 for the run-up above, 276 and 0
+for 620 units/s, 0 for 400 units/s, for a start 45 units lower and for one at 430 units/s. The original's own result depends on where its long
+step happens to end. Without the correction 144 to 1000 Hz gave 215 to 331 in those cases, with it 341 to 373 for three run-ups, about 50
+for two and up to 431 where the original gave nothing. That is another chance, not a closer one.
 
 In Rooftop_Action one bullet for 40 damage started
 a stumble at 3.387 s. Landing at 3.823 s beat the animation end at
